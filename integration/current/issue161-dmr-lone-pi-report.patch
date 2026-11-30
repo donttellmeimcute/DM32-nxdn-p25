@@ -1,0 +1,179 @@
+diff --git a/core/dmr/call/dmr_call.c b/core/dmr/call/dmr_call.c
+index 6f8c354..6592d7d 100644
+--- a/core/dmr/call/dmr_call.c
++++ b/core/dmr/call/dmr_call.c
+@@ -123,6 +123,9 @@ static struct {
+ 	bool le_held;		// le_burst: the last burst, its LC taken before the pair was complete
+ 	uint8_t le_run;		// voice bursts in order (A-F) with no call, LC or not
+ 	bool le_private;	// a good EMB marked this run private, even if F or the LC did not
++	bool le_private_sure;	// ... two of B-E in a row did: enough to mark a call whose LC says it is clear
++	uint8_t le_pi_run;
++	uint8_t pi_run;		// the call's voice bursts B-E in a row with PI set (rx_play)
+ 	int8_t le_cc;		// -1 until a good EMB gives the CC
+ 	dmr_burst_t le_burst;
+ 	uint32_t le_burst_slot;
+@@ -562,6 +565,8 @@ static void le_reset(void)
+ 	s.le_pair = false;
+ 	s.le_held = false;
+ 	s.le_private = false;
++	s.le_private_sure = false;
++	s.le_pi_run = 0;
+ 	s.le_cc = -1;
+ }
+ 
+@@ -674,6 +679,7 @@ static void rx_lc(const uint8_t lc[DMR_LC_BYTES], const dmr_burst_t *b, bool lat
+ 	s.call_ts = b->ts;
+ 	s.last_rx_ms = now;
+ 	if (new_talker) {
++		s.pi_run = 0;
+ 		dmr_ta_reset(&s.ta);
+ 		s.view.rx_decrypt = false;
+ 		s.view.rx_privacy_blocked = false;
+@@ -687,7 +693,10 @@ static void rx_lc(const uint8_t lc[DMR_LC_BYTES], const dmr_burst_t *b, bool lat
+ 	c->to_us = !c->group && l.dst == s.cfg.own_id;
+ 	c->fid = l.fid;
+ 	c->svc = l.svc;
+-	bool was_encrypted = (same_voice && c->encrypted) || (late && !continuing && s.le_private);
++	// A late entry's run before its LC: marked by its PI reports, when two in a row carried one. A lone report
++	// against an LC without the privacy option is the modem's (pi_confirmed); a call with no LC is rx_no_lc's, which
++	// puts the option in the LC it makes up
++	bool was_encrypted = (same_voice && c->encrypted) || (late && !continuing && s.le_private_sure);
+ 
+ 	c->encrypted = (l.svc & DMR_SVC_PRIVACY) != 0 || was_encrypted;
+ 	c->emergency = (l.svc & DMR_SVC_EMERGENCY) != 0;
+@@ -835,6 +844,26 @@ static void rx_privacy(bool decrypted, bool blocked)
+ 	}
+ }
+ 
++// The EMB's PI bit on the voice bursts of a call or of a late entry's run: true when this burst's report is enough to
++// mark the whole call protected. The chip's PI bit is unreliable on voice (docs/spec/modem-hrc7000.md 2.7, as the
++// HR_C6000's, which its driver clears), and ETSI TS 102 361-1 sets PI in a burst F that carries a reverse channel, so
++// one report says nothing about the call: two of B-E in a row do. A latch on the first one muted the rest of the over
++// on a clear call (issue 161)
++static bool pi_confirmed(const dmr_burst_t *b, uint8_t *run)
++{
++	uint8_t i = b->voice_index % 6;
++
++	if (i == 0 || i == 5 || !b->crc_ok)
++		return false;	// A has no EMB, F's PI may be a reverse channel's, a failed EMB says nothing: the run goes on
++	if (!b->pi) {
++		*run = 0;
++		return false;
++	}
++	if (*run < 255)
++		(*run)++;
++	return *run >= 2;
++}
++
+ static void rx_play(const dmr_burst_t *b, uint32_t now, uint32_t slot)
+ {
+ 	uint8_t i = b->voice_index % 6;
+@@ -862,9 +891,13 @@ static void rx_play(const dmr_burst_t *b, uint32_t now, uint32_t slot)
+ 	s.last_voice_ms = now;
+ 	s.last_voice_slot = slot;
+ 
+-	bool enc = (b->pi && b->crc_ok) || s.view.caller.encrypted;
++	// This burst is protected when it says so or its call is; the call only by its LC, a PI header, or PI reports
++	// that confirm each other. A call with no LC decoded (rx_no_lc) has nothing else to go by: one report marks it
++	bool pi = b->pi && b->crc_ok;
++	bool sure = pi_confirmed(b, &s.pi_run) || (pi && s.view.caller.src == 0 && s.view.caller.dst == 0);
++	bool enc = pi || s.view.caller.encrypted;
+ 
+-	if (enc && !s.view.caller.encrypted) {
++	if (sure && !s.view.caller.encrypted) {
+ 		s.view.caller.encrypted = true;
+ 		stats.rx_encrypted_calls++;
+ 		s.dirty = true;
+@@ -1078,6 +1111,7 @@ static void rx_late_entry(const dmr_burst_t *b, uint32_t now, uint32_t slot)
+ 		s.le_cc = (int8_t)b->cc;
+ 		s.le_private |= b->pi;
+ 	}
++	s.le_private_sure |= pi_confirmed(b, &s.le_pi_run);
+ 	s.le_held = false;
+ 	s.le_last_index = i;
+ 	s.le_last_ms = now;
+diff --git a/docs/spec/dmr-voice.md b/docs/spec/dmr-voice.md
+index f2c5d49..f7674e0 100644
+--- a/docs/spec/dmr-voice.md
++++ b/docs/spec/dmr-voice.md
+@@ -232,6 +232,10 @@ keystream can't undo, so such a call is never played, key or not. We never send
+ The HR_C6000 reports the EMB PI bit unreliably for voice, so its driver clears it (`modem-hrc6000.md`); on that modem
+ privacy is recognized from the service options and PI headers only.
+ 
++On the other modems the EMB PI bit of a voice burst withholds that burst. It marks the whole call encrypted only when
++two bursts in a row among B-E carry it (burst F's PI may belong to a reverse channel), or when the call has no decoded
++LC to go by. One PI report on a call whose LC has no privacy option costs that burst and no more.
++
+ ## 6. Encoding the microphone
+ 
+ The vocoder encodes each 20 ms of microphone audio (`core/dmr/ambe/ambeVoice.c`, in the audio task). Before that the
+diff --git a/tests/host/dmrCallTest.c b/tests/host/dmrCallTest.c
+index 9018707..64397b0 100644
+--- a/tests/host/dmrCallTest.c
++++ b/tests/host/dmrCallTest.c
+@@ -3944,9 +3944,65 @@ static void test_issue161_bad_emb_color_code(void)
+ 	CHECK(V()->phase == DMR_CALL_PHASE_RX_VOICE && V()->rx_cc == 1);
+ }
+ 
++// One voice burst reported with the EMB's PI bit set does not make a clear call (a decoded LC without the privacy
++// option, no PI header) an encrypted one: that burst alone is withheld, the call plays on. The HR_C7000's PI bit is
++// unreliable on voice (modem-hrc7000.md 2.7) and ETSI sets PI in a burst F that carries a reverse channel. Two such
++// bursts in a row (B-E) do mark the call. A latch on the first one muted the rest of the over
++static void test_issue161_lone_pi_report(void)
++{
++	dmr_call_config_t c = base_cfg();
++	dmr_call_stats_t st;
++	uint8_t lc[9];
++	unsigned frame = 1;
++
++	setup(&c);
++	mk_lc(lc, 0, TG_TALK, 9997030);
++	rx_call(lc, 1, true, 0, 1, false, &frame);
++	CHECK(sink_log.frames == 18);
++	for (int sf = 0; sf < 3; sf++)
++		for (int i = 0; i < 6; i++) {
++			rx_voice_emb((uint8_t)i, 1, true, sf == 0 && i == 2, &frame, i == 5 ? lc : NULL);
++			run_ms(60);
++		}
++	dmr_call_get_stats(&st);
++	printf("# issue161 one PI report: %u of 72 frames played, %u lost, %u bursts withheld, encrypted %d\n",
++	       sink_log.frames, sink_log.losts, (unsigned)st.rx_enc_dropped, V()->caller.encrypted);
++	CHECK(sink_log.frames == 18 + 15 + 36 && sink_log.losts == 3 && st.rx_enc_dropped == 1);
++	CHECK(!V()->caller.encrypted && !V()->rx_privacy_blocked && V()->phase == DMR_CALL_PHASE_RX_VOICE);
++
++	// Two in a row: the call is protected from the second on, and nothing more of it plays without a key
++	setup(&c);
++	frame = 1;
++	rx_header(lc, 1, 0, DMR_SYNC_MS, false);
++	run_ms(60);
++	for (int sf = 0; sf < 2; sf++)
++		for (int i = 0; i < 6; i++) {
++			rx_voice_emb((uint8_t)i, 1, true, sf == 0 && (i == 1 || i == 2), &frame, NULL);
++			run_ms(60);
++		}
++	CHECK(sink_log.frames == 3 && V()->caller.encrypted && V()->rx_privacy_blocked);
++
++	// The same for a late entry: one PI report among the bursts before the LC does not start the call encrypted
++	setup(&c);
++	frame = 1;
++	for (int i = 0; i < 6; i++) {
++		rx_voice_emb((uint8_t)i, 1, true, i == 1, &frame, i == 4 ? lc : NULL);
++		run_ms(60);
++	}
++	for (int i = 0; i < 6; i++) {
++		rx_voice_emb((uint8_t)i, 1, true, false, &frame, i == 5 ? lc : NULL);
++		run_ms(60);
++	}
++	CHECK(V()->phase == DMR_CALL_PHASE_RX_VOICE && !V()->caller.encrypted && V()->caller.late_entry);
++	printf("# issue161 one PI report before a late entry: %u of 24 frames played, encrypted %d\n", sink_log.frames,
++	       V()->caller.encrypted);
++	CHECK(sink_log.frames == 6 + 18 && sink_log.losts == 0);
++}
++
+ int main(void)
+ {
+ 	test_issue161_bad_emb_color_code();
++	test_issue161_lone_pi_report();
+ 	test_lc_pack();
+ 	test_rs129();
+ 	test_csbk();
