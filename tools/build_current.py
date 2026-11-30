@@ -286,6 +286,12 @@ def prepare(tree, dstar=False):
 	run('git', 'apply', '--binary', PATCH_DIR / 'nxdn48-hotspot-interop.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'issue155-nxdn-rx-list.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'fm-mdc-ptt-default.patch', cwd=tree)
+	# DMR receive: a voice burst whose EMB failed its check is not dropped as another color code's (#161)
+	run('git', 'apply', '--binary', PATCH_DIR / 'issue161-dmr-bad-emb-color-code.patch', cwd=tree)
+	# DMR receive: one EMB PI report on a clear call withholds that burst, not the rest of the over (#161)
+	run('git', 'apply', '--binary', PATCH_DIR / 'issue161-dmr-lone-pi-report.patch', cwd=tree)
+	# DMR receive: a burst in its slot's next frame is the next burst whatever its number, no gap is concealed (#161)
+	run('git', 'apply', '--binary', PATCH_DIR / 'issue161-dmr-voice-index-jumps.patch', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 
