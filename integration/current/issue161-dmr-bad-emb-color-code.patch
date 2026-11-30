@@ -1,0 +1,133 @@
+diff --git a/core/dmr/call/dmr_call.c b/core/dmr/call/dmr_call.c
+index 57accb6..6f8c354 100644
+--- a/core/dmr/call/dmr_call.c
++++ b/core/dmr/call/dmr_call.c
+@@ -424,10 +424,12 @@ static bool sfr_dualpath_rx(void)
+ #endif
+ 
+ // Burst A has no color code on air (voice sync where B-F have the EMB): whatever CC the modem gives it is not the
+-// burst's (0x52 at A's report has held a junk one on the bench)
++// burst's (0x52 at A's report has held a junk one on the bench). Nor is the one given with a burst B-F whose EMB
++// failed its QR check: taken as another color code's, the burst and its three voice frames (which have their own FEC)
++// were dropped, 60 ms of audio for every EMB error (issue 161)
+ static bool cc_known(const dmr_burst_t *b)
+ {
+-	return !(b->kind == DMR_BURST_VOICE && b->voice_index % 6 == 0);
++	return !(b->kind == DMR_BURST_VOICE && (b->voice_index % 6 == 0 || !b->crc_ok));
+ }
+ 
+ // The slot number is only known through a repeater (CACH) or from the TDMA direct mode sync
+diff --git a/docs/spec/dmr-voice.md b/docs/spec/dmr-voice.md
+index 8fb6439..f2c5d49 100644
+--- a/docs/spec/dmr-voice.md
++++ b/docs/spec/dmr-voice.md
+@@ -16,7 +16,8 @@ repeater, no slot lock). The first call heard keeps the voice until it ends: bur
+ dropped. Turning it on or off changes only the modem's filters: the call being heard and the reply window stay, and
+ a call heard as not ours plays at once. The view gives the call's color code and slot (`rx_cc`, `rx_ts`; the slot 0
+ when unknown, the code from the first burst that carries one, never burst A) beside the channel's (`cc`, `ts`), which
+-PTT always uses.
++PTT always uses. A voice burst B-F whose EMB failed its QR check carries no color code either: the code the modem
++reports with it is not compared with the filter's or the call's, and the burst's voice frames are played.
+ 
+ | Call | Played when |
+ |---|---|
+diff --git a/tests/host/dmrCallTest.c b/tests/host/dmrCallTest.c
+index 9db3913..9018707 100644
+--- a/tests/host/dmrCallTest.c
++++ b/tests/host/dmrCallTest.c
+@@ -3858,8 +3858,95 @@ static void test_sfr_dualpath_rx(void)
+ }
+ #endif
+ 
++// ---------------------------------------------------------------------------------------------------------------
++// Issue 161: choppy receive audio and calls cut short on a strong signal
++
++// A voice burst as rx_voice() gives it, with the EMB's check result and the color code and PI the modem reports
++static void rx_voice_emb(uint8_t index, uint8_t cc, bool crc_ok, bool pi, unsigned *frame, const uint8_t *lc)
++{
++	dmr_burst_t b;
++
++	memset(&b, 0, sizeof(b));
++	b.kind = DMR_BURST_VOICE;
++	b.voice_index = index;
++	b.sync = index == 0 ? DMR_SYNC_MS : DMR_SYNC_NONE;
++	b.cc = cc;
++	b.crc_ok = crc_ok;
++	b.pi = pi;
++	b.in_step = true;
++	b.len = 27;
++	for (int f = 0; f < 3; f++) {
++		b.payload[f * 9] = (uint8_t)((*frame)++);
++		memset(&b.payload[f * 9 + 1], 0x55, 8);
++	}
++	if (lc) {
++		b.lc_valid = true;
++		memcpy(b.lc, lc, 9);
++	}
++	sim_rx(&b);
++}
++
++// The color code of a voice burst B-F is in its EMB. When the EMB fails its QR check the code the modem reports is
++// not the burst's: the burst is not another color code's, and its voice (with its own FEC) plays. Dropped, every EMB
++// error cost 60 ms of audio
++static void test_issue161_bad_emb_color_code(void)
++{
++	dmr_call_config_t c = base_cfg();
++	dmr_call_stats_t st;
++	uint8_t lc[9];
++	unsigned frame = 1;
++
++	setup(&c);
++	mk_lc(lc, 0, TG_TALK, 9997030);
++	rx_call(lc, 1, true, 0, 1, false, &frame);
++	CHECK(sink_log.frames == 18 && sink_log.losts == 0);
++	for (int i = 0; i < 6; i++) {
++		bool bad = i == 2 || i == 4;	// C and E: the EMB's QR check failed, the code reported is junk
++
++		rx_voice_emb((uint8_t)i, bad ? 7 : 1, !bad, false, &frame, i == 5 ? lc : NULL);
++		run_ms(60);
++	}
++	dmr_call_get_stats(&st);
++	printf("# issue161 bad EMB, CC filter: %u of 36 frames played, %u lost, %u bursts dropped as another color code\n",
++	       sink_log.frames, sink_log.losts, (unsigned)st.rx_cc_dropped);
++	CHECK(sink_log.frames == 36 && sink_log.losts == 0 && st.rx_cc_dropped == 0);
++	CHECK(V()->phase == DMR_CALL_PHASE_RX_VOICE && V()->rx_cc == 1);
++	// A burst of another color code with a good EMB is still dropped
++	rx_voice_emb(0, 1, true, false, &frame, NULL);
++	run_ms(60);
++	rx_voice_emb(1, 7, true, false, &frame, NULL);
++	run_ms(60);
++	dmr_call_get_stats(&st);
++	CHECK(st.rx_cc_dropped == 1 && sink_log.frames == 39);
++
++	// Digital monitor hears every color code, so the call's own is taken from its bursts. A late entry whose LC came
++	// with a burst of a failed EMB must not take that burst's junk code for the call's: every good burst after it
++	// (B-F) was then dropped as another color code, and the call played burst A only, 60 ms in every 360
++	c.listen.hear_all = c.listen.any_cc = c.listen.both_ts = true;
++	setup(&c);
++	frame = 1;
++	rx_voice_emb(3, 1, true, false, &frame, NULL);
++	run_ms(60);
++	rx_voice_emb(4, 7, false, false, &frame, lc);	// E: the embedded LC is complete, its own EMB failed
++	run_ms(60);
++	CHECK(V()->phase == DMR_CALL_PHASE_RX_VOICE && sink_log.frames == 3);
++	rx_voice_emb(5, 1, true, false, &frame, NULL);
++	run_ms(60);
++	for (int sf = 0; sf < 2; sf++)
++		for (int i = 0; i < 6; i++) {
++			rx_voice_emb((uint8_t)i, 1, true, false, &frame, i == 5 ? lc : NULL);
++			run_ms(60);
++		}
++	dmr_call_get_stats(&st);
++	printf("# issue161 bad EMB at a monitor late entry: %u of 42 frames played, %u lost, %u bursts dropped, call CC %u\n",
++	       sink_log.frames, sink_log.losts, (unsigned)st.rx_cc_dropped, V()->rx_cc);
++	CHECK(sink_log.frames == 3 + 3 + 36 && sink_log.losts == 0 && st.rx_cc_dropped == 0);
++	CHECK(V()->phase == DMR_CALL_PHASE_RX_VOICE && V()->rx_cc == 1);
++}
++
+ int main(void)
+ {
++	test_issue161_bad_emb_color_code();
+ 	test_lc_pack();
+ 	test_rs129();
+ 	test_csbk();

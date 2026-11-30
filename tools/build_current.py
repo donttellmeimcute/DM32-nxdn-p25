@@ -367,6 +367,8 @@ def prepare(tree, dstar=False):
 	# Scan every enabled receive band, including analog-only ranges, while keeping the selected VFO mode.
 	run('git', 'apply', '--binary', PATCH_DIR / 'scanner-all-rx-bands.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-scan-full-range.patch', cwd=tree)
+	# DMR receive: a voice burst whose EMB failed its check is not dropped as another color code's (#161)
+	run('git', 'apply', '--binary', PATCH_DIR / 'issue161-dmr-bad-emb-color-code.patch', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 
