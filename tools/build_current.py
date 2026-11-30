@@ -371,6 +371,8 @@ def prepare(tree, dstar=False):
 	run('git', 'apply', '--binary', PATCH_DIR / 'issue161-dmr-bad-emb-color-code.patch', cwd=tree)
 	# DMR receive: one EMB PI report on a clear call withholds that burst, not the rest of the over (#161)
 	run('git', 'apply', '--binary', PATCH_DIR / 'issue161-dmr-lone-pi-report.patch', cwd=tree)
+	# DMR receive: no more voice bursts are concealed than the slots since the last one have room for (#161)
+	run('git', 'apply', '--binary', PATCH_DIR / 'issue161-dmr-voice-index-jumps.patch', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 

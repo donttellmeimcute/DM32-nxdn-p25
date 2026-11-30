@@ -1,0 +1,207 @@
+diff --git a/core/debuglink/debuglink_view_dmr.c b/core/debuglink/debuglink_view_dmr.c
+index 2d0098c..52be4c6 100644
+--- a/core/debuglink/debuglink_view_dmr.c
++++ b/core/debuglink/debuglink_view_dmr.c
+@@ -168,6 +168,7 @@ void debuglink_view_dmr(uint8_t part, const radio_view_t *v, dl_text_t *t)
+ 			(unsigned)c.rx_lost_frames);
+ 		dl_text(t, "call.rx_dup_dropped=%u\ncall.rx_enc_dropped=%u\ncall.rx_term_dropped=%u\n",
+ 			(unsigned)c.rx_dup_dropped, (unsigned)c.rx_enc_dropped, (unsigned)c.rx_term_dropped);
++		dl_text(t, "call.rx_index_jumps=%u\n", (unsigned)c.rx_index_jumps);
+ 		// hear all: calls played from voice whose LC never decoded (a RAS repeater)
+ 		dl_text(t, "call.rx_no_lc_calls=%u\n", (unsigned)c.rx_no_lc_calls);
+ 		// SFR user: the other copy of a burst played, the talker's copy dropped, dual-path RX's held bursts and fixed frames
+diff --git a/core/dmr/call/dmr_call.c b/core/dmr/call/dmr_call.c
+index 6592d7d..f68c3eb 100644
+--- a/core/dmr/call/dmr_call.c
++++ b/core/dmr/call/dmr_call.c
+@@ -883,6 +883,21 @@ static void rx_play(const dmr_burst_t *b, uint32_t now, uint32_t slot)
+ 				TR_WHAT('d');
+ 				return;
+ 			}
++		} else if (missing != 0 && slot != 0 && s.last_voice_slot != 0 && !sfr_both()) {
++			// No more bursts are missing than the slots since the last one played have room for. A burst
++			// takes two slots and the modem's count of a burst's slot is one off at times (a deframe late in
++			// its slot): none fit in one or two slots, one in three or four. The HR_C7000 numbers some
++			// superframes A B C F D E (or A B C D F E, A B F C D E) with every burst there, one frame apart;
++			// concealing the gaps those numbers claim queued up to 18 lost frames with a superframe's 18
++			// real ones, twice what plays in the time, and the voice queue overflowed (issue 161). Not with
++			// an SFR's two copies: the repeat of an earlier burst can come right before the talker's next
++			uint32_t gap = slot - s.last_voice_slot;
++			uint8_t room = gap == 0 ? 0 : gap < 10u ? (uint8_t)((gap - 1u) / 2u) : 4;
++
++			if (missing > room) {
++				missing = room;
++				stats.rx_index_jumps++;
++			}
+ 		}
+ 		sink_lost((uint8_t)(missing * DMR_AMBE_FRAMES_PER_BURST));
+ 	}
+diff --git a/core/dmr/call/dmr_call.h b/core/dmr/call/dmr_call.h
+index 8ef5027..c9cea91 100644
+--- a/core/dmr/call/dmr_call.h
++++ b/core/dmr/call/dmr_call.h
+@@ -296,6 +296,7 @@ typedef struct {
+ 	uint32_t rx_voice_bursts;	// voice bursts handed to the sink (3 frames each)
+ 	uint32_t rx_lost_frames;	// frames reported lost to the sink (missing bursts, voice lost, no privacy key)
+ 	uint32_t rx_dup_dropped;	// voice bursts dropped as a repeated report of the previous one
++	uint32_t rx_index_jumps;	// voice bursts whose number claimed more missing bursts than the slots since the last had room for
+ 	uint32_t rx_enc_dropped;	// voice bursts not played: privacy without a key
+ 	uint32_t tx_calls;		// transmissions started
+ 	uint32_t tx_denied;		// PTT refused (any dmr_tx_error_t)
+diff --git a/docs/spec/debuglink.md b/docs/spec/debuglink.md
+index 7f74a1b..5deec41 100644
+--- a/docs/spec/debuglink.md
++++ b/docs/spec/debuglink.md
+@@ -335,7 +335,7 @@ short. View 5: the `cps.*` and `cpsf.*` keys moved from `storage` to `cps` (27),
+ | 1 | `channel` | `ch.name ch.rx_hz ch.tx_hz ch.mode ch.kind ch.bw ch.rx_tone ch.tx_tone ch.power ch.rx_only ch.color_code ch.timeslot ch.contact ch.listen_list ch.dmr_id ch.dmo ch.tone_burst ch.sfr` (`ch.sfr`: the stored SFR bytes A,B, `0,0` = none; `ch.kind`: the channel's kind, [channel-modes.md](channel-modes.md) 4, 0 a plain channel); with a tone search detector, `tone_search` (idle, wait, check, found, no_match) and `tone_search_tone` (the matching tone as `type:value`, `none:0` until a match) |
+ | 2 | `dmr` | `dmr.built dmr.active dmr.codec dmr.killed dmr.state dmr.phase dmr.tx_error dmr.own_id dmr.cc dmr.ts dmr.rx_cc dmr.rx_ts dmr.rmo dmr.repeater_up dmr.sfr_role dmr.sfr_rpt dmr.sfr_rx dmr.sfr_cwid dmr.sfr_cw dmr.sfr_cwid_sent dmr.sfr_cwid_cut dmr.target_id dmr.target_private dmr.target_name dmr.reply_active dmr.reply_s dmr.hear_all dmr.hear_all_latch dmr.focus_id dmr.focus_private dmr.one_shot dmr.underruns dmr.target_manual dmr.privacy dmr.alias_tx dmr.tx_alias voice.tx_mic_level_db voice.tx_mic_spread_db voice.tx_mic_zc voice.tx_mic_blocks`, and where the modem driver keeps them (`hal_dmr_modem_t.health`) `dmr.modem_stalls dmr.modem_stuck`, after the first of either `dmr.modem_lost_ms dmr.modem_lost_regs` (`dmr.modem_*`: modem interrupts the driver found lost and recovered from: transmissions dropped with no slot interrupt, requests found pending with no handler run; the first one's uptime in ms and four words in hex, the interrupt controller's as the driver's source lists them; any count above 0 is a lost interrupt) (`dmr.killed`: a Tier III kill is kept, no DMR until a factory reset; `dmr.tx_alias`: the alias text our calls send, empty when none; `voice.tx_mic_*`: the latest transmission's mic blocks (20 ms each, the board's samples before the gain scaling) as content, which a peak can't show: the 90th percentile block's level from the sample-to-sample differences (a high pass, so hum doesn't count; dB re 1 LSB rms in 3 dB steps), that minus the 10th percentile's (speech 20 dB and more, a floor or a hum a few), the median zero crossings a block (speech 5-40, white noise about 80) and the blocks counted; a cut mic reads as the ADC's floor: low level, no spread; in this section because `dmr_stats` is near the reply size) |
+ | 3 | `dmr_call` | `call.src call.dst call.group call.to_us call.encrypted call.emergency call.pi_header call.src_name call.dst_name call.late_entry call.alias_complete call.fid call.svc call.pi_alg call.pi_key call.alias call.rssi_dbm call.ms`, the same with `last.` (`src` to `dst_name`) and `last.ms`. Why received calls ended and what the filters dropped: `call.rx_end_term call.rx_end_sync call.rx_end_fade` (terminator, sync lost, faded), `call.rx_ts_dropped call.rx_cc_dropped` (wrong slot, wrong color code). The reverse channel heard while sending ([dmr-modem.md](dmr-modem.md)): `call.rc_good call.rc_bad call.rc_ceased call.rc_last`, here because `dmr_stats` fills a reply. The caller's ETSI GPS Info ([dmr-voice.md](dmr-voice.md) GPS Info): `call.gps_valid` (and `last.`), when 1 `call.gps_lat call.gps_lon` (degrees, 7 decimals) `call.gps_err` (position error code 0-7), when our own position is known `call.gps_dist_m call.gps_bearing` (degrees from north) |
+-| 4 | `dmr_stats` | call stack (`call.rx_calls rx_calls_played rx_late_entries rx_calls_resumed rx_voice_bursts rx_lost_frames rx_dup_dropped rx_enc_dropped rx_term_dropped rx_sfr_dup rx_sfr_direct rx_sfr_held rx_sfr_fixed tx_calls tx_denied tx_underruns evq_overflows rx_private_calls rx_emergency_calls rx_encrypted_calls rx_pi_headers rx_alias_complete tx_alias_lcs rx_gps tx_gps_lcs`), AMBE voice (`voice.rx_in rx_frames rx_concealed rx_silence rx_calls rx_queue_max rx_bad rx_lost rx_underruns rx_underrun_at rx_overflows rx_bit_errors tx_frames tx_overflows rx_peak rx_repeats tx_repeats`; `rx_underrun_at`: frames the call had played at its latest underrun; `rx_peak`: the largest decoded sample of the latest call that played, near 0 when the decoder is fed the wrong bits; `rx_repeats`: good frames equal to the call's previous good frame, near `rx_in` when the modem hands over the same stale voice bytes every burst; `tx_repeats`: encoded frames equal to the transmission's previous one (a stuck encoder, or a silent mic: the vocoder's silence frame again and again)). The vocoder's TX state is in the `dmr` section (2), as these counters fill most of a reply: `voice.tx_mic_peak`, the largest mic sample the board delivered in the latest transmission, 0 when the mic path gives nothing; `voice.tx_test`, RADIO op 33's test signal on; the encode options (`voice.enc_options` in force and `voice.enc_supported`, `VOCODER_OPT_*` bits in hex: 0x1 noise reduction, 0x2 tone frames, 0x4 AGC; `voice.enc_flags`, the flags word the codec was last given, only on boards that report it (the options reach the codec before the next frame it encodes, so after a change the word follows `voice.enc_options` from the next transmission), e.g. 0x1840 on the AMBE+2 hosts with both on; `dmr-voice.md` 6) |
++| 4 | `dmr_stats` | call stack (`call.rx_calls rx_calls_played rx_late_entries rx_calls_resumed rx_voice_bursts rx_lost_frames rx_dup_dropped rx_enc_dropped rx_term_dropped rx_index_jumps rx_sfr_dup rx_sfr_direct rx_sfr_held rx_sfr_fixed tx_calls tx_denied tx_underruns evq_overflows rx_private_calls rx_emergency_calls rx_encrypted_calls rx_pi_headers rx_alias_complete tx_alias_lcs rx_gps tx_gps_lcs`), AMBE voice (`voice.rx_in rx_frames rx_concealed rx_silence rx_calls rx_queue_max rx_bad rx_lost rx_underruns rx_underrun_at rx_overflows rx_bit_errors tx_frames tx_overflows rx_peak rx_repeats tx_repeats`; `rx_underrun_at`: frames the call had played at its latest underrun; `rx_peak`: the largest decoded sample of the latest call that played, near 0 when the decoder is fed the wrong bits; `rx_repeats`: good frames equal to the call's previous good frame, near `rx_in` when the modem hands over the same stale voice bytes every burst; `tx_repeats`: encoded frames equal to the transmission's previous one (a stuck encoder, or a silent mic: the vocoder's silence frame again and again)). The vocoder's TX state is in the `dmr` section (2), as these counters fill most of a reply: `voice.tx_mic_peak`, the largest mic sample the board delivered in the latest transmission, 0 when the mic path gives nothing; `voice.tx_test`, RADIO op 33's test signal on; the encode options (`voice.enc_options` in force and `voice.enc_supported`, `VOCODER_OPT_*` bits in hex: 0x1 noise reduction, 0x2 tone frames, 0x4 AGC; `voice.enc_flags`, the flags word the codec was last given, only on boards that report it (the options reach the codec before the next frame it encodes, so after a change the word follows `voice.enc_options` from the next transmission), e.g. 0x1840 on the AMBE+2 hosts with both on; `dmr-voice.md` 6) |
+ | 5 | `hotspot` | `hostlink` (idle / hotspot / cps), `hostlink.left` (why hotspot mode was last left: none / user / closed = DTR dropped / gone / idle), `hostlink.noise` (0xE0 starts that never opened an MMDVM session: line noise, counted since boot), `hs.running hs.transmitting hs.receiving hs.rx_hz hs.tx_hz hs.cc hs.src hs.dst hs.group hs.from_net` and the engine counters `hs.net_frames ... hs.enter_attempts hs.starts hs.stops` (counted since boot, across sessions); USB network builds `usb.network usb.net_up` and with the IP gateway `usb.boot_network` and `net.*` (`docs/spec/usb-network.md` 3, 5.4: `net.passthrough net.passthrough_active net.fixed_link net.link_ip net.link_in_force` among them, and `net.netif`, 1 when the board has a host netif) (the SFR keys moved to section 19 in view version 2, the PPP keys to section 26 in view version 4) |
+ | 6 | `link` | `uptime_ms ui.screen` (the screen's name, `docs/spec/ui.md` 2) `ui.depth ui.focus ui.count ui.locked` (`ui.unlock_key`: the key held to unlock, `quick`, `back` or `none`, a key map with neither, where auto lock never locks) `ui.banner ui.toast ui.query ui.draws` (`ui.dual`: 1 while the UI runs dual watch; it takes over one the debug link started, but not within 0.5 s of its own last watch ending) `input.idle_ms ui.backlight` (on a board whose display reports its panel, `hal_display_t.panel`: `display.panel_raw`, the factory's panel byte in hex or `none`; `display.panel_type`, the controller type in use; where the board has them, `display.panel_controller`, the controller family it recognized or `unknown`, `display.panel_source`, what chose the type (`id`, `factory`, `default`, `build`), and `display.panel_id` / `display.panel_id_reg`, the controller's ID bytes in hex from MIPI DCS 0x04 and from 0xDA-0xDC) `input.long_ms input.source input.raw_keys input.injected input.encoder_total input.enc_detents input.enc_transitions input.enc_illegal input.enc_reversals input.enc_steps` (on a board whose platform watches the encoder interrupt for a lost one: `input.enc_irqs`, interrupts taken, and `input.enc_stalls`, interrupts found lost and served by the scan) `input.enc_deferred input.ptt_downs` (where the platform has the record, `hal_system_t.irq_unhandled`: `irq.unhandled`, interrupts the fallback handler took and masked for good, 0 when all is well, and once above 0 `irq.unhandled_src`, the last such source) `dl.frames dl.bad_crc dl.too_long dl.timeouts` (last, so a full reply drops only these: after the first encoder stall, its state: `input.enc_stall_ms`, the uptime then, `input.enc_stall_handler`, 1 if the source's vector still pointed at the board's handler, `input.enc_stall_pic`, the interrupt controller's two mask words and request record, and `input.enc_stall_gpio`, the GPIO bank's pending, enabled and masked bits, three hex words each) |
+ | 7 | `features` | `scan.built scan` (off, zone, vfo, dual) `scan_phase` (listen, probe, hold, resume, paused) `scan_skipped scan_probes scan_synced`, `dual.a dual.b` (the dual watch channels: `vfo` or `vfo2` for the second VFO, or zone index:position; `-` while it is off) `dual.built dual.sel` (`a`, `b`; `-` off) `dual.at` (the one the receiver is on now: `a`, `b`, or `-`) `dual.receivers` (1: one receiver alternates; 2: a second receiver, `hal_rx2.h`) `dual.both` (1: the second receiver has the channel not selected now, and `dual.at` stays on the selected one; `radio-features.md` 2.1) `dual.busy` (bit 0 A, bit 1 B: a look in the wait after a call on the other channel found a signal there) `dual.stops` (dual watch stops asked for with SCAN, op 20), `tot_warning tone_burst roger vox_keyed vox_on vox.mic` (1: the radio reads its mic level, so VOX can work) `vox.level` (the mic level now, 0-100 on the VOX scale, `radio-features.md` 3.4; read from the board's hook on FM channels outside hotspot mode, with VOX on or off, else 0; an HR_C7000 radio's meter starts on the first read, which gives 0) `rx_sleeping rx_save.hw` (1: the radio driver can switch the receiver off for battery save) `battery` (ok, low, critical; `none` on a board without a battery, with `battery_pct` and `battery_mv` 0) `battery_pct battery_mv power_off` (a board that measures its DC input, `hal_power_t.supply_mv`, has `supply_mv` in place of `battery_pct` and `battery_mv`), `volume.soft` (1: no volume knob, the stored step is in force) `volume.sent` (percent last given to the board, -1 = none yet) `volume.src` (`none`, `knob`, `soft`, `override`) `volume.max` (16) `volume.step` (the stored step) `volume.override` (the debug link's step over the knob, -1 = none; `radio-features.md` 4.2), `beep.built beep.played beep.no_stream beep.blocks beep.stalls beep.busy`, `vibe.built vibe.motor` (1: the board has a vibration motor) `vibe.played vibe.busy` (`radio-features.md` 4.1), and the radio settings `set.tot_s set.tot_warn_s set.bcl set.roger_beep set.tx_inhibit set.scan_resume set.scan_hold_s set.scan_delay_ms set.scan_dwell_ms set.scan_priority set.beep_level set.key_beep set.dual_delay_ms set.vox set.vox_level set.vox_tail_ms set.rx_save set.rx_save_idle_s set.battery_off_s set.reply_s` (a number, or `codeplug` for the hang times; `docs/spec/radio-features.md`), `set.mic_gain` (the Mic gain step in effect, 0-10) `set.mic_gain_board` (1: the board sets it in its audio path for FM and DMR, `radio-features.md` 3.6) |
+diff --git a/docs/spec/dmr-voice.md b/docs/spec/dmr-voice.md
+index f7674e0..9c3efe8 100644
+--- a/docs/spec/dmr-voice.md
++++ b/docs/spec/dmr-voice.md
+@@ -208,6 +208,15 @@ A call lost for a moment, with no terminator heard, ends and has to be joined ag
+ same call is back, that takes one superframe instead of two, and it counts as one call
+ ([dmr-modem.md](dmr-modem.md) 2.4).
+ 
++A voice burst missing from a running call is concealed: the gap in the burst numbers (A to F) tells the voice sink how
++many frames to fill in. With a modem that counts slots (the HR_C6000 and HR_C7000 engines), no more bursts are filled
++in than the slots since the last one played have room for: none when the burst comes in the very next frame of its
++slot, whatever its number says, and `rx_index_jumps` counts the bursts cut back this way. The HR_C7000 numbers some
++superframes A B C F D E (also A B C D F E and A B F C D E) with every burst there; the gaps those numbers claim were
++concealed, up to 18 lost frames with a superframe's 18 real ones, twice what plays in the time, and the voice queue
++dropped as many (issue 161). Not for an SFR's two copies of a call, where the repeat of an earlier burst can come
++right before the talker's next one.
++
+ ## 5. Privacy
+ 
+ Basic privacy (`CONFIG_DMR_PRIVACY`): Motorola BP (key 1-255) and Anytone 16-bit BP (`dmrPrivacy.c`). The keystream
+diff --git a/tests/host/dmrCallTest.c b/tests/host/dmrCallTest.c
+index 64397b0..0a00ebb 100644
+--- a/tests/host/dmrCallTest.c
++++ b/tests/host/dmrCallTest.c
+@@ -3999,10 +3999,90 @@ static void test_issue161_lone_pi_report(void)
+ 	CHECK(sink_log.frames == 6 + 18 && sink_log.losts == 0);
+ }
+ 
++// A clear voice burst from a modem with a slot counter (sim_rx_slotted)
++static void rx_voice_slotted(uint8_t index, unsigned *frame)
++{
++	dmr_burst_t b;
++
++	memset(&b, 0, sizeof(b));
++	b.kind = DMR_BURST_VOICE;
++	b.voice_index = index;
++	b.sync = index == 0 ? DMR_SYNC_MS : DMR_SYNC_NONE;
++	b.cc = 1;
++	b.crc_ok = true;
++	b.in_step = true;
++	b.len = 27;
++	for (int f = 0; f < 3; f++) {
++		b.payload[f * 9] = (uint8_t)((*frame)++);
++		memset(&b.payload[f * 9 + 1], 0x55, 8);
++	}
++	sim_rx_slotted(&b);
++}
++
++// Voice bursts that arrive one TDMA frame apart are consecutive whatever their numbers say. The HR_C7000 numbered 65 of
++// 160 superframes of a reporter's calls A B C F D E, A B C D F E or A B F C D E, every burst there and two slots after
++// the last: the gaps those numbers claim were concealed, up to 18 lost frames queued with a superframe's 18 real ones,
++// and the full voice queue dropped as many (1662 lost, 1612 overflows in 1165 bursts). The slots since the last burst
++// bound what can be missing: a burst really missed (two frames later) is still concealed, and a modem without a slot
++// counter is judged by the numbers as before
++static void test_issue161_index_jumps(void)
++{
++	static const uint8_t order[6] = { 0, 1, 2, 5, 3, 4 };	// A B C F D E
++	dmr_call_config_t c = base_cfg();
++	dmr_call_stats_t st;
++	uint8_t lc[9];
++	unsigned frame = 1;
++
++	setup(&c);
++	mk_lc(lc, 0, TG_TALK, 9997030);
++	rx_header(lc, 1, 0, DMR_SYNC_MS, false);
++	run_ms(60);
++	for (int i = 0; i < 30; i++) {
++		rx_voice_slotted(order[i % 6], &frame);
++		run_ms(60);
++	}
++	dmr_call_get_stats(&st);
++	printf("# issue161 superframes numbered A B C F D E, slot counter: %u of 90 frames played, %u lost, %u jumps\n",
++	       sink_log.frames, sink_log.losts, (unsigned)st.rx_index_jumps);
++	CHECK(sink_log.frames == 90 && sink_log.losts == 0 && st.rx_index_jumps == 14 && st.rx_lost_frames == 0);
++	CHECK(V()->phase == DMR_CALL_PHASE_RX_VOICE);
++	// One burst (F, after the E above) missed on the air: A comes two frames after the last and the gap is concealed
++	run_ms(60);
++	rx_voice_slotted(0, &frame);
++	run_ms(60);
++	dmr_call_get_stats(&st);
++	CHECK(sink_log.frames == 93 && sink_log.losts == 3 && st.rx_index_jumps == 14);
++	// In step again: nothing more
++	rx_voice_slotted(1, &frame);
++	run_ms(60);
++	dmr_call_get_stats(&st);
++	CHECK(sink_log.frames == 96 && sink_log.losts == 3 && st.rx_index_jumps == 14);
++	// Three slots on (one missed burst reported early, or the next one late) with a number three ahead: one burst
++	// has room there, not three
++	run_ms(30);
++	rx_voice_slotted(5, &frame);
++	run_ms(60);
++	dmr_call_get_stats(&st);
++	CHECK(sink_log.frames == 99 && sink_log.losts == 6 && st.rx_index_jumps == 15);
++
++	// No slot counter: the numbers are all there is
++	setup(&c);
++	frame = 1;
++	rx_header(lc, 1, 0, DMR_SYNC_MS, false);
++	run_ms(60);
++	for (int i = 0; i < 6; i++) {
++		rx_voice_emb(order[i], 1, true, false, &frame, NULL);
++		run_ms(60);
++	}
++	dmr_call_get_stats(&st);
++	CHECK(sink_log.frames == 18 && sink_log.losts == 15 && st.rx_index_jumps == 0);
++}
++
+ int main(void)
+ {
+ 	test_issue161_bad_emb_color_code();
+ 	test_issue161_lone_pi_report();
++	test_issue161_index_jumps();
+ 	test_lc_pack();
+ 	test_rs129();
+ 	test_csbk();
+diff --git a/tests/host/sim/dmr_sim_modem.c b/tests/host/sim/dmr_sim_modem.c
+index fbbdb74..a514fa4 100644
+--- a/tests/host/sim/dmr_sim_modem.c
++++ b/tests/host/sim/dmr_sim_modem.c
+@@ -148,6 +148,11 @@ void sim_rx(const dmr_burst_t *b)
+ 	emit(DMR_EV_BURST_RX, b->ts, 0, b);
+ }
+ 
++void sim_rx_slotted(const dmr_burst_t *b)
++{
++	emit(DMR_EV_BURST_RX, b->ts, sim.slot != 0 ? sim.slot : 1u, b);
++}
++
+ void sim_event(uint8_t kind, int8_t ts)
+ {
+ 	emit(kind, ts, 0, NULL);
+diff --git a/tests/host/sim/dmr_sim_modem.h b/tests/host/sim/dmr_sim_modem.h
+index d8b01d7..627d593 100644
+--- a/tests/host/sim/dmr_sim_modem.h
++++ b/tests/host/sim/dmr_sim_modem.h
+@@ -102,6 +102,8 @@ void sim_reset(void);
+ void sim_slot(void);
+ // Deliver a received burst to the stack
+ void sim_rx(const dmr_burst_t *b);
++// The same from a modem with a slot counter (the HR_C6000 and HR_C7000 engines): the event carries sim_slot's count
++void sim_rx_slotted(const dmr_burst_t *b);
+ void sim_event(uint8_t kind, int8_t ts);
+ // A CACH short LC as a modem reports it: 28 bits and the CRC-8 received (DMR_EV_SHORT_LC)
+ void sim_short_lc(uint32_t slc, uint8_t crc);
