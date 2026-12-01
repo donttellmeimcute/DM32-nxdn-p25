@@ -1,0 +1,191 @@
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index d02250e..bead1ce 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -3897,15 +3897,9 @@ static void chinfo_item(uint16_t i, ui_item_t *it)
+ 			sb_onoff(&b, ch->dmo);
+ 		break;
+ #if CONFIG_DMR_CRC_DIAG
+-	case CE_CRC_DIAG: {
+-		uint32_t count;
+-		if (ch->dmr_crc_diag && !ui_view()->vfo && ui_view()->channel_number == ced_num &&
+-		    board.dmr->rx_crc_rejected(ced_num, &count))
+-			sb_u32(&b, count, 1);
+-		else
+-			sb_onoff(&b, ch->dmr_crc_diag);
++	case CE_CRC_DIAG:
++		sb_onoff(&b, ch->dmr_crc_diag);
+ 		break;
+-	}
+ #endif
+ 	case CE_BEEP:
+ 		sb_onoff(&b, !ch->no_beep);
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+index 14eb693..147c114 100644
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -144,7 +144,7 @@ Focus a row and press **OK**:
+ | RX CTCSS/DCS, TX CTCSS/DCS, typed | type a CTCSS tone with its tenths digit: **8 8 5** is 88.5, **1 3 1 8** is 131.8. Under 60 the digits are whole Hz: **6 7** is 67.0, **1 0 0** is 100.0. Start with **0** for a DCS code: **0 2 3** is D023N. **Back** takes the last digit back. For an inverted DCS code, turn the knob one step: each code's I follows its N (D023N, D023I, D025N) |
+ | Zones | opens every zone, marked "In" where the channel is. **OK** puts the channel in a zone or takes it out, saved at once. A new channel shows the row once saved |
+ | RX, TX, own ID | type the digits, **OK** keeps them, **Back** takes the last digit back. Digits outside the radio's bands are refused as you type; above 1 GHz that's nine digits, as in the VFO, with **Tools > RX past bands** On. A new RX moves TX with it, so a repeater keeps its offset. If the new RX is in another band (UHF to VHF), or TX would land outside the band, TX is set to the new RX. A frequency the radio only receives, GHz included, saves as an RX only channel in whatever mode you pick |
+-| CRC rejects (DMR, where supported) | turns the checksum reject counter on or off for the channel. It starts at zero when you tune to the saved channel. The row shows the current count while that channel is selected |
++| CRC rejects (DMR, where supported) | turns the checksum reject counter on or off for the channel. When enabled, the count starts at zero when you select the saved channel. The debug link reports it as `call.rx_crc_rejected` |
+ | Name | opens text entry (below) |
+ | TX contact, RX group list | opens the list of contacts or group lists; type letters to find one |
+ 
+diff --git a/drivers/modem/hrc7000/hrc7000_dmr.c b/drivers/modem/hrc7000/hrc7000_dmr.c
+index f740063..bc0d18d 100644
+--- a/drivers/modem/hrc7000/hrc7000_dmr.c
++++ b/drivers/modem/hrc7000/hrc7000_dmr.c
+@@ -855,7 +855,7 @@ static void rx_burst(hrc7000_dmr_t *e)
+ 	bool header = s.kind != DMR_BURST_VOICE && s.kind != DMR_BURST_RATE_12_DATA && s.kind != DMR_BURST_RATE_34_DATA &&
+ 		      s.kind != DMR_BURST_RATE_1_DATA && s.kind != DMR_BURST_MBC_CONT;
+ 	uint8_t recovered[DMR_LC_FULL_BYTES];
+-	bool recovered_lc = false;
++	bool recovered_header = false;
+ 	if (!s.crc_ok) {
+ 		e->st.rx_crc_err++;
+ 		// Headers and CSBKs with a bad CRC are dropped (dmr-modem.md 2.2), except while we send: the chip's verdict
+@@ -866,18 +866,24 @@ static void rx_burst(hrc7000_dmr_t *e)
+ 		if (header && e->tx_state == TXS_IDLE && !recheck) {
+ 			bool voice_header = s.kind == DMR_BURST_VOICE_LC_HEADER;
+ 			bool voice_lc = voice_header || s.kind == DMR_BURST_TERMINATOR_LC;
+-			if (voice_lc && !(rti & RTI_GOLAY)) {
+-				// The chip supplies the complete RS codeword. Admit it only if standard parity can be recovered.
+-				uint8_t lc[DMR_LC_BYTES];
+-				uint8_t mask = voice_header ? DMR_RS_MASK_VOICE_HEADER : DMR_RS_MASK_TERMINATOR;
++			bool pi_header = s.kind == DMR_BURST_PI_HEADER;
++			if ((voice_lc || pi_header) && !(rti & RTI_GOLAY)) {
+ 				for (uint8_t i = 0; i < sizeof recovered; i++)
+ 					recovered[i] = e->dev->buf[C7_RX_RAM + i];
+-				if (dmr_lc_decode_full(recovered, mask, lc) >= 0) {
+-					dmr_lc_encode_full(lc, mask, recovered);
+-					recovered_lc = s.crc_ok = true;
++				if (pi_header) {
++					// Recheck the received PI CRC before counting it as a drop or losing cipher synchronization.
++					uint16_t crc = dmr_crc_ccitt(recovered, 10) ^ DMR_CRC_MASK_PI;
++					recovered_header = recovered[10] == (uint8_t)(crc >> 8) && recovered[11] == (uint8_t)crc;
++				} else {
++					uint8_t lc[DMR_LC_BYTES];
++					uint8_t mask = voice_header ? DMR_RS_MASK_VOICE_HEADER : DMR_RS_MASK_TERMINATOR;
++					if (dmr_lc_decode_full(recovered, mask, lc) >= 0) {
++						dmr_lc_encode_full(lc, mask, recovered);
++						recovered_header = true;
++					}
+ 				}
+ 			}
+-			if (!recovered_lc) {
++			if (!recovered_header) {
+ #if CONFIG_DMR_CRC_DIAG
+ 				// A Golay-only failure of the slot type is separate from CRC-16 and voice LC parity.
+ 				if (e->crc_diag_channel && s.kind != DMR_BURST_IDLE && (rti & (voice_lc ? RTI_RS : RTI_CRC16)))
+@@ -885,6 +891,7 @@ static void rx_burst(hrc7000_dmr_t *e)
+ #endif
+ 				return;
+ 			}
++			s.crc_ok = true;
+ 		}
+ 	}
+ 	hrc7000_dmr_evslot_t *slot = ev_alloc(e);
+@@ -921,7 +928,7 @@ static void rx_burst(hrc7000_dmr_t *e)
+ 		e->voice_slot_tick[s.chip_slot] = e->tick;
+ 		e->st.rx_voice++;
+ 	} else {
+-		if (recovered_lc) {
++		if (recovered_header) {
+ 			memcpy(b->payload, recovered, sizeof recovered);
+ 		} else {
+ 			for (uint8_t i = 0; i < b->len; i++)
+diff --git a/tests/host/codeplugEditTest.c b/tests/host/codeplugEditTest.c
+index 63de75a..49bd5f8 100644
+--- a/tests/host/codeplugEditTest.c
++++ b/tests/host/codeplugEditTest.c
+@@ -215,17 +215,22 @@ static void test_dmr_crc_diag_channel(void)
+ 	fresh();
+ 	channel_t ch = make("DMR diagnostics", 433000000, 433000000), back;
+ 	ch.mode = RADIO_MODE_DMR;
++	ch.dmr_privacy = CP_DMR_PRIV_AES128;
++	ch.dmr_privacy_key = 98;
+ 	CHECK(codeplug_set_channel(10, &ch));
+ 	CHECK(codeplug_channel(10, &back) && !back.dmr_crc_diag);
++	CHECK(back.dmr_privacy == CP_DMR_PRIV_AES128 && back.dmr_privacy_key == 98 && !back.rx_only);
+ 
+-	ch.dmr_crc_diag = true;
+-	CHECK(codeplug_set_channel(10, &ch));
++	back.dmr_crc_diag = true;
++	CHECK(codeplug_set_channel(10, &back));
+ 	CHECK(codeplug_init() == CODEPLUG_OPENFW);
+ 	CHECK(codeplug_channel(10, &back) && back.dmr_crc_diag && !back.accept_bad_crc);
++	CHECK(back.dmr_privacy == CP_DMR_PRIV_AES128 && back.dmr_privacy_key == 98 && !back.rx_only);
+ 
+-	ch.dmr_crc_diag = false;
+-	CHECK(codeplug_set_channel(10, &ch));
++	back.dmr_crc_diag = false;
++	CHECK(codeplug_set_channel(10, &back));
+ 	CHECK(codeplug_channel(10, &back) && !back.dmr_crc_diag);
++	CHECK(back.dmr_privacy == CP_DMR_PRIV_AES128 && back.dmr_privacy_key == 98 && !back.rx_only);
+ 
+ 	ch.dmr_crc_diag = true;
+ 	CHECK(codeplug_set_channel(10, &ch));
+diff --git a/tests/host/hrc7000DmrTest.c b/tests/host/hrc7000DmrTest.c
+index 3b073bd..8ac261d 100644
+--- a/tests/host/hrc7000DmrTest.c
++++ b/tests/host/hrc7000DmrTest.c
+@@ -199,7 +199,25 @@ static void test_crc_diagnostics(void)
+ 	hrc7000_dmr_set_rx_crc_diag(&eng, 8);
+ 	CHECK(!hrc7000_dmr_rx_crc_rejected(&eng, 7, &count));
+ 	CHECK(hrc7000_dmr_rx_crc_rejected(&eng, 8, &count) && count == 0);
++
++	uint8_t pi[12] = { 0x25, 0x10, 7, 1, 2, 3, 4, 0, 0, 9 };
++	dmr_crc16_append(pi, DMR_CRC_MASK_PI);
++	memcpy(buf + C7_RX_RAM, pi, sizeof pi);
++	uint32_t pi_status = rti(0, DMR_BURST_PI_HEADER, 3, 0, 0, 0) | (1u << 26);
++	dmr_burst_t burst;
++	deframe(pi_status);
++	CHECK(count_kind(DMR_EV_BURST_RX, &burst) == 1 && burst.crc_ok && burst.kind == DMR_BURST_PI_HEADER &&
++	      burst.len == sizeof pi && memcmp(burst.payload, pi, sizeof pi) == 0 && eng.st.rx_crc_rejected == 0);
++	deframe(pi_status | (1u << 29));
++	CHECK(count_kind(DMR_EV_BURST_RX, NULL) == 0);
++	buf[C7_RX_RAM + 6] ^= 1;
++	deframe(pi_status);
++	CHECK(count_kind(DMR_EV_BURST_RX, NULL) == 0 && eng.st.rx_crc_rejected > 0);
++
+ 	hrc7000_dmr_set_rx_crc_diag(&eng, 0);
++	memcpy(buf + C7_RX_RAM, pi, sizeof pi);
++	deframe(pi_status);
++	CHECK(count_kind(DMR_EV_BURST_RX, &burst) == 1 && burst.crc_ok && burst.kind == DMR_BURST_PI_HEADER);
+ 	deframe(csbk | (1u << 26));
+ 	CHECK(count_kind(DMR_EV_BURST_RX, NULL) == 0 && eng.st.rx_crc_rejected == 0);
+ 	CHECK(!hrc7000_dmr_rx_crc_rejected(&eng, 8, &count));
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 5233375..fc64376 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -2438,10 +2438,25 @@ static void dmr_crc_diag_checks(void)
+ 	sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
+ 	sim_enable_crc_diag();
+ 	if (!sim_run("ok 5 ok down down down down down down down down down down down down down "
+-		     "expect:focus=CRC_rejects expect:hides=7654 ok long:ok expect:toast=Saved_channel_3 "
+-		     "expect:shows=7654", err, sizeof err)) {
++		     "expect:focus=CRC_rejects", err, sizeof err)) {
+ 		printf("FAIL DMR CRC diagnostics: %s\n", err);
+ 		fails++;
++		return;
++	}
++	ui_item_t row = { 0 };
++	ui_scr[SCR_CHANNEL]->item(ui_frame()->focus, &row);
++	if (strcmp(row.value, "Off") != 0) {
++		printf("FAIL DMR CRC diagnostics disabled: %s\n", row.value);
++		fails++;
++	}
++	if (!sim_run("ok long:ok expect:toast=Saved_channel_3 expect:hides=7654", err, sizeof err)) {
++		printf("FAIL DMR CRC diagnostics: %s\n", err);
++		fails++;
++	}
++	ui_scr[SCR_CHANNEL]->item(ui_frame()->focus, &row);
++	if (strcmp(row.value, "On") != 0) {
++		printf("FAIL DMR CRC diagnostics enabled: %s\n", row.value);
++		fails++;
+ 	}
+ }
+ #endif

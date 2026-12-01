@@ -279,7 +279,7 @@ index a931e07..85f36bf 100644
  
  	if (!c->played) {
  		gfx_text_fit(f, c->enc ? TR(CALL_WHY_ENCRYPTED, "Encrypted: not played") :
-@@ -2718,13 +2787,14 @@ static void air_call_line(const air_call_t *c, const font_t *f, int y)
+@@ -2718,16 +2787,17 @@ static void air_call_line(const air_call_t *c, const font_t *f, int y)
  			}
  			sb_str(&b, " " GLYPH_ARROW " ");
  		}
@@ -301,6 +301,9 @@ index a931e07..85f36bf 100644
 +			sb_init(&b, buf, sizeof buf);
 +			sb_str(&b, c->dst_name);
 +			break;
+ 		}
+ 		if (gfx_text_width(f, buf) <= room)
+ 			break;
 @@ -2790,7 +2860,7 @@ static void draw_activity(const radio_view_t *v, const ui_state_t *s)
  		air_call_t ac;
  		bool air_rx = air_call(v, &ac);
