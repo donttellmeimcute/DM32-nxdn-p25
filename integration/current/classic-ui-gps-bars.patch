@@ -12,7 +12,7 @@ diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
 diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
 --- a/core/ui/ui_app.c
 +++ b/core/ui/ui_app.c
-@@ -3169,12 +3169,26 @@
+@@ -3169,12 +3169,30 @@
  #endif
  	if (now - last_refresh >= (fast ? REFRESH_FAST_MS : REFRESH_MS)) {
  #if CONFIG_GPS
@@ -25,10 +25,14 @@ diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
 +        // The receiver service already rejects disabled/stale GPS. Use it as the
 +        // source of truth, just like the GPS Status screen, on every screen.
 +        ui_position_t pos;
-+        ui_st.gps_status = UI_GPS_OFF;
++        // Preserve the old GPS-setting gate for the non-Classic dish. The
++        // Classic bars deliberately use receiver freshness independently.
++        bool legacy_gps = stack[sp].scr == SCR_HOME &&
++            (ui_svc_features() & UI_FEAT_GPS) && ui_svc_setting_get(UI_SET_GPS) != 0;
++        ui_st.gps_status = legacy_gps ? UI_GPS_SEARCHING : UI_GPS_OFF;
 +        ui_st.gps_bars = 0;
 +        if (ui_svc_position(&pos)) {
-+            ui_st.gps_status = pos.fix ? UI_GPS_FIX : UI_GPS_SEARCHING;
++            if (legacy_gps && pos.fix) ui_st.gps_status = UI_GPS_FIX;
 +            if (pos.fix) ui_st.gps_bars = 4;
 +            else {
 +#if CONFIG_GPS_SKY
