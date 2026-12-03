@@ -160,6 +160,7 @@ PATCHES = (
 	'issue79-ysf-channel-deviation.patch',
 	'dm32-vfo-broadcast.patch',
 	'ysf-caller-crc.patch',
+	"remove-tx-guard.patch",
 )
 
 
