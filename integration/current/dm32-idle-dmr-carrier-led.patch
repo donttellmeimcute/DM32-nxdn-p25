@@ -1,0 +1,477 @@
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index 99d370e..9cdd854 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -87,7 +87,7 @@ typedef enum { RADIO_VOX_OFF, RADIO_VOX_CHANNEL, RADIO_VOX_ALL } radio_vox_t;
+ #define RADIO_ZONE_SCAN_DWELL_MS	RADIO_ZONE_SCAN_DWELL_MIN_MS
+ #define RADIO_ZONE_SCAN_DWELL_MAX_MS	500u
+ 
+-typedef enum { RADIO_LED_NORMAL, RADIO_LED_SCAN_AMBER, RADIO_LED_OFF } radio_led_mode_t;
++typedef enum { RADIO_LED_NORMAL, RADIO_LED_SCAN_AMBER, RADIO_LED_OFF, RADIO_LED_CARRIER } radio_led_mode_t;
+ typedef enum { RADIO_PERMIT_DEFAULT, RADIO_PERMIT_CHIRP, RADIO_PERMIT_TRIPLE } radio_permit_style_t;
+ enum { RADIO_FM_ROGER_OFF, RADIO_FM_ROGER_CLASSIC, RADIO_FM_ROGER_MDC };
+ 
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 3f0c8b7..9c1035b 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -885,6 +885,17 @@ static void outputs(radio_sm_t *sm)
+ 	if (bcast) {
+ 		green = false;	// a broadcast station playing isn't a call: the LED stays dark (after dual watch's use above)
+ 	}
++	if (sm->set.led_mode == RADIO_LED_CARRIER) {
++		bool receiver_busy = tx || sm->view.rx_sleeping || sm->hotspot || BENCH_HELD(sm);
++#if CONFIG_SFR
++		receiver_busy = receiver_busy || sm->sfr_rpt;
++#endif
++		if (receiver_busy)
++			sm->led_carrier = false;
++		// Add RF activity after speaker arbitration, so an undecoded signal cannot take the speaker.
++		if (!bcast)
++			green = sm->led_carrier || (!fm && green);
++	}
+ 	led_signals(sm, &red, &green);
+ 	if (sm->green_out != (int8_t)green) {
+ 		sm->green_out = (int8_t)green;
+@@ -1031,6 +1042,7 @@ static void satellite_apply_pending(radio_sm_t *sm, uint32_t now_ms);
+ 
+ static bool tune(radio_sm_t *sm, uint32_t now_ms)
+ {
++	sm->led_carrier = false;
+ #if CONFIG_SATELLITE_TLE
+ 	if ((sm->satellite_session || (sm->satellite_pending && sm->satellite_restore_config_pending)) &&
+ 	    !satellite_same_channel(sm)) {
+@@ -1667,6 +1679,24 @@ static bool carrier_heard(const radio_sm_t *sm, uint8_t noise)
+ 	return noise < radio_sm_squelch_open_below(sq) + fm_squelch_open_margin(sm, sq);
+ }
+ 
++#if CONFIG_DMR || CONFIG_AIR
++// Digital noise readings can stay high on a signal. Use the scan's RF strength threshold at the current squelch level.
++static bool dmr_strength_heard(const radio_sm_t *sm, int16_t rssi_dbm)
++{
++	uint8_t sq = sm->view.squelch != 0 ? sm->view.squelch : RADIO_SQUELCH_DEFAULT;
++	if (sq > RADIO_SQUELCH_MAX)
++		sq = RADIO_SQUELCH_MAX;
++	int16_t above = (int16_t)((sq - 1) * RADIO_SQL_DB_PER_STEP);
++#if CONFIG_SCAN
++	int16_t floor_dbm;
++	if (scan_on(&sm->scan) && scan_floor(&sm->scan, &floor_dbm) &&
++	    rssi_dbm <= floor_dbm + RADIO_DMR_SQL_L1_FLOOR_DB + above)
++		return false;
++#endif
++	return rssi_dbm > RADIO_DMR_SQL_L1_DBM + above;
++}
++#endif
++
+ #if CONFIG_TONE_SCAN
+ #define TONE_SCAN_LIMIT_MS 120000u
+ #define TONE_SCAN_CTCSS_MS 325u
+@@ -5544,23 +5574,6 @@ static void dual_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms
+ }
+ #endif
+ 
+-#if CONFIG_DMR || CONFIG_AIR
+-// A DMR, P25, NXDN or YSF carrier by its signal strength at the squelch level (the default level when the squelch is open):
+-// the board's digital mode, whose noise reading may not follow the signal (gotchas 17.3)
+-static bool dmr_strength_heard(const radio_sm_t *sm, int16_t rssi_dbm)
+-{
+-	uint8_t sq = sm->view.squelch != 0 ? sm->view.squelch : RADIO_SQUELCH_DEFAULT;
+-	if (sq > RADIO_SQUELCH_MAX) {
+-		sq = RADIO_SQUELCH_MAX;
+-	}
+-	int16_t above = (int16_t)((sq - 1) * RADIO_SQL_DB_PER_STEP), floor_dbm;
+-	if (scan_floor(&sm->scan, &floor_dbm) && rssi_dbm <= floor_dbm + RADIO_DMR_SQL_L1_FLOOR_DB + above) {
+-		return false;
+-	}
+-	return rssi_dbm > RADIO_DMR_SQL_L1_DBM + above;
+-}
+-#endif
+-
+ // The signal strength also counts on digital modes, whose noise reading can stay high on a burst. Only use it
+ // after the settle: a reading right after a retune can belong to the previous frequency (gotchas 17.3–17.4).
+ static bool scan_carrier_heard(const radio_sm_t *sm, const radio_status_t *st, uint32_t now_ms)
+@@ -6447,6 +6460,7 @@ static void aprs_rf_start(radio_sm_t *sm, uint32_t now_ms)
+ 		board.radio->set_mode(RADIO_MODE_FM);
+ 	}
+ 	sm->aprs_phase = APRS_RF_LISTEN;
++	sm->led_carrier = false;
+ 	sm->aprs_ms = now_ms;
+ 	sm->aprs_listen_ms = now_ms;
+ 	sm->aprs_rand ^= now_ms;
+@@ -8987,7 +9001,7 @@ static void settings_to_radio(const settings_t *st, radio_settings_t *s)
+ 		s->bcast_step = (uint8_t)(st->rs_bcast_step - 1u);
+ 		clamp_settings(s);
+ 	}
+-	s->led_mode = st->rs_led_mode <= RADIO_LED_OFF ? st->rs_led_mode : RADIO_LED_NORMAL;
++	s->led_mode = st->rs_led_mode <= RADIO_LED_CARRIER ? st->rs_led_mode : RADIO_LED_NORMAL;
+ 	s->scan_lo_hz = st->rs_scan_lo_hz;
+ 	s->scan_hi_hz = st->rs_scan_hi_hz;
+ 	s->permit_style = st->rs_permit_style <= RADIO_PERMIT_TRIPLE ? st->rs_permit_style : RADIO_PERMIT_DEFAULT;
+@@ -9089,7 +9103,7 @@ static void use_settings(radio_sm_t *sm, const radio_settings_t *s, uint32_t now
+ #endif
+ 	sm->set = *s;
+ 	clamp_settings(&sm->set);
+-	if (sm->set.led_mode > RADIO_LED_OFF)
++	if (sm->set.led_mode > RADIO_LED_CARRIER)
+ 		sm->set.led_mode = RADIO_LED_NORMAL;
+ 	if (sm->set.permit_style > RADIO_PERMIT_TRIPLE)
+ 		sm->set.permit_style = RADIO_PERMIT_DEFAULT;
+@@ -11867,10 +11881,23 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ 	}
+ #endif
+ 	sm->view.noise = st.noise;
++	bool carrier_led = false;
++	if (sm->set.led_mode == RADIO_LED_CARRIER && own_rx && sm->view.state != RS_TX &&
++	    !sm->hotspot && !sm->view.bcast && !sm->view.am_unavailable && !parked(&sm->view.ch)) {
++		carrier_led = st.carrier || carrier_heard(sm, st.noise);
++#if CONFIG_DMR || CONFIG_AIR
++		carrier_led = carrier_led || (sm->view.ch.mode != RADIO_MODE_FM &&
++			st.rssi_dbm < 0 && dmr_strength_heard(sm, st.rssi_dbm));
++#endif
++	}
++	bool carrier_led_changed = sm->led_carrier != carrier_led;
++	sm->led_carrier = carrier_led;
+ #if CONFIG_TONE_SCAN
+ 	if (tone_scan_active(sm)) {
+ 		activity(sm, now_ms);
+ 		tone_scan_poll(sm, &st, now_ms);
++		if (carrier_led_changed)
++			outputs(sm);
+ 		return;
+ 	}
+ #endif
+@@ -11914,6 +11941,8 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ 	}
+ #endif
+ #endif
++	if (carrier_led_changed)
++		outputs(sm);
+ #if CONFIG_VOX
+ 	vox_poll(sm, now_ms);
+ 	if (vox_enabled(sm) != sm->view.vox_on) {
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 329884f..15b9f10 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -399,6 +399,7 @@ typedef struct {
+ #endif
+ 	int8_t green_out;
+ 	int8_t red_out;
++	bool led_carrier;		// RF activity on the channel receiver, sampled by radio_sm_poll()
+ 	// The LEDs' timed signals (outputs()): led_now is the time of the entry point that runs last (poll, tick,
+ 	// request), since outputs() is called from everywhere without one
+ 	uint32_t led_now;
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index ffbf111..2aed2f7 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -2022,12 +2022,12 @@ msgctxt "HINT_OK_CHOOSE_MORE_BACK"
+ msgid "OK choose  # more  Back"
+ msgstr "OK elegir  # más  Atrás"
+ 
+-#: core/ui/ui_menus.c core/ui/ui_screens.c
++#: core/ui/ui_menus.c
+ msgctxt "CALL_VALUE_TO_YOU"
+ msgid "To you"
+ msgstr "A ti"
+ 
+-#: core/ui/ui_menus.c core/ui/ui_screens.c
++#: core/ui/ui_menus.c
+ msgctxt "VALUE_PRIVATE"
+ msgid "Private"
+ msgstr "Privada"
+@@ -4562,6 +4562,11 @@ msgctxt "SET_VALUE_SCAN_AMBER"
+ msgid "Scan amber"
+ msgstr "Ámbar al escanear"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_RX_CARRIER"
++msgid "RX carrier"
++msgstr "Portadora RX"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_BRIGHTNESS"
+ msgid "Brightness"
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 2ebb1d9..1e17a37 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -8814,11 +8814,13 @@ static const int16_t v_led_mode[] = { RADIO_LED_NORMAL,
+ #if CONFIG_SCAN
+ 	RADIO_LED_SCAN_AMBER,
+ #endif
++	RADIO_LED_CARRIER,
+ 	RADIO_LED_OFF };
+ static const tr_id_t n_led_mode[] = { TRN(VALUE_DEFAULT, "Default"),
+ #if CONFIG_SCAN
+ 	TRN(SET_VALUE_SCAN_AMBER, "Scan amber"),
+ #endif
++	TRN(SET_VALUE_RX_CARRIER, "RX carrier"),
+ 	TRN(VALUE_OFF, "Off") };
+ 
+ static const set_item_t s_display[] = {
+@@ -8841,7 +8843,7 @@ static const set_item_t s_display[] = {
+ 		v_style, n_style),
+ 	TOGGLE(TRN(SET_LABEL_LARGE_CHANNEL_NAME, "Large channel name"), "Home Pink frequency name", UI_SET_HOME_NAME_FIRST),
+ #endif
+-	LIST(TRN(SET_LABEL_STATUS_LEDS, "Status LEDs"), "light amber blink scan", UI_SET_RADIO_LED_MODE, v_led_mode, n_led_mode),
++	LIST(TRN(SET_LABEL_STATUS_LEDS, "Status LEDs"), "light amber blink scan signal carrier", UI_SET_RADIO_LED_MODE, v_led_mode, n_led_mode),
+ 	TOGGLE(TRN(SET_LABEL_HOME_ZONE, "Zone name on Home"), "display current zone name", UI_SET_HOME_ZONE),
+ #if CONFIG_UI_COLOR
+ 	LIST(TRN(SET_LABEL_HOME_TEXT_COLOR, "Home text color"), "home foreground", UI_SET_HOME_TEXT_COLOR, v_accent, n_accent),
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index ad9c33a..b6bc8a1 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -2622,9 +2622,22 @@ static void draw_chips_dmr(const radio_view_t *v, const ui_state_t *s)
+ 		gfx_text(f, x, L->chips_y, priv, ui_col.priv);
+ }
+ 
+-// Activity on Home, DMR idle: the last call heard. Two lines where they fit (the caller, then where and when), else
+-// one line where the caller's name gives way first: "Joe Smith" / "TG 91, 11s ago", or "Joe Smith  TG 91 11s ago"
+-// Use the existing DMR recent list, without enlarging any radio view or duplicating its history.
++// Idle Home has room for the callsign or numeric ID. Database labels can append a name after the first space.
++static void dmr_idle_identity(char *text)
++{
++	for (int i = 0; i < 7 && *text && *text != ' '; i++) {
++#if CONFIG_LANG_ZH
++		int len;
++		gfx_utf8_next(text, &len);
++		text += len;
++#else
++		text++;
++#endif
++	}
++	*text = 0;
++}
++
++// Use the existing DMR history. The active call screens also show destination and age on their history rows.
+ static int draw_dmr_recent(const radio_view_t *v, const ui_state_t *s, int y)
+ {
+ 	const font_t *f = ui_layout.small;
+@@ -2640,19 +2653,26 @@ static int draw_dmr_recent(const radio_view_t *v, const ui_state_t *s, int y)
+ 		sb_init(&b, who, sizeof who);
+ 		if (r->out)
+ 			sb_str(&b, GLYPH_ARROW);
++		char *identity = b.p;
+ 		if (r->name[0])
+ 			sb_str(&b, r->name);
+ 		else
+ 			sb_u32(&b, r->out ? r->dst : r->src, 1);
+-		sb_init(&b, right, sizeof right);
+-		sb_str(&b, r->group ? "TG " : "PC ");
+-		sb_u32(&b, r->dst, 1);
+-		sb_chr(&b, ' ');
+-		sb_age(&b, s->now_ms - r->ms);
+-		gfx_text_fit(f, right, w - 7 * f->w, fit, sizeof fit);
+-		int rw = gfx_text_width(f, fit);
+-		gfx_text(f, w - rw, y, fit, ui_col.dim);
+-		gfx_text_fit(f, who, w - rw - f->w, fit, sizeof fit);
++		int room = w;
++		if (v->state == RS_IDLE) {
++			dmr_idle_identity(identity);
++		} else {
++			sb_init(&b, right, sizeof right);
++			sb_str(&b, r->group ? "TG " : "PC ");
++			sb_u32(&b, r->dst, 1);
++			sb_chr(&b, ' ');
++			sb_age(&b, s->now_ms - r->ms);
++			gfx_text_fit(f, right, w - 7 * f->w, fit, sizeof fit);
++			int rw = gfx_text_width(f, fit);
++			gfx_text(f, w - rw, y, fit, ui_col.dim);
++			room -= rw + f->w;
++		}
++		gfx_text_fit(f, who, room, fit, sizeof fit);
+ 		gfx_text(f, 0, y, fit, ui_col.fg);
+ 		y += f->h + 2;
+ 	}
+@@ -2666,7 +2686,7 @@ static void draw_last_heard(const radio_view_t *v, const ui_state_t *s, int y)
+ 	const font_t *sm = ui_layout.small;
+ 	const radio_dmr_view_t *d = &v->dmr;
+ 	int w = gfx_width();
+-	char who[24], where[48], fit[48];
++	char who[24], fit[24];
+ 	sbuf_t b;
+ 	if (d->last_ms == 0) {
+ 		const char *empty = TR(EMPTY_NO_CALLS_HEARD, "No calls heard yet");
+@@ -2679,28 +2699,9 @@ static void draw_last_heard(const radio_view_t *v, const ui_state_t *s, int y)
+ 	}
+ 	sb_init(&b, who, sizeof who);
+ 	sb_caller(&b, &d->last);
+-	sb_init(&b, where, sizeof where);
+-	if (d->last.group) {
+-		sb_str(&b, "TG ");
+-		sb_u32(&b, d->last.dst, 1);
+-	} else {
+-		sb_str(&b, d->last.to_us ? TR(CALL_VALUE_TO_YOU, "To you") : TR(VALUE_PRIVATE, "Private"));
+-	}
+-	sb_chr(&b, ' ');
+-	sb_age(&b, s->now_ms - d->last_ms);
+-	if (ui_layout.activity_h >= 2 * sm->h) {
+-		gfx_text_fit(sm, who, w, fit, sizeof fit);
+-		gfx_text(sm, 0, y, fit, ui_col.fg);
+-		gfx_text_fit(sm, where, w, fit, sizeof fit);
+-		gfx_text(sm, 0, y + sm->h, fit, ui_col.dim);
+-		return;
+-	}
+-	// One line: where and when on the right as the longest form that leaves the name 6 characters, the name before it
++	dmr_idle_identity(who);
+ 	y += (ui_layout.activity_h - sm->h) / 2;
+-	gfx_text_fit(sm, where, w - 7 * sm->w, fit, sizeof fit);
+-	int ww = gfx_text_width(sm, fit);
+-	gfx_text(sm, w - ww, y, fit, ui_col.dim);
+-	gfx_text_fit(sm, who, w - ww - sm->w, fit, sizeof fit);
++	gfx_text_fit(sm, who, w, fit, sizeof fit);
+ 	gfx_text(sm, 0, y, fit, ui_col.fg);
+ }
+ 
+@@ -4056,6 +4057,7 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+     } else {
+         const char *last = NULL;
+         uint32_t age = 0;
++        bool dmr_idle = v->ch.mode == RADIO_MODE_DMR && v->state == RS_IDLE;
+         char lastbuf[CODEPLUG_NAME_LEN + 12];
+         if (idx >= 0) {
+             const classic_recent_t *r = &classic_recent[idx];
+@@ -4067,6 +4069,8 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+ #if CONFIG_DMR
+         else if (v->ch.mode == RADIO_MODE_DMR && v->dmr.last_ms) {
+             sb_init(&b, lastbuf, sizeof lastbuf); sb_caller(&b, &v->dmr.last);
++            if (dmr_idle)
++                dmr_idle_identity(lastbuf);
+             last = lastbuf; age = s->now_ms - v->dmr.last_ms;
+         }
+ #endif
+@@ -4085,7 +4089,7 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+                 call_line(sm, y, buf, ui_col.dim);
+             } else
+ #endif
+-            if (!rx && last) {
++            if (!rx && last && !dmr_idle) {
+                 sb_init(&b, buf, sizeof buf);
+ #if CONFIG_DMR
+                 if (v->ch.mode == RADIO_MODE_DMR) { sb_str(&b, "ID "); sb_u32(&b, v->dmr.last.src, 1); sb_chr(&b, ' '); }
+diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
+index 8e30ffd..6ca25a1 100644
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -756,7 +756,9 @@ over that (`radio_sm.c` `led_signals`, the times in `radio_sm.h`), for radios wi
+ | The PTT line stuck low, which only a power cycle releases ([gotchas.md](gotchas.md) 16.5) | red and green in turn, 125 ms each, until the power cycle |
+ 
+ Settings > Display > Status LEDs can disable both indicators. Scan amber lights red and green together for 125 ms
+-per second while a zone or VFO scan searches, yielding to receive, transmit and timed PTT indications.
++per second while a zone or VFO scan searches, yielding to receive, transmit and timed PTT indications. RX carrier
++lights green when the tuned receiver detects RF activity, including a signal that fails the receive tone or digital
++decode. Squelch, audio and scan decisions continue to use their own filters.
+ 
+ Once the repeater answers and the voice goes out, red is solid as for any transmission. The tick and the poll keep
+ calling `outputs()` while a signal runs, so it keeps time when nothing else changes.
+diff --git a/docs/spec/ui.md b/docs/spec/ui.md
+index 6d5b343..6184945 100644
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -37,9 +37,9 @@ The board's safe-area insets (`hal_display_t.inset_*`) are outside the drawing a
+ for panel edges hidden by the case (for example 5 px left and right under a lens). At 160x120i5 a list shows 7 rows, at 160x128 7, at
+ 240x320i10x5 11, at 128x64 5. The 240 px class keeps 6 px between rows and a separate title row;
+ `uiSim --layout` fails a class whose row pitch drops below these. A narrow portrait panel (120x160) keeps the 128 px
+-class's small font (24 characters a line) and takes the 160 px class's channel and talk target fonts. Home's Activity region shows the last caller on two lines
+-(name, then "TG 91 11s ago") where it has the rows for them, else one line where the name gives way first; a single
+-line ("No calls heard yet") is centered in the region. While a hardware option is pending (`board_hwopt_pending`: one
++class's small font (24 characters a line) and takes the 160 px class's channel and talk target fonts. DMR Home's idle
++Activity region shows up to seven characters of the last caller's callsign or ID. "No calls heard yet" is centered
++in the region when there is no call. While a hardware option is pending (`board_hwopt_pending`: one
+ the board asks for, or one waiting for a restart) the idle region says so first, in the warning color ("Set: Board
+ revision", or "Restart to apply"), with "Transmit waits for it" under it where there is a second line, and the hint
+ row gives the place to set it ("Settings>Advanced>Hardware") or "Turn the radio off and on". PTT then shows the same
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 7fb5572..e3038f4 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -2042,6 +2042,48 @@ static void test_dmr_channel_privacy(void)
+ }
+ #endif
+ 
++static void test_carrier_led(void)
++{
++	dmr_start(true);
++	hw.st.rssi_dbm = -80;	// RF on the channel while digital noise reads high and the modem finds no sync
++	poll_for(RADIO_POLL_MS);
++	CHECK(sm.view.state == RS_IDLE && !hw.led[LED_GREEN]);
++
++	ui_svc_apply(UI_SET_RADIO_LED_MODE, RADIO_LED_CARRIER);
++	poll_for(RADIO_POLL_MS);
++	CHECK(ui_svc_setting_get(UI_SET_RADIO_LED_MODE) == RADIO_LED_CARRIER);
++	CHECK(sm.view.state == RS_IDLE && hw.led[LED_GREEN] && !hw.led[LED_RED] && !hw.audio && !aud.started);
++	CHECK(sm.view.leds == RADIO_LED_GREEN && !radio_view_wakes(&sm.view));
++
++	hw.st.rssi_dbm = -125;	// the held DMR S-meter still has the earlier peak
++	poll_for(RADIO_POLL_MS);
++	CHECK(sm.view.rssi_dbm == -80 && !hw.led[LED_GREEN]);
++	hw.st.rssi_dbm = 0;	// unavailable reading
++	poll_for(RADIO_POLL_MS);
++	CHECK(!hw.led[LED_GREEN]);
++	hw.st.rssi_dbm = -80;
++	poll_for(RADIO_POLL_MS);
++	CHECK(hw.led[LED_GREEN]);
++	req(RREQ_ZONE_POS, 0);
++	CHECK(!hw.led[LED_GREEN]);
++
++	req(RREQ_ZONE, 2);
++	req(RREQ_ZONE_POS, 1);
++	rx_signal(20, false);	// FM carrier with the wrong tone
++	poll_for(100);
++	CHECK(sm.view.ch.rx_tone.type != TONE_NONE && sm.view.state == RS_IDLE && hw.led[LED_GREEN] && !hw.audio);
++	rx_signal(120, false);
++	poll_for(RADIO_POLL_MS);
++	CHECK(!hw.led[LED_GREEN]);
++	boot();
++	CHECK(ui_svc_setting_get(UI_SET_RADIO_LED_MODE) == RADIO_LED_CARRIER);
++
++	ui_svc_apply(UI_SET_RADIO_LED_MODE, RADIO_LED_OFF);
++	rx_signal(20, true);
++	poll_for(100);
++	CHECK(!hw.led[LED_GREEN] && !hw.led[LED_RED]);
++}
++
+ static void test_dmr_rx(void)
+ {
+ 	dmr_start(false);
+@@ -13688,6 +13730,7 @@ int main(int argc, char **argv)
+ 	test_tone_squelch();
+ 	test_temp_bw_tone();
+ 	test_tone_lists();
++	test_carrier_led();
+ 	test_dmr_rx();
+ 	test_dmr_channel_change_view();
+ 	test_activity_cleared_on_channel_change();
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index c6b8885..cf4b839 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -327,6 +327,10 @@ static const flow_t flows[] = {
+ 	{ "Encrypted DMR RX does not inherit the channel clear marker", "", "rx:9991234,201,e", "nomarkbefore=Joe shows=Encrypted:", 0, false },
+ 	{ "DMR encrypted RX without a usable cipher warns", "cipher:ready", "rx:9991234,201,e", "nomarkbefore=Joe shows=Encrypted:", 0, false },
+ 	{ "DMR clear RX ignores the transmit key", "cipher:ready", "rx:9991234,201,g", "nomarkbefore=Joe hides=Encrypted:", 0, false },
++	{ "DMR idle shows the callsign without the database name", "rx:9995599,201,g", "rxend",
++	  "screen=home shows=QD9XYZ hides=Robert", 0, false },
++	{ "DMR idle limits a numeric ID to seven digits", "rx:16770001,201,g", "rxend",
++	  "screen=home shows=1677000 hides=16770001", 0, false },
+ #if CONFIG_TONE_SCAN
+ 	{ "11 tone search opens on FM", "down tone-search", TOOLS_LAST_EXISTING " ok", "screen=tonescan shows=Search_CTCSS", 4 + CONFIG_RSSI_GRAPH + TOOLS_DSTAR_N, false },
+ 	{ "11 tone search shows the detected DCS code", "down tone-search " TOOLS_LAST_EXISTING " ok", "down ok",
+@@ -2578,9 +2582,14 @@ static void factory_digital_checks(void)
+             else if (sim_layout_issues(issues, 1)) { printf("FAIL Classic RX layout %s %s: %s\n", sizes[g], modes[m].mode, issues[0]); fails++; }
+             else printf("# PASS Classic RX %s %s\n", sizes[g], modes[m].mode);
+             if (m == 0) {
+-                if (!sim_run("rxend expect:shows=S0 expect:shows=Last_heard expect:shows=9991234 expect:shows=CC expect:shows=TS", err, sizeof err) || sim_layout_issues(issues, 1)) {
++                if (!sim_run("rxend expect:shows=S0 expect:shows=Last_heard expect:shows=Q1ABC expect:hides=9991234 expect:shows=CC expect:shows=TS", err, sizeof err) || sim_layout_issues(issues, 1)) {
+                     printf("FAIL Classic DMR last heard %s: %s\n", sizes[g], err); fails++;
+                 } else printf("# PASS Classic DMR persistent last heard %s\n", sizes[g]);
++                if (!sim_run("rx:9995599,201,g expect:shows=Robert rxend expect:shows=QD9XYZ expect:hides=Robert", err, sizeof err) ||
++                    !sim_run("rx:16770001,201,g expect:shows=16770001 rxend expect:shows=1677000 expect:hides=16770001", err, sizeof err) ||
++                    sim_layout_issues(issues, 1)) {
++                    printf("FAIL Classic DMR compact last heard %s: %s\n", sizes[g], err); fails++;
++                } else printf("# PASS Classic DMR compact last heard %s\n", sizes[g]);
+             }
+             if (m != 0) {
+                 const char *ends[] = {"", "p25rxend", "fmrxend", "ysfrxend", "m17rxend", "dstarrxend"};
