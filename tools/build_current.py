@@ -329,6 +329,11 @@ def prepare(tree, dstar=False):
 	if dstar:
 		run('git', 'apply', '--binary', PATCH_DIR / 'dec04-dstar-callsign.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
+	# DM-32UV display: LCD bus wait on the cycle counter with the palette lookup inside it, transfer timing in the
+	# debug link and diagnostics, CHIP_REG chip 1 to try a shorter wait on the radio
+	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-lcd-bus-timing.patch', cwd=tree)
+	# Gap 0: plain stores, no cycle counter read per byte (about half the transfer time at gap 0 with it)
+	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-lcd-fast-path.patch', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 
@@ -367,6 +372,8 @@ def main():
 	ap.add_argument('--no-mdc1200', action='store_true', help='build with CONFIG_MDC1200=n (MDC-1200 ID on FM channels)')
 	ap.add_argument('--bench-tx-1p25m', action='store_true',
 	                help='write the 220–230 MHz bench build with a separate name and output directory')
+	ap.add_argument('--lcd-gap-ns', type=int, metavar='NS',
+	                help='least time between two LCD bus bytes (default 0: no wait; the first driver\'s wait was 404 ns)')
 	ap.add_argument('--monitor-cw-tests-only', action='store_true',
 	                help='run native Monitor Scan/CW regression tests without fetching or building firmware')
 	args = ap.parse_args()
@@ -403,6 +410,10 @@ def main():
 	options['MDC1200'] = 'n' if 'mdc1200' in disabled else 'y'
 	options['DSTAR'] = 'y' if dstar else 'n'
 	options.update({name: 'y' if key in args.with_modules else 'n' for key, name in EXPERIMENTAL_MODULES.items()})
+	if args.lcd_gap_ns is not None:
+		if not 0 <= args.lcd_gap_ns <= 100000:
+			raise SystemExit('--lcd-gap-ns: 0 to 100000')
+		options['DM32_LCD_GAP_NS'] = str(args.lcd_gap_ns)
 	run('make', '-j%d' % args.jobs, 'BOARD=dm32', 'CROSS=' + args.cross, 'GITVERSION=' + version,
 	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options,
 	    *(f'CONFIG_{name}={value}' for name, value in options.items()), *dstar_options, 'all', 'stack-check', cwd=tree)

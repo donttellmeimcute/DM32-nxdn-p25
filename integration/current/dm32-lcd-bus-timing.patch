@@ -1,0 +1,711 @@
+diff --git a/boards/dm32/board.c b/boards/dm32/board.c
+index 6978931..7051a72 100644
+--- a/boards/dm32/board.c
++++ b/boards/dm32/board.c
+@@ -154,6 +154,9 @@ const board_t board = {
+ #endif
+ 	.system = &hrc_system,
+ 	.chip_reg = dm32_chip_reg,
++#if CONFIG_DEBUGLINK
++	.view_line = dm32_view_line,
++#endif
+ #if CONFIG_BCAST_FM
+ 	.bcast = &rda5807m_hal,
+ 	.bcast_rx_band = &bands[BCAST_BAND],
+diff --git a/boards/dm32/board.mk b/boards/dm32/board.mk
+index 6fa0b11..2a6343a 100644
+--- a/boards/dm32/board.mk
++++ b/boards/dm32/board.mk
+@@ -13,6 +13,12 @@ BOARD_DIRS := boards/dm32 drivers/rf/rfbus drivers/rf/fd6818 drivers/rf/subaudio
+ # The 240x320 panel at full resolution in 16 colors (display_dm32.c): the frame buffer is 37.5 KB (2.5 KB under the
+ # 40 KB default) and has 320 rows
+ MCU_DEFS   += -DGFX_INDEXED=1 -DGFX_FB_BYTES=38400u -DGFX_MAX_ROWS=320u
++# The least time between two LCD bus bytes in ns (display_dm32.c, hardware-dm32.md 7.1). Empty: the first driver's
++# wait after a byte, measured at start. Find a shorter one on the radio with CHIP_REG chip 1 before setting it here
++CONFIG_DM32_LCD_GAP_NS ?=
++ifneq ($(strip $(CONFIG_DM32_LCD_GAP_NS)),)
++MCU_DEFS   += -DCONFIG_DM32_LCD_GAP_NS=$(strip $(CONFIG_DM32_LCD_GAP_NS))u
++endif
+ 
+ # Call history, WIRES-X and UI zone scratch share the SRAM above the codec tables with voice replay.
+ MCU_DEFS += -DUI_RECENT_SECTION='".ui_recent"' -DYSF_WX_SECTION='".ysf_wiresx"' -DUI_ZONE_WORK_SECTION='".ui_zone_work"'
+diff --git a/boards/dm32/diag_dm32.c b/boards/dm32/diag_dm32.c
+index 986a18e..a2f2f09 100644
+--- a/boards/dm32/diag_dm32.c
++++ b/boards/dm32/diag_dm32.c
+@@ -54,6 +54,26 @@ bool dm32_diag_line(uint8_t i, char *buf, uint8_t len)
+ 	i -= HRC_DMR_DIAG_LINES;
+ #endif
+ 	out_t o = { buf, buf + len - 1 };
++	if (i < 2) {	// the display's transfer (hardware-dm32.md 7.1): whole-panel and longest band, then the gaps
++		dm32_lcd_stats_t l;
++		dm32_lcd_stats(&l);
++		if (i == 0) {
++			put(&o, "lcd ");
++			put_u(&o, l.frame_us / 1000u);
++			put(&o, "ms max ");
++			put_u(&o, l.max_us / 1000u);
++			put(&o, "ms/");
++			put_u(&o, l.max_rows);
++		} else {
++			put(&o, "lcd gap ");
++			put_u(&o, l.gap_ns);
++			put(&o, " old ");
++			put_u(&o, l.gap_old_ns);
++		}
++		*o.p = '\0';
++		return true;
++	}
++	i -= 2;
+ 	dm32_radio_diag_t d;
+ 	switch (i) {
+ 	case 0:
+@@ -239,6 +259,7 @@ bool dm32_diag_line(uint8_t i, char *buf, uint8_t len)
+ 
+ void dm32_diag_reset(void)
+ {
++	dm32_lcd_stats_reset();
+ #if CONFIG_DMR
+ 	hrc_dmr_stats_reset();
+ 	hrc_audio_pcm_reset_stats();
+diff --git a/boards/dm32/display_dm32.c b/boards/dm32/display_dm32.c
+index 436736a..4a8754c 100644
+--- a/boards/dm32/display_dm32.c
++++ b/boards/dm32/display_dm32.c
+@@ -6,32 +6,92 @@
+ //
+ // The LCD data lines DB0-DB4 are also the keypad rows. Every LCD burst holds dm32_lcdbus_lock() and hands the bus
+ // pins to the controller itself, so the key scan may leave them as GPIOs when it unlocks.
++//
++// The core draws a whole frame into its buffer before it sends anything, so what shows on the panel as a wipe from
++// top to bottom is the transfer itself: every byte is one CPU store, and the controller needs time between two of
++// them (3.10). That time is kept on the free-running 84 MHz cycle counter, from one store to the next, so the
++// palette lookup runs inside it instead of after it. Its default is the first driver's wait after a byte (a short
++// counting loop, byte_gap()) measured at init; CONFIG_DM32_LCD_GAP_NS sets another, and the debug link's CHIP_REG
++// chip 1 changes it at run time for a bench check (hardware-dm32.md 7.1). The transfer times are counted for the
++// debug link's board section and the diagnostics page.
+ #include "dm32.h"
+ #include "config.h"
+ #include "pins.h"
+ #include "platform.h"
+ #include "hal_time.h"
+ #include "display/st7789/st7789.h"
++#if CONFIG_DEBUGLINK
++#include "debuglink/dl_fmt.h"
++#endif
+ 
+ #define LCDC_CMD		REG32(LCDC_BASE + 0x00)	// write: command byte (RS low)
+ #define LCDC_DATA		REG32(LCDC_BASE + 0x04)	// write: data byte (RS high)
+ #define LCDC_CFG		REG32(LCDC_BASE + 0x10)
+ #define LCDC_EN			REG32(LCDC_BASE + 0x28)	// b0 enable, b1 ready
++#define LCDC_EN_READY		0x2u
+ #define LCDC_CFG_VALUE		0x303u
+ #define LCDC_PINS_MASK		0xFFF80107u		// IO_DIPLEX2 &= this: CS, RS, WR, DB0-DB7 to the controller
+ 
+ #define PANEL_W			240u
+ #define PANEL_H			320u
+ 
++#define CYCLES_PER_US		(HRC_APB_HZ / 1000000u)
++#define GAP_MAX_NS		100000u			// a CHIP_REG write above this is refused
++#define FRAME_MIN_ROWS		80u			// a band this tall or taller gives the whole-panel figure
++#define PROBE_MS		50u			// the TE probe's sampling time
++#define PROBE_MIN		4u			// level changes in it: 40 to 400 Hz (the panel refreshes at about 60)
++#define PROBE_MAX		40u
++
+ static bool ready;
++static uint32_t gap;		// the least APB cycles from one byte's store to the next
++static uint32_t gap_old;	// what byte_gap() takes here, measured at init
++static uint32_t last;		// the cycle count at the last store
++static bool poll_ready;		// bench (CHIP_REG): also wait for LCDC_EN bit 1 before each store
++static uint32_t ready_low;	// with poll_ready: stores that found bit 1 low first
++static uint8_t pal_hi[16], pal_lo[16];	// the row's palette split into bytes, under the bus lock
++static dm32_lcd_stats_t stats;
+ 
+-// The port needed a few cycles after each byte (3.10)
++// The port needed a few cycles after each byte (3.10): the first driver's wait, kept as the reference timing
+ static inline void byte_gap(void)
+ {
+ 	for (volatile uint32_t i = 0; i < 4; i++) {
+ 	}
+ }
+ 
++static uint32_t ns_to_cycles(uint32_t ns)
++{
++	return (ns * CYCLES_PER_US + 999u) / 1000u;
++}
++
++static uint32_t cycles_to_ns(uint32_t c)
++{
++	return c * 1000u / CYCLES_PER_US;
++}
++
++static void wait_ready(void)
++{
++	if ((LCDC_EN & LCDC_EN_READY) != 0) {
++		return;
++	}
++	ready_low++;
++	for (uint32_t n = 1000; n != 0 && (LCDC_EN & LCDC_EN_READY) == 0; n--) {
++	}
++}
++
++// One byte to the controller, at least gap cycles after the one before
++static inline __attribute__((always_inline)) void put(volatile uint32_t *reg, uint8_t v)
++{
++	uint32_t t;
++	do {
++		t = hrc_cycles();
++	} while (t - last < gap);
++	if (poll_ready) {
++		wait_ready();
++	}
++	*reg = v;
++	last = t;
++}
++
+ static void lcd_pins(void)
+ {
+ 	uint32_t s = hrc_irq_save();
+@@ -47,31 +107,50 @@ static void bus_begin(void)
+ 
+ static void bus_end(void)
+ {
+-	byte_gap();
++	// The last byte is out before the key scan may take the data lines, whatever gap a bench check set
++	uint32_t wait = gap > gap_old ? gap : gap_old;
++	while (hrc_cycles() - last < wait) {
++	}
+ 	dm32_lcdbus_unlock();
+ }
+ 
+ static void bus_cmd(uint8_t c)
+ {
+-	LCDC_CMD = c;
+-	byte_gap();
++	put(&LCDC_CMD, c);
+ }
+ 
+ static void bus_data(const uint8_t *d, uint32_t n)
+ {
+ 	for (uint32_t i = 0; i < n; i++) {
+-		LCDC_DATA = d[i];
+-		byte_gap();
++		put(&LCDC_DATA, d[i]);
+ 	}
+ }
+ 
+ static void bus_pixels(const uint16_t *px, uint32_t n)
+ {
+ 	for (uint32_t i = 0; i < n; i++) {
+-		LCDC_DATA = px[i] >> 8;
+-		byte_gap();
+-		LCDC_DATA = px[i] & 0xFFu;
+-		byte_gap();
++		put(&LCDC_DATA, (uint8_t)(px[i] >> 8));
++		put(&LCDC_DATA, (uint8_t)px[i]);
++	}
++}
++
++// A row of the 16-color frame buffer: the lookups run while the controller sends the byte before
++static void bus_pixels_indexed(const uint8_t *row, const uint16_t *palette, uint32_t n)
++{
++	for (uint32_t i = 0; i < 16u; i++) {
++		pal_hi[i] = (uint8_t)(palette[i] >> 8);
++		pal_lo[i] = (uint8_t)palette[i];
++	}
++	for (uint32_t x = 0; x + 1u < n; x += 2u) {
++		uint8_t b = *row++;
++		put(&LCDC_DATA, pal_hi[b >> 4]);
++		put(&LCDC_DATA, pal_lo[b >> 4]);
++		put(&LCDC_DATA, pal_hi[b & 0x0Fu]);
++		put(&LCDC_DATA, pal_lo[b & 0x0Fu]);
++	}
++	if (n & 1u) {
++		put(&LCDC_DATA, pal_hi[*row >> 4]);
++		put(&LCDC_DATA, pal_lo[*row >> 4]);
+ 	}
+ }
+ 
+@@ -88,6 +167,7 @@ static const st7789_bus_t bus = {
+ 	.pixels = bus_pixels,
+ 	.reset = bus_reset,
+ 	.delay_ms = hal_delay_ms,
++	.pixels_indexed = bus_pixels_indexed,
+ };
+ 
+ // Portrait, turned 180 degrees as the stock firmware sets it (MADCTL 0xC0); swap for 0x00 if the picture is upside down
+@@ -100,6 +180,19 @@ static const st7789_t panel = {
+ 	.scale = 1,
+ };
+ 
++// The first driver's wait after a byte, in cycles: 64 of them with the loop around, interrupts off
++static uint32_t measure_gap_old(void)
++{
++	uint32_t s = hrc_irq_save();
++	uint32_t t0 = hrc_cycles();
++	for (uint32_t i = 0; i < 64u; i++) {
++		byte_gap();
++	}
++	uint32_t t = hrc_cycles() - t0;
++	hrc_irq_restore(s);
++	return (t + 63u) / 64u;
++}
++
+ static void lcdc_init(void)
+ {
+ 	hrc_pin_out(PIN_LCD_RD, true);
+@@ -108,6 +201,13 @@ static void lcdc_init(void)
+ 	LCDC_EN |= 1u;
+ 	for (uint32_t n = 100000; n != 0 && (LCDC_EN & 2u) == 0; n--) {
+ 	}
++	gap_old = measure_gap_old();
++#ifdef CONFIG_DM32_LCD_GAP_NS
++	gap = ns_to_cycles(CONFIG_DM32_LCD_GAP_NS);
++#else
++	gap = gap_old;
++#endif
++	last = hrc_cycles();
+ }
+ 
+ static void set_backlight(uint8_t percent)
+@@ -122,13 +222,195 @@ static void init(void)
+ 	ready = true;
+ }
+ 
++static void count(uint32_t cycles, uint32_t rows)
++{
++	uint32_t us = cycles / CYCLES_PER_US;
++	stats.rows += rows;
++	stats.bands++;
++	stats.last_us = us;
++	stats.last_rows = rows;
++	if (us >= stats.max_us) {
++		stats.max_us = us;
++		stats.max_rows = rows;
++	}
++	if (rows >= FRAME_MIN_ROWS) {
++		uint32_t frame = us * PANEL_H / rows;
++		if (stats.frame_us == 0 || frame < stats.frame_us) {
++			stats.frame_us = frame;
++		}
++	}
++}
++
+ static void flush(const void *fb, const uint16_t *palette, uint16_t y0, uint16_t y1)
+ {
+ 	if (!ready || fb == NULL) {
+ 		return;
+ 	}
++	uint32_t t0 = hrc_cycles();
+ 	st7789_write_rows_indexed(&panel, (const uint8_t *)fb, palette, y0, y1);
++	if (y1 > PANEL_H) {
++		y1 = PANEL_H;
++	}
++	if (y1 > y0) {
++		count(hrc_cycles() - t0, (uint32_t)(y1 - y0));
++	}
++}
++
++void dm32_lcd_stats(dm32_lcd_stats_t *s)
++{
++	*s = stats;
++	s->gap_ns = cycles_to_ns(gap);
++	s->gap_old_ns = cycles_to_ns(gap_old);
++	s->poll_ready = poll_ready;
++	s->ready_low = ready_low;
++}
++
++void dm32_lcd_stats_reset(void)
++{
++	stats = (dm32_lcd_stats_t){ 0 };
++	ready_low = 0;
++}
++
++// The pins of one GPIO bank that change level PROBE_MIN to PROBE_MAX times in PROBE_MS: a candidate for the panel's
++// tearing effect output, which runs at its refresh rate. Read only (the input levels), with the LCD bus held so
++// neither the display nor the key scan moves its pins meanwhile
++static uint32_t probe_bank(uint32_t bank)
++{
++	uint8_t changes[32] = { 0 };
++	dm32_lcdbus_lock();
++	uint32_t prev = REG32(bank + GPIO_EXT);
++	uint32_t start = hrc_cycles();
++	while (hrc_cycles() - start < PROBE_MS * 1000u * CYCLES_PER_US) {
++		uint32_t now = REG32(bank + GPIO_EXT);
++		uint32_t d = now ^ prev;
++		prev = now;
++		for (uint32_t i = 0; d != 0; i++, d >>= 1) {
++			if ((d & 1u) && changes[i] < 0xFFu) {
++				changes[i]++;
++			}
++		}
++	}
++	dm32_lcdbus_unlock();
++	uint32_t mask = 0;
++	for (uint32_t i = 0; i < 32u; i++) {
++		if (changes[i] >= PROBE_MIN && changes[i] <= PROBE_MAX) {
++			mask |= 1u << i;
++		}
++	}
++	return mask;
++}
++
++// The debug link's CHIP_REG chip 1, page 0 (hardware-dm32.md 7.1): bench access to the bus timing
++bool dm32_lcd_reg(uint8_t page, uint8_t reg, uint32_t *val, bool write)
++{
++	static const uint32_t banks[3] = { GPIOA_BASE, GPIOB_BASE, GPIOC_BASE };
++
++	if (page != 0) {
++		return false;
++	}
++	switch (reg) {
++	case DM32_LCD_REG_GAP_NS:
++		if (write) {
++			if (*val > GAP_MAX_NS) {
++				return false;
++			}
++			gap = ns_to_cycles(*val);
++		}
++		*val = cycles_to_ns(gap);
++		return true;
++	case DM32_LCD_REG_GAP_OLD_NS:
++		if (write) {
++			return false;
++		}
++		*val = cycles_to_ns(gap_old);
++		return true;
++	case DM32_LCD_REG_POLL_READY:
++		if (write) {
++			if (*val > 1u) {
++				return false;
++			}
++			poll_ready = *val != 0;
++		}
++		*val = poll_ready ? 1u : 0u;
++		return true;
++	case DM32_LCD_REG_READY_LOW:
++		if (write) {
++			ready_low = 0;
++		}
++		*val = ready_low;
++		return true;
++	case DM32_LCD_REG_CFG:
++		if (write) {
++			dm32_lcdbus_lock();
++			LCDC_CFG = *val;
++			dm32_lcdbus_unlock();
++		}
++		*val = LCDC_CFG;
++		return true;
++	case DM32_LCD_REG_FRAME_US:
++		if (write) {
++			dm32_lcd_stats_reset();
++		}
++		*val = stats.frame_us;
++		return true;
++	case DM32_LCD_REG_PROBE_A:
++	case DM32_LCD_REG_PROBE_B:
++	case DM32_LCD_REG_PROBE_C:
++		if (write) {
++			return false;
++		}
++		*val = probe_bank(banks[reg - DM32_LCD_REG_PROBE_A]);
++		return true;
++	default:
++		return false;
++	}
++}
++
++#if CONFIG_DEBUGLINK
++// The debug link's board section (board.view_line): the transfer timing, "lcd." keys (hardware-dm32.md 7.1)
++bool dm32_view_line(uint8_t i, char *buf, uint8_t len)
++{
++	dm32_lcd_stats_t s;
++	dm32_lcd_stats(&s);
++	switch (i) {
++	case 0:
++		dl_fmt(buf, len, "lcd.gap_ns=%u", (unsigned)s.gap_ns);
++		return true;
++	case 1:
++		dl_fmt(buf, len, "lcd.gap_old_ns=%u", (unsigned)s.gap_old_ns);
++		return true;
++	case 2:
++		dl_fmt(buf, len, "lcd.frame_us=%u", (unsigned)s.frame_us);
++		return true;
++	case 3:
++		dl_fmt(buf, len, "lcd.max_us=%u", (unsigned)s.max_us);
++		return true;
++	case 4:
++		dl_fmt(buf, len, "lcd.max_rows=%u", (unsigned)s.max_rows);
++		return true;
++	case 5:
++		dl_fmt(buf, len, "lcd.last_us=%u", (unsigned)s.last_us);
++		return true;
++	case 6:
++		dl_fmt(buf, len, "lcd.last_rows=%u", (unsigned)s.last_rows);
++		return true;
++	case 7:
++		dl_fmt(buf, len, "lcd.rows=%u", (unsigned)s.rows);
++		return true;
++	case 8:
++		dl_fmt(buf, len, "lcd.bands=%u", (unsigned)s.bands);
++		return true;
++	case 9:
++		dl_fmt(buf, len, "lcd.poll_ready=%u", s.poll_ready ? 1u : 0u);
++		return true;
++	case 10:
++		dl_fmt(buf, len, "lcd.ready_low=%u", (unsigned)s.ready_low);
++		return true;
++	default:
++		return false;
++	}
+ }
++#endif
+ 
+ const hal_display_t dm32_display = {
+ 	.inset_top = CONFIG_DISPLAY_INSET_TOP, .inset_bottom = CONFIG_DISPLAY_INSET_BOTTOM,
+diff --git a/boards/dm32/dm32.h b/boards/dm32/dm32.h
+index d5db264..9a52079 100644
+--- a/boards/dm32/dm32.h
++++ b/boards/dm32/dm32.h
+@@ -24,7 +24,7 @@ extern const hal_input_t dm32_input;
+ uint32_t dm32_input_ptt_ignored(void);
+ bool dm32_radio_transmitting(void);	// the radio is keyed (the shared PTT line's gate)
+ extern const hal_radio_t dm32_radio;
+-// The debug link's CHIP_REG for the FD6818 (board.chip_reg)
++// The debug link's CHIP_REG for the FD6818 and the display's bus timing (board.chip_reg)
+ bool dm32_chip_reg(uint8_t chip, uint8_t page, uint8_t reg, uint32_t *val, bool write);
+ extern const hal_power_t dm32_power;
+ 
+@@ -40,6 +40,33 @@ enum {
+ void dm32_lcdbus_lock(void);
+ void dm32_lcdbus_unlock(void);
+ 
++// --- Display transfer timing (display_dm32.c, hardware-dm32.md 7.1) ---
++typedef struct {
++	uint32_t gap_ns, gap_old_ns;	// the least time between two bus bytes now, and the first driver's wait
++	uint32_t rows, bands;		// rows and row bands sent since start or the last reset
++	uint32_t last_us, last_rows;	// the latest band
++	uint32_t max_us, max_rows;	// the longest band (preemption included)
++	uint32_t frame_us;		// the whole panel at the fastest rate a band of 80 rows or more reached, 0: none yet
++	uint32_t ready_low;		// with poll_ready: bytes that found the controller's ready bit low first
++	bool poll_ready;
++} dm32_lcd_stats_t;
++void dm32_lcd_stats(dm32_lcd_stats_t *s);
++void dm32_lcd_stats_reset(void);
++// CHIP_REG chip 1 (the display), page 0: its registers
++enum {
++	DM32_LCD_REG_GAP_NS = 0x00,	// r/w: the least time between two bus bytes, ns (0..100000)
++	DM32_LCD_REG_GAP_OLD_NS = 0x01,	// r: the first driver's wait after a byte, measured at start, ns
++	DM32_LCD_REG_POLL_READY = 0x02,	// r/w: 1 also waits for the controller's ready bit before each byte
++	DM32_LCD_REG_READY_LOW = 0x03,	// r: bytes that found it low first; a write zeroes the count
++	DM32_LCD_REG_CFG = 0x04,	// r/w: the controller's configuration word (start-up value 0x303)
++	DM32_LCD_REG_FRAME_US = 0x05,	// r: dm32_lcd_stats_t.frame_us; a write resets the transfer counts
++	DM32_LCD_REG_PROBE_A = 0x10,	// r: GPIO A / B / C pins that toggle at 40-400 Hz over 50 ms (a TE line)
++	DM32_LCD_REG_PROBE_B = 0x11,
++	DM32_LCD_REG_PROBE_C = 0x12,
++};
++bool dm32_lcd_reg(uint8_t page, uint8_t reg, uint32_t *val, bool write);
++bool dm32_view_line(uint8_t i, char *buf, uint8_t len);	// board.view_line (CONFIG_DEBUGLINK)
++
+ // --- Radio <-> DMR glue: the shared modem glue is platform/hrc7000/dmr_glue.h, audio_pcm.h ---
+ 
+ #include "config.h"
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index f9b5137..c2f81c9 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -905,6 +905,9 @@ static void rx_sleep(bool sleep)
+ // frames and this one don't mix
+ bool dm32_chip_reg(uint8_t chip, uint8_t page, uint8_t reg, uint32_t *val, bool write)
+ {
++	if (chip == 1) {
++		return dm32_lcd_reg(page, reg, val, write);	// the display's bus timing (hardware-dm32.md 7.1)
++	}
+ #if CONFIG_MONITOR_SCAN
+ 	if (write && monitor_tx_blocked())
+ 		return false;
+diff --git a/docs/spec/hardware-dm32.md b/docs/spec/hardware-dm32.md
+index 9a92afd..a50d47a 100644
+--- a/docs/spec/hardware-dm32.md
++++ b/docs/spec/hardware-dm32.md
+@@ -303,7 +303,7 @@ Bank interrupt vectors: GPIO B = 46, GPIO A = 47, GPIO C = 49.
+ | 0x10 | configuration; RadioFoundry writes 0x303 |
+ | 0x28 | bit 0 enable (set), bit 1 ready (poll until 1 after enabling) |
+ 
+-The bus pins (CS, RS, WR, DB0–DB7) are handed to the controller by clearing IO_DIPLEX2 bits 3–7 and 9–18 (IO_DIPLEX2 &= 0xFFF80107). RD (PTC6) stays a GPIO held high; NRESET is GPIO 0x42. A short delay (a few cycles) after each byte is needed.
++The bus pins (CS, RS, WR, DB0–DB7) are handed to the controller by clearing IO_DIPLEX2 bits 3–7 and 9–18 (IO_DIPLEX2 &= 0xFFF80107). RD (PTC6) stays a GPIO held high; NRESET is GPIO 0x42. A short delay (a few cycles) after each byte is needed. A byte stored sooner is lost; no busy flag is known (the timing, and how to check a shorter one: 7.1).
+ 
+ ### 3.11 USB controller (present on the SoC, not usable on the DM-32UV)
+ 
+@@ -659,6 +659,41 @@ Reset: NRESET high, wait 120 ms, low, 120 ms, high, 120 ms. Then:
+ 
+ Inverse video is done by toggling 0x21 / 0x20 with 10 ms around it.
+ 
++### 7.1 Transfer timing and bench access
++
++The core draws a whole frame into its buffer, then sends the rows that changed (`gfx_flush`). The panel has one frame
++memory (240 × 320 × 16 bits, all of it shown) and no second page, so there is nothing to flip: a changed screen
++appears on the panel as fast as the bytes go out, from top to bottom. Every byte is one CPU store to the controller
++(3.10); no DMA reaches it. A whole panel is 153,600 bytes plus 11 for the window.
++
++| Item | Value |
++|---|---|
++| Wait after a byte, first driver | a counting loop on the stack (`byte_gap()`, 4 passes), about 50 CPU cycles with the call (estimated from the code; measured at start as `lcd.gap_old_ns`) |
++| Whole panel, first driver | about 60 ms estimated (the waits, plus a palette pass over each row before it is sent): several panel refreshes, so the change shows as a wipe |
++| Wait now | the least time from one store to the next, on the 84 MHz cycle counter (timer 2, 3.4); the palette lookup runs inside it. Default: the first driver's wait as measured at start; `CONFIG_DM32_LCD_GAP_NS` (board.mk) sets another |
++| Least time a byte takes now | a cycle counter read, the lookup and the store, about 15-20 CPU cycles (estimated): a whole panel in about 16 ms with no wait, if the controller keeps up (unverified) |
++| ST7789 limit | write cycle 66 ns at least (datasheet class figure; this controller has no datasheet) |
++| Tearing effect line | enabled in the init stream (0x35), no SoC pin known to carry it; probe below |
++
++The debug link's `board` view section shows the transfer (`lcd.*`): `gap_ns` and `gap_old_ns` (the wait in force and
++the first driver's), `frame_us` (the whole panel at the fastest rate a band of 80 rows or more reached), `max_us` and
++`max_rows` (the longest band, preemption by the radio's tasks included), `last_us` and `last_rows`, `rows` and `bands`
++sent, `poll_ready` and `ready_low`. RESET_COUNTERS zeroes them. The diagnostics page shows `lcd <frame> ms max <max>
++ms/<rows>` and `lcd gap <ns> old <ns>`.
++
++CHIP_REG chip 1, page 0 ([debuglink.md 3.24](debuglink.md#324-chip_reg)) reaches the timing without a new build. Nothing keeps a write over a
++restart.
++
++| Register | Access | Meaning |
++|---|---|---|
++| 0x00 | r/w | the least time between two bytes, ns (0-100000). Too short loses bytes: wrong colors or shifted rows until the next full redraw. The last byte before the bus is released always gets at least the first driver's wait |
++| 0x01 | r | the first driver's wait, measured at start, ns |
++| 0x02 | r/w | 1: also wait for the controller's ready bit (0x28 bit 1) before each byte (a test whether it is a busy flag) |
++| 0x03 | r | with 0x02 on, the bytes that found that bit low first; a write zeroes the count. Above 0 means the bit tracks the transfer |
++| 0x04 | r/w | the controller's configuration word (0x303 at start; field meanings unknown) |
++| 0x05 | r | `lcd.frame_us`; a write resets the transfer counts |
++| 0x10-0x12 | r | GPIO A / B / C pins whose input level changes 4 to 40 times in 50 ms (40-400 Hz), with the LCD bus held: a candidate for the tearing effect line, which follows the panel's refresh (about 60 Hz). Read only |
++
+ ---
+ 
+ ## 8. FD6818 RF transceiver
+@@ -682,7 +717,7 @@ Three-wire serial, bit-banged on GPIO: CS = 0x18 (active low), clock = 0x07, dat
+ Registers 0x65 / 0x67 are not read by the radio's own firmware (unverified: its S-meter may be fake).
+ 
+ The debug link's CHIP_REG ([debuglink.md 3.24](debuglink.md#324-chip_reg)) reaches the FD6818 as chip 0, page 0,
+-registers 0x00-0x7F: `rfoundry_debug.py reg 0 0x67` reads the RSSI word.
++registers 0x00-0x7F: `rfoundry_debug.py reg 0 0x67` reads the RSSI word. Chip 1 is the display's bus timing (7.1).
+ 
+ ### 8.2 Register tables (address: high byte, low byte)
+ 
+@@ -1519,7 +1554,7 @@ Runs on a radio: `docs/testing/dm32-bringup.md` is the bring-up checklist and li
+ | Timers | 1: RTOS tick (1 kHz); 2: free-running cycle clock (microseconds, `hal_millis`); 3: DMR PA one-shot; 4: APRS AFSK, tops up the prompt FIFO every 2 ms while sending | `platform/hrc7000/time.c`, `platform/hrc7000/dmr_glue.c`, `platform/hrc7000/hrc_afsk.c` |
+ | RTOS | FreeRTOS, port from the T-HEAD CK802 one: 17-word frame (r0-r13, r15, PSR, PC), switch at interrupt exit or by `vPortYield` | `platform/hrc7000/freertos/` |
+ | Host link | UART0 115200 (divisor 46): debug link, CPS, MMDVM hotspot, PPP. Receive by interrupt into a 1,024-byte ring, transmit by polling. No USB: the radio has no USB data port (the USB-C socket is on the battery pack and only charges it; 3.11), so `CONFIG_USB=n`, `CONFIG_HOSTLINK=y` | `platform/hrc7000/uart.c` |
+-| Display | 240x320 in 16 colors (a 37.5 KB frame buffer of palette indexes); MADCTL 0xC0, inversion on | `boards/dm32/display_dm32.c`, `drivers/display/st7789` |
++| Display | 240x320 in 16 colors (a 37.5 KB frame buffer of palette indexes); MADCTL 0xC0, inversion on; bus timing on the cycle counter, CHIP_REG chip 1 (7.1) | `boards/dm32/display_dm32.c`, `drivers/display/st7789` |
+ | Keys | matrix 5x4 on LCD DB0-DB4 / GPIO 0x31-0x34 under the LCD bus lock; SK1 / SK2 as column-to-ground keys; encoder on the GPIO B interrupt (B edges, acked); every other input without interrupts | `input_dm32.c`, `drivers/input/keymatrix` |
+ | Data flash | SPI0 + manual CS; any JEDEC ID with a known capacity (GD25Q128, Puya); writes and erases below 0x700000 refused. The core's areas (`hal_flash_map_t`): open-firmware EEPROM image 0x700000, settings ring 0x711000 (8 sectors), journal 0x719000 (2 sectors), open-firmware flash image 0x720000 to 0xF00000, native codeplug 0xF00000 (1 MB); no calibration window, no TFTP staging area | `flash_dm32.c` |
+ | Calibration | 11, read only; a decoded copy at 0x710000 as a fallback; UHF below 400 MHz clamps to the first point | `drivers/cal/baofeng/baofeng_cal.c` |
+diff --git a/drivers/display/st7789/st7789.c b/drivers/display/st7789/st7789.c
+index 75d7ff7..8687292 100644
+--- a/drivers/display/st7789/st7789.c
++++ b/drivers/display/st7789/st7789.c
+@@ -149,6 +149,10 @@ void st7789_write_rows_indexed(const st7789_t *p, const uint8_t *fb, const uint1
+ 	window(p, 0, (uint16_t)(y0 * s), (uint16_t)(fbw * s), (uint16_t)(y1 * s));
+ 	for (uint32_t y = y0; y < y1; y++) {
+ 		const uint8_t *row = fb + y * stride;
++		if (s == 1 && b->pixels_indexed != NULL) {
++			b->pixels_indexed(row, palette, fbw);
++			continue;
++		}
+ 		for (uint32_t x = 0; x < fbw; x++) {
+ 			uint16_t c = palette[(row[x >> 1] >> ((x & 1u) ? 0 : 4)) & 0x0Fu];
+ 			for (uint32_t k = 0; k < s; k++) {
+diff --git a/drivers/display/st7789/st7789.h b/drivers/display/st7789/st7789.h
+index d8b9be9..364c2b3 100644
+--- a/drivers/display/st7789/st7789.h
++++ b/drivers/display/st7789/st7789.h
+@@ -17,6 +17,10 @@ typedef struct {
+ 	void (*pixels)(const uint16_t *px, uint32_t n);	// RGB565, each sent high byte first
+ 	void (*reset)(bool level);		// reset pin level (low = in reset)
+ 	void (*delay_ms)(uint32_t ms);
++	// Optional: n pixels of a 16-color row (two a byte, high nibble left) through the 16 RGB565 colors of palette,
++	// each sent high byte first, so the board can look the colors up between bus writes; NULL: the driver converts
++	// every row into its line buffer and sends it with pixels
++	void (*pixels_indexed)(const uint8_t *row, const uint16_t *palette, uint32_t n);
+ } st7789_bus_t;
+ 
+ #define ST7789_MAX_LINE		320u	// longest panel row in pixels
+diff --git a/tests/host/st7789Test.c b/tests/host/st7789Test.c
+index 9c33554..ae598d0 100644
+--- a/tests/host/st7789Test.c
++++ b/tests/host/st7789Test.c
+@@ -1,7 +1,8 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // ST7789 driver: reset and init command stream (MADCTL after 0x35, inversion, clear, display on), bus begin / end
+-// pairing, and frame buffer rows sent at 2x scale and from a 16-color frame buffer (docs/spec/hardware-dm32.md 7)
++// pairing, and frame buffer rows sent at 2x scale and from a 16-color frame buffer, by the driver or the board's own
++// indexed row sender (docs/spec/hardware-dm32.md 7)
+ #include <stdio.h>
+ #include <string.h>
+ #include "display/st7789/st7789.h"
+@@ -68,7 +69,7 @@ static void f_pixels(const uint16_t *px, uint32_t n)
+ static void f_reset(bool level) { if (n_resets < 8) resets[n_resets++] = level; }
+ static void f_delay(uint32_t ms) { delay_total += ms; }
+ 
+-static const st7789_bus_t bus = { f_begin, f_end, f_cmd, f_data, f_pixels, f_reset, f_delay };
++static const st7789_bus_t bus = { f_begin, f_end, f_cmd, f_data, f_pixels, f_reset, f_delay, NULL };
+ 
+ static void clear_log(void)
+ {
+@@ -190,6 +191,49 @@ static void test_rows_indexed(void)
+ 	CHECK(n_e == 0 && begins == 0);
+ }
+ 
++// A board's own indexed row sender (st7789_bus_t.pixels_indexed): whole frame buffer rows with the palette, inside
++// the RAMWR window, and the driver's line buffer path not used
++static const uint8_t *ix_rows[8];
++static const uint16_t *ix_pal;
++static uint32_t ix_calls, ix_n;
++static void f_pixels_indexed(const uint8_t *row, const uint16_t *palette, uint32_t n)
++{
++	if (depth != 1) {
++		failures++;
++		printf("FAIL indexed pixels outside begin / end\n");
++	}
++	if (ix_calls < 8) {
++		ix_rows[ix_calls] = row;
++	}
++	ix_calls++;
++	ix_pal = palette;
++	ix_n = n;
++}
++
++static void test_rows_indexed_bus(void)
++{
++	static const st7789_bus_t ibus = { f_begin, f_end, f_cmd, f_data, f_pixels, f_reset, f_delay, f_pixels_indexed };
++	const st7789_t p = { &ibus, 240, 320, 0xC0, true, 1 };
++	static uint8_t fb[120 * 320];
++	uint16_t pal[16] = { 0 };
++	clear_log();
++	ix_calls = 0;
++	st7789_write_rows_indexed(&p, fb, pal, 10, 13);
++	int ra = find(0x2B), wr = find(0x2C);
++	CHECK(depth == 0 && begins == 1);
++	CHECK(ra >= 0 && log_e[ra].data[1] == 10 && log_e[ra].data[3] == 12);
++	CHECK(wr >= 0 && log_e[wr].n_px == 0 && n_px_log == 0);	// nothing through pixels
++	CHECK(ix_calls == 3 && ix_n == 240 && ix_pal == pal);
++	CHECK(ix_rows[0] == fb + 10 * 120 && ix_rows[1] == fb + 11 * 120 && ix_rows[2] == fb + 12 * 120);
++	// A scaled frame buffer still goes through the line buffer
++	const st7789_t q = { &ibus, 240, 320, 0xC0, true, 2 };
++	clear_log();
++	ix_calls = 0;
++	st7789_write_rows_indexed(&q, fb, pal, 0, 1);
++	wr = find(0x2C);
++	CHECK(ix_calls == 0 && wr >= 0 && log_e[wr].n_px == 240u * 2u);
++}
++
+ static void test_misc(void)
+ {
+ 	const st7789_t p = { &bus, 240, 320, 0xC0, true, 2 };
+@@ -208,6 +252,7 @@ int main(void)
+ 	test_init();
+ 	test_rows();
+ 	test_rows_indexed();
++	test_rows_indexed_bus();
+ 	test_misc();
+ 	if (failures) {
+ 		printf("st7789Test: %d failures\n", failures);
