@@ -377,6 +377,7 @@ def prepare(tree, dstar=False):
 	              'morse-audio-receive.patch', 'morse-rx-source-ui.patch', 'morse-request-test.patch'):
 		run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-station-info.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'p25-adp.patch', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 

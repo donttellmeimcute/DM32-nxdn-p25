@@ -352,3 +352,7 @@ En **Ajustes → Mi radio** puedes activar cada protección por separado. Ambas 
 
 - **PIN de encendido.** Elige cuatro dígitos. La radio los pide antes de iniciar su funcionamiento normal. Si ya usabas un PIN de seis dígitos, sigue funcionando después de actualizar. Al cambiarlo, el nuevo será de cuatro dígitos.
 - **PIN de lectura CPS.** Elige seis dígitos. Cuando pulses **Leer de la radio** en el editor web compatible, introdúcelos en la computadora. Para cambiar o quitar este PIN se pide el actual en la radio. Para escribir o usar un CPS antiguo con la protección activa, desbloquea la programación desde la radio.
+
+### P25 ADP (ARC4-40)
+
+En el CPS, crea una clave **P25 ADP (ARC4-40)** de diez dígitos hexadecimales, selecciónala en **Encryption** del canal P25 y escribe el codeplug. Usa el mismo ID y la misma clave en ambos equipos. Los canales convencionales transmiten y reciben. En sistemas troncalizados, la clave se usa para recibir voz de fase 1.

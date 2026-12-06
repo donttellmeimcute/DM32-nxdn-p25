@@ -1,5 +1,6 @@
 {
   "es": {
+    "editor.keys.alg.p25adp": "P25 ADP (ARC4-40)",
     "editor.channels.insert_above": "Insertar arriba",
     "editor.channels.insert_below": "Insertar abajo",
     "editor.pin.label": "Introduce el PIN de lectura CPS de seis dígitos configurado en esta radio. El PIN del CPS solo permite leer sin mostrar las claves. Para escribir, desbloquea la programación en la radio.",
@@ -29,6 +30,7 @@
     "clone.done": "Transferencia completada."
   },
   "en": {
+    "editor.keys.alg.p25adp": "P25 ADP (ARC4-40)",
     "editor.channels.insert_above": "Insert above",
     "editor.channels.insert_below": "Insert below",
     "editor.pin.label": "Enter the six-digit CPS read PIN set on this radio. The CPS Read PIN hides encryption keys and does not unlock writing. To write, unlock programming on the radio.",

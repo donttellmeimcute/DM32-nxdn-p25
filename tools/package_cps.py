@@ -45,6 +45,7 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
         git("apply", str(ASSETS / "portable-clone.patch"))
         git("apply", str(ASSETS / "ysf-auto-deviation.patch"))
         git("apply", str(ASSETS / "p25-csv-clone-theme.patch"))
+        git("apply", str(ASSETS / "p25-adp.patch"))
         # The matching package uses the same default signal tools as this firmware.
         shutil.copyfile(ASSETS / "signal-tools-custommodes.js", tree / "static/js/flasher/custommodes.js")
         # The pinned editor predates the DM-36. Its offline catalog drives serial identification.
@@ -82,6 +83,8 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
         ysf_test.write_bytes((ROOT / "build/current/site/tests" / ysf_test.name).read_bytes())
         subprocess.run(["node", "--test", str(test_path), str(write_test), str(transfer_test), str(ysf_test), str(tools_test),
                         str(tree / "generator/optional-read-pin.test.mjs")], check=True)
+        shutil.copyfile(ASSETS / "p25-adp.test.mjs", tree / "tests/p25-adp.test.mjs")
+        subprocess.run(["node", "--test", str(tree / "tests/p25-adp.test.mjs")], check=True)
         paths = ["LICENSE", "NOTICE", "codeplug/index.html", "en/codeplug/index.html", "manifest.webmanifest"]
         for directory in ("static", "data"):
             paths.extend(p.relative_to(tree).as_posix() for p in sorted((tree / directory).rglob("*")) if p.is_file())
