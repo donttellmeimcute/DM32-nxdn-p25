@@ -1,0 +1,640 @@
+diff --git a/core/settings/settings.h b/core/settings/settings.h
+index ac157b1..bb74d34 100644
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -286,6 +286,7 @@ typedef struct {
+ #define SETTINGS_HOME_COMPACT_DUAL	0x02u
+ #define SETTINGS_HOME_NO_SCAN_NUMBER	0x04u
+ #define SETTINGS_HOME_ORANGE_THEME	0x08u	// fifth theme; the original theme byte also holds crash-contact bits
++#define SETTINGS_HOME_NO_CHANNEL_FREQ	0x10u
+ #define SETTINGS_THEME_BLACK_ORANGE	4u
+ #define SETTINGS_PAGE_BYTES	236u
+ #define SETTINGS_PAGES_MAX	16u
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 924041c..2e873c9 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -4812,6 +4812,11 @@ msgctxt "SET_LABEL_SCAN_CHANNEL_NUMBER"
+ msgid "Scan channel number"
+ msgstr "Número en escaneo"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_HOME_CHANNEL_FREQ"
++msgid "Channel frequency"
++msgstr "Frecuencia del canal"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_LANGUAGE"
+ msgid "Language"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 209aa7a..59cba33 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -4812,6 +4812,11 @@ msgctxt "SET_LABEL_SCAN_CHANNEL_NUMBER"
+ msgid "Scan channel number"
+ msgstr "N° canal en scan"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_HOME_CHANNEL_FREQ"
++msgid "Channel frequency"
++msgstr "Fréquence du canal"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_LANGUAGE"
+ msgid "Language"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 93a3b0c..55bd8a8 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -4812,6 +4812,11 @@ msgctxt "SET_LABEL_SCAN_CHANNEL_NUMBER"
+ msgid "Scan channel number"
+ msgstr "N. canale in scan"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_HOME_CHANNEL_FREQ"
++msgid "Channel frequency"
++msgstr "Frequenza canale"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_LANGUAGE"
+ msgid "Language"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index b068ac1..d92d295 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -4814,6 +4814,11 @@ msgctxt "SET_LABEL_SCAN_CHANNEL_NUMBER"
+ msgid "Scan channel number"
+ msgstr "扫描时显示频道号"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_HOME_CHANNEL_FREQ"
++msgid "Channel frequency"
++msgstr "信道频率"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_LANGUAGE"
+ msgid "Language"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index e8b6a67..a2f2432 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -2622,7 +2622,7 @@ void ui_app_init(void)
+ 					  UI_SET_ALIAS_SHOW, UI_SET_PTT_LOCKED, UI_SET_HEAR_ALL_DEFAULT, UI_SET_MESSAGE_TONE,
+ 					  UI_SET_UPDOWN_HOME, UI_SET_LABEL_FIRST, UI_SET_LOW_BATTERY, UI_SET_AUTO_OFF_MIN, UI_SET_THEME, UI_SET_ACCENT,
+ 					  UI_SET_STRIP, UI_SET_VIBRATE, UI_SET_VOLUME, UI_SET_LANGUAGE,
+-					  UI_SET_KNOB_WHEN_LOCKED, UI_SET_HOME_ZONE,
++					  UI_SET_KNOB_WHEN_LOCKED, UI_SET_HOME_ZONE, UI_SET_HOME_CHANNEL_FREQ,
+ #if CONFIG_SCAN
+ 					  UI_SET_SCAN_CHANNEL_NUMBER,
+ #endif
+@@ -2741,6 +2741,7 @@ void ui_apply_setting(uint8_t id, int32_t v)
+ 	case UI_SET_HINTS: ui_st.hints = v != 0; break;
+ 	case UI_SET_LARGE_TEXT: ui_st.large_text = v != 0; break;
+ 	case UI_SET_HOME_ZONE: ui_st.home_no_zone = v == 0; break;
++	case UI_SET_HOME_CHANNEL_FREQ: ui_st.home_no_channel_freq = v == 0; break;
+ #if CONFIG_SCAN
+ 	case UI_SET_SCAN_CHANNEL_NUMBER: ui_st.home_no_scan_number = v == 0; break;
+ #endif
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 0d7195c..3de29c4 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9383,6 +9383,8 @@ static const set_item_t s_display[] = {
+ 	TOGGLE(TRN(SET_LABEL_SCAN_CHANNEL_NUMBER, "Scan channel number"), "hide prefix zone scan name",
+ 		UI_SET_SCAN_CHANNEL_NUMBER),
+ #endif
++	TOGGLE(TRN(SET_LABEL_HOME_CHANNEL_FREQ, "Channel frequency"), "show hide home memory rx tx frecuencia",
++		UI_SET_HOME_CHANNEL_FREQ),
+ 	// Last, so the rows above keep their places; its search words are "language" in other languages, for a user who
+ 	// can't read the English
+ 	ACTION(TRN(SET_LABEL_LANGUAGE, "Language"), "idioma langue sprache lingua taal jezyk", SA_LANGUAGE),
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 9c0a4a1..769d577 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -1539,6 +1539,11 @@ static void sb_talk_alts(sbuf_t *b, uint32_t id, bool private_call, const char *
+ #endif
+ #endif
+ 
++static bool home_shows_freq(const ui_state_t *s, bool vfo)
++{
++	return vfo || !s->home_no_channel_freq;
++}
++
+ static void draw_place(const radio_view_t *v, const ui_state_t *s)
+ {
+ 	const ui_layout_t *L = &ui_layout;
+@@ -1580,6 +1585,8 @@ static void draw_place(const radio_view_t *v, const ui_state_t *s)
+ 				name_font = L->medium;
+ 		}
+ 		kawaii_center(name_font, L->channel_y + 4, buf, ui_col.fg);
++		if (!s->entry && !home_shows_freq(s, v->vfo))
++			return;
+ 		sb_init(&b, buf, sizeof buf);
+ 		bool tx = v->state == RS_TX;
+ 		if (s->entry)
+@@ -1677,7 +1684,7 @@ static void draw_place(const radio_view_t *v, const ui_state_t *s)
+ 
+ 	// On tall Classic digital Home screens show the channel name AND full frequency.
+ 	// Other visual styles and short displays keep their existing layout.
+-	if (factory_ui_enabled() && v->ch.mode != RADIO_MODE_FM &&
++	if (home_shows_freq(s, v->vfo) && factory_ui_enabled() && v->ch.mode != RADIO_MODE_FM &&
+ 	    L->talk_y - y >= L->small->h + 40 && w >= 200 && gfx_height() >= 300) {
+ 		uint32_t hz = v->state == RS_TX ? radio_tx_frequency(v) : v->ch.rx_hz;
+ 		if (factory_frequency(hz, y + L->small->h, L->talk_y,
+@@ -1735,15 +1742,13 @@ static void sb_nxdn_talk(sbuf_t *b, const radio_view_t *v)
+ }
+ #endif
+ 
+-static void draw_talk(const radio_view_t *v, bool label_first)
++static void draw_talk(const radio_view_t *v, const ui_state_t *s)
+ {
+ #if CONFIG_DMR
+ 	if (v->ch.mode == RADIO_MODE_DMR) {
+-		draw_talk_dmr(v, label_first);
++		draw_talk_dmr(v, s->label_first);
+ 		return;
+ 	}
+-#else
+-	(void)label_first;
+ #endif
+ 	const ui_layout_t *L = &ui_layout;
+ 	const font_t *f = L->medium;
+@@ -1792,8 +1797,9 @@ static void draw_talk(const radio_view_t *v, bool label_first)
+ 			bool unit = (v->p25.flags & RADIO_P25_UNIT) != 0;
+ 			if (v->air_dst_name[0] != '\0' && !ui_name_is_id(v->air_dst_name, v->p25.dst, unit)) {
+ 				int cells = (gfx_width() - gfx_text_width(f, GLYPH_ARROW)) / f->w;
+-				if (unit || label_first) {
+-					sb_talk_alts(&b, v->p25.dst, unit, v->air_dst_name, "", cells > 0 ? (size_t)cells : 0, label_first);
++				if (unit || s->label_first) {
++					sb_talk_alts(&b, v->p25.dst, unit, v->air_dst_name, "",
++						     cells > 0 ? (size_t)cells : 0, s->label_first);
+ 				} else {
+ 					sb_str(&b, TEXT_ALT_OPEN "TG ");
+ 					sb_u32(&b, v->p25.dst, 1);
+@@ -1848,6 +1854,8 @@ static void draw_talk(const radio_view_t *v, bool label_first)
+ 		sb_str(&b, v->m17.talk);	// the same for M17 ("ALL": broadcast)
+ #endif
+ 	} else {
++		if (!home_shows_freq(s, v->vfo))
++			return;
+ 		bool tx = v->state == RS_TX;
+ 		uint32_t hz = tx ? radio_tx_frequency(v) : v->ch.rx_hz;
+ 		show_rx = !tx;
+@@ -1990,8 +1998,10 @@ static bool monitor_air_fields(sbuf_t *b, const radio_view_t *v)
+ }
+ 
+ #if CONFIG_P25_TRUNK
+-static int draw_p25_trunk_freq(const font_t *f, int y, const radio_view_t *v)
++static int draw_p25_trunk_freq(const font_t *f, int y, const radio_view_t *v, const ui_state_t *s)
+ {
++	if (!home_shows_freq(s, v->vfo))
++		return 0;
+ 	char buf[32];
+ 	sbuf_t b;
+ 	int x = 0;
+@@ -2058,7 +2068,7 @@ static void draw_chips(const radio_view_t *v, const ui_state_t *s)
+ 	if (v->ch.mode == RADIO_MODE_P25) {
+ #if CONFIG_P25_TRUNK
+ 		if (v->p25.trunk != RADIO_P25_TRUNK_OFF) {
+-			x = draw_p25_trunk_freq(f, y, v);
++			x = draw_p25_trunk_freq(f, y, v, s);
+ 			sb_init(&b, buf, sizeof buf);
+ 			sb_str(&b, "NAC ");
+ 			sb_hex(&b, (v->p25.flags & RADIO_P25_RX) ? v->p25.nac : v->p25.control_nac, 3);
+@@ -2849,12 +2859,16 @@ static void draw_dmr_call(const radio_view_t *v, const ui_state_t *s)
+ 
+ 	// Tall panels show the receive frequency above the caller, as in the reference design.
+ 	if (w >= 200 && gfx_height() >= 300) {
+-		sb_init(&b, buf, sizeof buf);
+-		sb_freq(&b, v->ch.rx_hz);
+-		sb_str(&b, " MHz");
+-		const font_t *freq = gfx_text_width(L->large, buf) <= w ? L->large : L->medium;
+-		int next = factory_frequency(v->ch.rx_hz, y, L->hint_y - 5 * L->small->h, ui_col.rx);
+-		y = next != y ? next : call_line(freq, y, buf, ui_col.rx) + 2;
++		if (home_shows_freq(s, v->vfo)) {
++			sb_init(&b, buf, sizeof buf);
++			sb_freq(&b, v->ch.rx_hz);
++			sb_str(&b, " MHz");
++			const font_t *freq = gfx_text_width(L->large, buf) <= w ? L->large : L->medium;
++			int next = factory_frequency(v->ch.rx_hz, y, L->hint_y - 5 * L->small->h, ui_col.rx);
++			y = next != y ? next : call_line(freq, y, buf, ui_col.rx) + 2;
++		} else {
++			y = call_line(L->small, y, v->ch.name, ui_col.dim) + 2;
++		}
+ 	}
+ 	// Receiving: retain the whole database record, wrapping by pixel width instead of cutting it to one line.
+ 	sb_init(&b, buf, sizeof buf);
+@@ -3549,7 +3563,7 @@ static void draw_home_large(const radio_view_t *v, const ui_state_t *s)
+ #if CONFIG_P25_TRUNK
+ 	if (v->ch.mode == RADIO_MODE_P25 && v->p25.trunk != RADIO_P25_TRUNK_OFF &&
+ 	    room >= L->medium->h + L->small->h &&
+-	    draw_p25_trunk_freq(L->small, y + room - L->small->h, v))
++	    draw_p25_trunk_freq(L->small, y + room - L->small->h, v, s))
+ 		room -= L->small->h;
+ #endif
+ 	f = large_font(buf, room, form, sizeof form);
+@@ -3565,8 +3579,10 @@ static bool portrait_calls(void)
+ 	return gfx_width() >= 200 && gfx_height() >= 300;
+ }
+ 
+-static int digital_freq(const radio_view_t *v, int y, bool tx)
++static int digital_freq(const radio_view_t *v, const ui_state_t *s, int y, bool tx)
+ {
++	if (!home_shows_freq(s, v->vfo))
++		return y;
+ 	int next = factory_frequency(tx ? radio_tx_frequency(v) : v->ch.rx_hz, y,
+ 	                             ui_layout.hint_y - 5 * ui_layout.small->h,
+ 	                             tx ? ui_col.tx : ui_col.fg);
+@@ -3671,7 +3687,7 @@ static void draw_ysf_portrait(const radio_view_t *v, const ui_state_t *s)
+ 		gfx_text(L->medium, x, y, buf, ui_col.fg);
+ 		y += L->medium->h;
+ 	}
+-	y = digital_freq(v, y, tx);
++	y = digital_freq(v, s, y, tx);
+ 	sb_init(&b, buf, sizeof buf);
+ 	sb_str(&b, rx ? (v->ysf.src[0] ? v->ysf.src : "Receiving") : v->ysf.talk);
+ 	sb_str(&b, " DG-ID ");
+@@ -3723,7 +3739,7 @@ static bool draw_dmr_portrait_tx(const radio_view_t *v, const ui_state_t *s)
+ 	int y = ui_draw_top(v, s, v->vfo ? "VFO" : NULL, v->vfo ? NULL : v->zone_name) + 2;
+ 	if (!v->vfo)
+ 		y = call_line(L->medium, y, v->ch.name, ui_col.fg);
+-	y = digital_freq(v, y, true);
++	y = digital_freq(v, s, y, true);
+ 	sb_init(&b, buf, sizeof buf);
+ 	sb_target_alts(&b, d->target_id, d->target_private, d->target_name, "");
+ 	y = call_line(L->medium, y, buf, ui_col.fg);
+@@ -3789,7 +3805,7 @@ static void draw_tx(const radio_view_t *v, const ui_state_t *s)
+ 
+ 	gfx_clear(ui_col.bg);
+ 	int top = ui_draw_top(v, s, NULL, NULL);
+-	if (v->ch.mode != RADIO_MODE_FM && gfx_width() >= 200 && gfx_height() >= 300) {
++	if (home_shows_freq(s, v->vfo) && v->ch.mode != RADIO_MODE_FM && gfx_width() >= 200 && gfx_height() >= 300) {
+ 		int next = factory_frequency(radio_tx_frequency(v), top + 2,
+ 		                             L->hint_y - L->large->h - L->medium->h - 3 * sm->h - 4 * gap,
+ 		                             ui_col.tx);
+@@ -3850,8 +3866,10 @@ static void draw_tx(const radio_view_t *v, const ui_state_t *s)
+ 		break;
+ #endif
+ 	default:
+-		sb_freq(&b, radio_tx_frequency(v));
+-		sb_str(&b, " MHz");
++		if (home_shows_freq(s, v->vfo)) {
++			sb_freq(&b, radio_tx_frequency(v));
++			sb_str(&b, " MHz");
++		}
+ 		break;
+ 	}
+ 	if (gfx_text_width(target_font, buf) > w)
+@@ -4144,14 +4162,17 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+         sb_init(&b, buf, sizeof buf); sb_u32(&b, v->channel_number, 1); sb_chr(&b, ' '); sb_str(&b, v->ch.name);
+         y = call_line(md, y, buf, ui_col.fg) + 2;
+     }
+-    uint32_t hz = tx ? radio_tx_frequency(v) : v->ch.rx_hz;
+-    int next = s->entry ? y : factory_frequency(hz, y, L->hint_y - 6 * sm->h, tx ? ui_col.tx : receiving ? ui_col.rx : ui_col.fg);
+-    if (next == y) {
+-        if (s->entry) home_entry_text(s, buf, sizeof buf);
+-        else { sb_init(&b, buf, sizeof buf); sb_freq(&b, hz); sb_str(&b, " MHz"); }
+-        next = call_line(md, y, buf, ui_col.fg) + 2;
++    bool show_freq = home_shows_freq(s, v->vfo);
++    if (s->entry || show_freq) {
++        uint32_t hz = tx ? radio_tx_frequency(v) : v->ch.rx_hz;
++        int next = s->entry ? y : factory_frequency(hz, y, L->hint_y - 6 * sm->h, tx ? ui_col.tx : receiving ? ui_col.rx : ui_col.fg);
++        if (next == y) {
++            if (s->entry) home_entry_text(s, buf, sizeof buf);
++            else { sb_init(&b, buf, sizeof buf); sb_freq(&b, hz); sb_str(&b, " MHz"); }
++            next = call_line(md, y, buf, ui_col.fg) + 2;
++        }
++        y = next;
+     }
+-    y = next;
+     // Always reserve signal and power/air fields, not just after a decoded frame.
+     sb_init(&b, buf, sizeof buf);
+     int16_t dbm = receiving ? v->rssi_dbm : 0;
+@@ -4186,8 +4207,8 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+     } else if (analog) {
+         sb_init(&b, buf, sizeof buf);
+         if (v->ch.rx_only || v->am || !v->ch.tx_hz) sb_str(&b, "RX only");
+-        else { sb_str(&b, "TX "); sb_freq(&b, radio_tx_frequency(v)); }
+-        y = call_line(sm, y, buf, ui_col.dim) + 2;
++        else if (show_freq) { sb_str(&b, "TX "); sb_freq(&b, radio_tx_frequency(v)); }
++        if (buf[0]) y = call_line(sm, y, buf, ui_col.dim) + 2;
+         call_line(sm, y, tx ? "Transmitting" : receiving ? TR(STATE_RECEIVING, "Receiving") : "Idle", tx ? ui_col.tx : receiving ? ui_col.rx : ui_col.dim);
+     } else {
+         const char *last = NULL;
+@@ -4278,7 +4299,7 @@ static void draw_home(const radio_view_t *v, const ui_state_t *s)
+ 		draw_home_large(v, s);
+ 	} else {
+ 		draw_place(v, s);
+-		draw_talk(v, s->label_first);
++		draw_talk(v, s);
+ 		draw_chips(v, s);
+ 		if (centered_home())
+ 			gfx_fill(6, ui_layout.sep_y, gfx_width() - 12, 3, ui_theme == 2 ? ui_col.line : ui_col.focus);
+@@ -4424,11 +4445,12 @@ static const font_t *dual_name_font(const ui_state_t *s, int i, const font_t *nf
+ // gap, then the unit, never a digit: the end was cut there before ("CC1", #837)
+ static char dual_r3[80];	// its three forms: static, the ui task's stack is tight
+ 
+-static void dual_row3(const ui_dual_pane_t *p, char *buf, size_t len)
++static void dual_row3(const ui_dual_pane_t *p, const ui_state_t *s, char *buf, size_t len)
+ {
+ 	sbuf_t b;
+ 	sb_init(&b, buf, len);
+-	if ((p->mode != RADIO_MODE_DMR && (!factory_ui_enabled() || p->mode == RADIO_MODE_FM)) || p->vfo) {
++	if (s->home_no_channel_freq || p->vfo ||
++	    (p->mode != RADIO_MODE_DMR && (!factory_ui_enabled() || p->mode == RADIO_MODE_FM))) {
+ 		sb_str(&b, p->detail);
+ 		return;
+ 	}
+@@ -4534,7 +4556,7 @@ static void dual_pane(const radio_view_t *v, const ui_state_t *s, int i, int y,
+ 			need += gfx_text_width(dual_num_font(f), fit) + dual_num_font(f)->w / 2;
+ 		}
+ 		// Row 3 has room for it after the frequency and chips
+-		dual_row3(p, dual_r3, sizeof dual_r3);
++		dual_row3(p, s, dual_r3, sizeof dual_r3);
+ 		int room3 = w - x0 - gfx_text_width(ft->detail, dual_r3) - 2 * ft->detail->w;
+ 		pill3 = x0 + need > w - dual_pill_w(word) - sm->w / 2 - 1 && room3 >= dual_pill_w(word);
+ 	}
+@@ -4608,7 +4630,7 @@ static void dual_pane(const radio_view_t *v, const ui_state_t *s, int i, int y,
+ 		}
+ 	} else if (p->mode == RADIO_MODE_DMR || (factory_ui_enabled() && p->mode != RADIO_MODE_FM && p->target[0] && ft->detail != NULL)) {
+ 		sb_str(&b, p->target[0] ? p->target : (p->am ? "AM" : ui_mode_name(p->mode)));
+-		if (ft->detail == NULL && !p->vfo)
++		if (ft->detail == NULL && !p->vfo && home_shows_freq(s, p->vfo))
+ 			sb_freq(&rb, p->rx_hz);
+ 		else if (ft->detail == NULL)
+ 			sb_str(&rb, p->detail);
+@@ -4618,8 +4640,12 @@ static void dual_pane(const radio_view_t *v, const ui_state_t *s, int i, int y,
+ 		if (ft->detail == NULL)
+ 			sb_str(&rb, p->detail);
+ 	} else {
+-		sb_freq(&b, tx ? radio_tx_frequency(v) : p->rx_hz);
+-		sb_str(&b, " MHz");
++		if (home_shows_freq(s, p->vfo)) {
++			sb_freq(&b, tx ? radio_tx_frequency(v) : p->rx_hz);
++			sb_str(&b, " MHz");
++		} else {
++			sb_str(&b, p->target[0] ? p->target : (p->am ? "AM" : ui_mode_name(p->mode)));
++		}
+ 		if (ft->detail == NULL)
+ 			sb_str(&rb, p->detail);
+ 	}
+@@ -4666,7 +4692,7 @@ static void dual_pane(const radio_view_t *v, const ui_state_t *s, int i, int y,
+ 				 tx ? ui_col.tx : ui_col.fg);
+ 			r3 -= sm->w / 2 + 1;
+ 		}
+-		dual_row3(p, dual_r3, sizeof dual_r3);
++		dual_row3(p, s, dual_r3, sizeof dual_r3);
+ 		gfx_text_fit(df, dual_r3, r3 - x0, buf, sizeof buf);
+ 		int lx = gfx_text(df, x0, y3, buf, ui_col.dim);
+ 		if (!s->home_no_zone) {
+@@ -4882,7 +4908,7 @@ static void dual_compact(const ui_state_t *s)
+ 	dual_name(s, s->dual.sel, buf, sizeof buf);
+ 	const char *target = p->rx && p->caller[0] ? p->caller : p->target;
+ 	char fallback[24];
+-	if (!target[0] && p->mode == RADIO_MODE_FM) {
++	if (!target[0] && p->mode == RADIO_MODE_FM && home_shows_freq(s, p->vfo)) {
+ 		sbuf_t b;
+ 		sb_init(&b, fallback, sizeof fallback);
+ 		sb_freq(&b, p->rx_hz);
+@@ -4913,7 +4939,7 @@ static void dual_compact(const ui_state_t *s)
+ 	gfx_text_fit(l->medium, target, w, fit, sizeof fit);
+ 	gfx_text(l->medium, centered_home() ? (w - gfx_text_width(l->medium, fit)) / 2 : 0, l->talk_y, fit,
+ 		 p->rx ? ui_col.rx : ui_col.fg);
+-	dual_row3(p, buf, sizeof buf);
++	dual_row3(p, s, buf, sizeof buf);
+ 	gfx_text_fit(l->small, buf, w, fit, sizeof fit);
+ 	gfx_text(l->small, 0, l->chips_y, fit, ui_col.dim);
+ }
+@@ -4948,16 +4974,18 @@ static void factory_dual_pane(const radio_view_t *v, const ui_state_t *s, int i,
+         gfx_text(sm, 0, y, fit, ui_col.warn);
+     }
+     y += sm->h + 1;
+-    uint32_t hz = tx ? radio_tx_frequency(v) : p->rx_hz;
+-    bool entry = sel && p->vfo && s->entry;
+-    sb_init(&b, buf, sizeof buf);
+-    if (entry) home_entry_text(s, buf, sizeof buf); else sb_freq(&b, hz);
+-    int next = sel && !entry ? factory_frequency(hz, y, end - 2 * sm->h - 3, c) : y;
+-    if (next == y) {
+-        const font_t *f = gfx_text_width(md, buf) <= w ? md : sm;
+-        gfx_text(f, (w - gfx_text_width(f, buf)) / 2, y, buf, c); next = y + f->h + 1;
++    if (home_shows_freq(s, p->vfo)) {
++        uint32_t hz = tx ? radio_tx_frequency(v) : p->rx_hz;
++        bool entry = sel && p->vfo && s->entry;
++        sb_init(&b, buf, sizeof buf);
++        if (entry) home_entry_text(s, buf, sizeof buf); else sb_freq(&b, hz);
++        int next = sel && !entry ? factory_frequency(hz, y, end - 2 * sm->h - 3, c) : y;
++        if (next == y) {
++            const font_t *f = gfx_text_width(md, buf) <= w ? md : sm;
++            gfx_text(f, (w - gfx_text_width(f, buf)) / 2, y, buf, c); next = y + f->h + 1;
++        }
++        y = next;
+     }
+-    y = next;
+     sb_init(&b, buf, sizeof buf); sb_str(&b, p->detail);
+     if (p->target[0]) { if (buf[0]) sb_str(&b, "  "); sb_str(&b, p->target); }
+     gfx_text_fit(sm, buf, w, fit, sizeof fit); gfx_text(sm, 0, y, fit, ui_col.dim); y += sm->h;
+diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
+index e0bbe7d..bdb7b99 100644
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -140,7 +140,7 @@ typedef struct {
+ 	bool hints;		// the hint row is shown (Settings > Display)
+ 	bool large_text;	// Home shows only the channel and the talk target (Settings > Display)
+ 	bool home_no_zone, home_compact_dual;
+-	bool home_no_scan_number;
++	bool home_no_scan_number : 1, home_no_channel_freq : 1;
+ 	uint8_t home_text_color;
+ 	uint8_t gps_status;	// UI_GPS_*
+ 	bool privacy;		// the next DMR transmission is encrypted
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 297c362..09d5c49 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -515,2 +515,3 @@ typedef enum {
+ 	UI_SET_POS_YSF_CALLS,
++	UI_SET_HOME_CHANNEL_FREQ,
+ 	UI_SET_COUNT
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 2db1d81..4c0b0d7 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -333,6 +333,9 @@ int32_t ui_svc_setting_get(uint8_t id)
+ 	case UI_SET_SCAN_CHANNEL_NUMBER:
+ 		settings_read(&st);
+ 		return !(st.home_flags & SETTINGS_HOME_NO_SCAN_NUMBER);
++	case UI_SET_HOME_CHANNEL_FREQ:
++		settings_read(&st);
++		return !(st.home_flags & SETTINGS_HOME_NO_CHANNEL_FREQ);
+ #if CONFIG_DMR_REPLAY
+ 	case UI_SET_DMR_REPLAY:
+ 		return ui_svc_view.dmr.replay_enabled;
+@@ -610,6 +613,12 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ 					   st->home_flags | SETTINGS_HOME_NO_SCAN_NUMBER);
+ 		settings_end(hal_millis());
+ 		return true;
++	case UI_SET_HOME_CHANNEL_FREQ:
++		st = settings_begin();
++		st->home_flags = (uint8_t)(value != 0 ? st->home_flags & ~SETTINGS_HOME_NO_CHANNEL_FREQ :
++					   st->home_flags | SETTINGS_HOME_NO_CHANNEL_FREQ);
++		settings_end(hal_millis());
++		return true;
+ #if CONFIG_DMR_REPLAY
+ 	case UI_SET_DMR_REPLAY:
+ 		return (value == 0 || ui_svc_view.dmr.codec) &&
+diff --git a/docs/spec/settings-store.md b/docs/spec/settings-store.md
+index 9d1e7b8..d61040e 100644
+--- a/docs/spec/settings-store.md
++++ b/docs/spec/settings-store.md
+@@ -179,2 +179,3 @@ callsign. The own DMR ID is always the codeplug's.
+ | Black/orange theme | `home_flags` bit 3 selects theme 4. The original theme byte keeps its two palette bits and the crash-contact bits above them; theme 4 stores Dark in the original palette bits so older firmware has a valid fallback. `settings_theme()` and `settings_set_theme()` handle both parts. The layout and existing field offsets do not change. |
++| Channel frequency | `home_flags` bit 4 hides memory channel frequencies on Home. With the bit clear, frequencies are shown. |
+ | Digital RX level | Page 1 uses the former `reserved_ui` byte as `digital_rx_trim`, 0 for the original level, 1–3 for attenuation, 4–5 for boost in 6 dB steps, 6 for Auto up (a gain for quiet voices) or 7 for Auto level (a gain that levels every talker). An older record or an unknown value keeps the original level, so a firmware without Auto reads 6 and 7 as 0 dB. |
+diff --git a/docs/spec/ui.md b/docs/spec/ui.md
+index bd18594..215fd67 100644
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -103,6 +103,8 @@ battery and signal icons give way when unread or lock indicators need space. The
+ independently of Large text. Pink Home can give the stored channel name priority over the frequency.
+ When Scan channel number is off, the standard, Centered and Pink Home layouts omit the channel number prefix
+ throughout a zone scan, including while held on a channel. The channel name can use the space the prefix occupied.
++Turning Channel frequency off hides the numeric frequency and its unit for memory channels on Home, including
++call screens and Dual Watch. A VFO pane still shows its frequency. This setting defaults to on.
+ 
+ `uiSim --ellipsis` (section 7) lists what is still shortened; `uiSim --layout` fails the build on a middle ellipsis
+ with ordinary content.
+diff --git a/docs/user/06-home-screen.md b/docs/user/06-home-screen.md
+index 7058b50..d5cd383 100644
+--- a/docs/user/06-home-screen.md
++++ b/docs/user/06-home-screen.md
+@@ -32,6 +32,8 @@ When GPS is on, a satellite dish blinks while searching and stays visible after
+ On supported large color screens, choose **Settings > Display > Visual style > Centered Home** for a centered
+ channel and talk target on single-channel Home, a highlighted divider, and larger battery and signal icons when space permits.
+ **Zone name on Home** controls the zone row independently of **Large text**.
++Set **Settings > Display > Channel frequency** to **Off** to hide memory channel frequencies on Home,
++during calls, and in Dual Watch. The VFO keeps its frequency visible.
+ 
+ <img src="../ux/home-centered.png" width="220" alt="Centered Home with a DMR channel and its current zone">
+ 
+diff --git a/docs/user/17-settings.md b/docs/user/17-settings.md
+index bb491e3..c006c0d 100644
+--- a/docs/user/17-settings.md
++++ b/docs/user/17-settings.md
+@@ -69,6 +69,7 @@ Some settings are on the menu before the feature behind them exists, or don't ap
+ | Large channel name | On, Off | Off | On Pink Home, emphasizes a stored channel’s name and keeps the frequency visible | Works |
+ | Zone name on Home | On, Off | On | Shows the active zone when there is room. The VFO still shows its frequency information. | Works |
+ | Scan channel number | On, Off | On | Shows the number before the name on Home during a zone scan. Turn it off to give the name more space. | Scan builds |
++| Channel frequency | On, Off | On | Shows memory channel frequencies on Home, during calls, and in Dual Watch. The VFO always shows its frequency. | Works |
+ | Home text color | Default, Red, Orange, Yellow, Teal, Light blue, Purple, Pink | Default | Changes the Home foreground without replacing transmit, receive or warning colors. The display adjusts the tint for the chosen background. | Color screens |
+ | Hide second watch pane | On, Off | Off | Home shows the selected channel and the DUAL or DW indicator. Both channels remain in the watch. | Dual watch builds |
+ | Status LEDs | Default, Scan amber, Off | Default | Gives an amber blink while a zone or VFO scan is searching, or turns the indicators off | Works |
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 5f9e09b..12edb53 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -5508,12 +5508,15 @@ static void test_ui_settings(void)
+ 	      ui_svc_setting_get(UI_SET_THEME) == SETTINGS_THEME_BLACK_ORANGE);
+ 	settings_read(&sv);
+ 	CHECK((sv.theme & SETTINGS_SMALL_MASK) == 0 && (sv.home_flags & SETTINGS_HOME_ORANGE_THEME));
++	CHECK(ui_svc_setting_get(UI_SET_HOME_CHANNEL_FREQ) == 1);
++	CHECK(ui_svc_setting_set(UI_SET_HOME_CHANNEL_FREQ, 0) && ui_svc_setting_get(UI_SET_HOME_CHANNEL_FREQ) == 0);
+ 	CHECK(ui_svc_setting_set(UI_SET_HOME_ZONE, 0) && ui_svc_setting_set(UI_SET_SCAN_CHANNEL_NUMBER, 0) &&
+ 	      ui_svc_setting_set(UI_SET_HOME_COMPACT_DUAL, 1));
+ 	CHECK(ui_svc_setting_get(UI_SET_THEME) == SETTINGS_THEME_BLACK_ORANGE);
+ 	CHECK(ui_svc_setting_set(UI_SET_THEME, 0) && ui_svc_setting_get(UI_SET_THEME) == 0 &&
+ 	      ui_svc_setting_get(UI_SET_HOME_ZONE) == 0 && ui_svc_setting_get(UI_SET_SCAN_CHANNEL_NUMBER) == 0 &&
+-	      ui_svc_setting_get(UI_SET_HOME_COMPACT_DUAL) == 1);
++	      ui_svc_setting_get(UI_SET_HOME_COMPACT_DUAL) == 1 && ui_svc_setting_get(UI_SET_HOME_CHANNEL_FREQ) == 0);
++	CHECK(ui_svc_setting_set(UI_SET_HOME_CHANNEL_FREQ, 1) && ui_svc_setting_get(UI_SET_HOME_CHANNEL_FREQ) == 1);
+ 	CHECK(ui_svc_setting_set(UI_SET_HOME_ZONE, 1) && ui_svc_setting_set(UI_SET_SCAN_CHANNEL_NUMBER, 1) &&
+ 	      ui_svc_setting_set(UI_SET_HOME_COMPACT_DUAL, 0));
+ 	// The highlight color and the filled strip share settings_t.accent: setting one keeps the other. A zero byte (new
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index bc64f97..2baf77a 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -3181,6 +3181,7 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ 	ui_svc_setting_set(UI_SET_HOME_NAME_FIRST, 0);
+ #endif
+ 	ui_svc_setting_set(UI_SET_HOME_ZONE, 1);
++	ui_svc_setting_set(UI_SET_HOME_CHANNEL_FREQ, 1);
+ 	ui_svc_setting_set(UI_SET_SCAN_CHANNEL_NUMBER, 1);
+ 	ui_svc_setting_set(UI_SET_HOME_TEXT_COLOR, 0);
+ 	ui_svc_setting_set(UI_SET_HOME_COMPACT_DUAL, 0);
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index abde93e..0e23213 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -2541,7 +2541,7 @@ static void scan_channel_number_checks(void)
+ 			continue;
+ 		}
+ 		int name_height = sim_text_height(name);
+-		if (!sim_run("back ok 7 2 up up expect:focus=Scan_channel_number ok long:back wait:2000",
++		if (!sim_run("back ok 7 2 up up up expect:focus=Scan_channel_number ok long:back wait:2000",
+ 			     error, sizeof error) || ui_svc_setting_get(UI_SET_SCAN_CHANNEL_NUMBER) != 0 ||
+ 		    !sim_run("reboot expect:scanning=0", error, sizeof error) || !sim_text_height(number) ||
+ 		    !sim_run("scankey expect:scanning=1 expect:shows=SCAN", error, sizeof error) ||
+@@ -2808,7 +2808,14 @@ static void factory_dual_zone_checks(void)
+         sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
+         if (!sim_run("ok 7 2 down down down down down down down down ok ok ok long:back wait:2000 quick 7 ctx 1 zone+ wait:500 expect:dual=1 expect:shows=Local_repeaters expect:shows=Simplex expect:shows=453.625 expect:shows=146.520 expect:shows=S0", err, sizeof err) || sim_layout_issues(issues, 1)) {
+             printf("FAIL Classic two zones [%s]: %s %s\n", sizes[i], err, err[0] ? "" : issues[0]); fails++;
+-        } else printf("# PASS Classic two zones, frequencies and idle meters [%s]\n", sizes[i]);
++        } else {
++            ui_apply_setting(UI_SET_HOME_CHANNEL_FREQ, 0);
++            if (!sim_run("wait:200 expect:hides=453.625 expect:hides=146.520 expect:shows=COUNTY_DMR "
++                         "expect:shows=2M_CALLING expect:shows=S0", err, sizeof err)) {
++                printf("FAIL Classic dual watch hidden frequencies [%s]: %s\n", sizes[i], err);
++                fails++;
++            } else printf("# PASS Classic two zones and channel frequency setting [%s]\n", sizes[i]);
++        }
+     }
+ #endif
+ }
+@@ -3092,6 +3099,37 @@ static void hotspot_m17_style_checks(void)
+ }
+ #endif
+ 
++#if CONFIG_UI_SETTINGS && CONFIG_UI_COLOR && CONFIG_DMR && CONFIG_VFO
++static void channel_frequency_checks(void)
++{
++	static const char *const steps[] = {
++		"rx:9991234,201,g expect:shows=453.625 rxend",
++		"ok 7 2 up up expect:focus=Channel_frequency ok long:back wait:2100",
++		"rx:9991234,201,g expect:hides=453.625 expect:shows=COUNTY_DMR expect:shows=Joe rxend",
++		"reboot rx:9991234,201,g expect:hides=453.625 expect:shows=Joe rxend",
++#if CONFIG_YSF
++		"dlmode:ysf ysfrx:K1ABC expect:hides=453.625 expect:shows=K1ABC ysfrxend",
++#endif
++		"vfokey expect:shows=146.520 vfokey",
++		"ok 7 2 up up expect:focus=Channel_frequency ok long:back",
++		"dlmode:dmr rx:9991234,201,g expect:shows=453.625",
++	};
++	char err[240];
++	sim_reset(sim_geom_find("240x320i10x5"), SIM_MAP_K);
++#if CONFIG_UI_KAWAII
++	ui_visual_style_set(UI_STYLE_RADIOFOUNDRY);
++#endif
++	for (unsigned i = 0; i < sizeof steps / sizeof steps[0]; i++) {
++		if (!sim_run(steps[i], err, sizeof err)) {
++			printf("FAIL channel frequency step %u: %s\n", i + 1, err);
++			fails++;
++			return;
++		}
++	}
++	puts("# Channel frequency setting hides memory frequencies, keeps the caller and VFO, and survives reboot");
++}
++#endif
++
+ int main(int argc, char **argv)
+ {
+     (void)argc; (void)argv;
+@@ -3115,6 +3153,9 @@ int main(int argc, char **argv)
+ #endif
+ #if CONFIG_UI_COLOR
+ 	black_orange_checks();
++#endif
++#if CONFIG_UI_SETTINGS && CONFIG_UI_COLOR && CONFIG_DMR && CONFIG_VFO
++	channel_frequency_checks();
+ #endif
+ 	scan_and_dv_checks();
+ #if CONFIG_DSTAR
