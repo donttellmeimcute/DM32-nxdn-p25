@@ -57,17 +57,19 @@ diff --git a/core/aprs/aprs_ax25.c b/core/aprs/aprs_ax25.c
 diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
 --- a/core/radio/radio_sm.c
 +++ b/core/radio/radio_sm.c
-@@ -824,6 +824,10 @@
- 	bool open = !tx && fm && !sm->view.am_unavailable && (sm->view.monitor || sm->view.state == RS_RX || (sm->view.state == RS_TX_DENIED && sm->deny_rx));
- #if CONFIG_APRS_RX && CONFIG_DUAL_WATCH
- 	if (open && aprs_dual_packet(sm, sm->led_now) != APRS_RX_PACKET_NONE)
-+		open = false;
-+#endif
-+#if CONFIG_APRS_RX
-+	if (open && !sm->view.am && !sm->view.bcast && aprs_rx_mutes(sm->view.ch.rx_hz))
+@@ -827,6 +827,12 @@
  		open = false;
  #endif
  	bool green = open;
++#if CONFIG_APRS_RX
++	// Mute APRS audio: the speaker only. The green LED still shows a packet, and Monitor opens the speaker as on any
++	// channel
++	if (open && !sm->view.monitor && !sm->view.am && !sm->view.bcast && aprs_rx_mutes(sm->view.ch.rx_hz))
++		open = false;
++#endif
+ #if CONFIG_P25
+ 	if (sm->view.ch.mode == RADIO_MODE_P25 && !tx && sm->view.state == RS_RX &&
+ 	    (sm->view.p25.flags & RADIO_P25_PLAYED) != 0) {
 diff --git a/core/settings/settings.h b/core/settings/settings.h
 --- a/core/settings/settings.h
 +++ b/core/settings/settings.h
@@ -169,21 +171,30 @@ diff --git a/tests/host/aprsRadioTest.c b/tests/host/aprsRadioTest.c
 diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
 --- a/tests/host/radioCoreTest.c
 +++ b/tests/host/radioCoreTest.c
-@@ -14117,6 +14117,17 @@
+@@ -14109,6 +14109,26 @@
  	req(RREQ_CW_TOOL, CW_CANCEL);
  	run(100);
  	CHECK(!sm.cw_capture && fm_capture && aprs_rx_listening());
-+	req(RREQ_MONITOR, 1);
-+	CHECK(hw.audio);
++	// Mute APRS audio: a packet's carrier opens the squelch and lights the green LED, the speaker stays off. Monitor
++	// opens it as on any channel
 +	cfg.rx_mute = true;
 +	aprs_set_cfg(&cfg, now);
 +	run(100);
-+	CHECK(!hw.audio && fm_capture && aprs_rx_listening());
++	uint8_t thr = radio_sm_squelch_open_below(sm.view.squelch);
++	rx_signal(thr - 10, true);
++	poll_for(RADIO_POLL_MS);
++	CHECK(sm.view.state == RS_RX && !hw.audio && hw.led[LED_GREEN] && fm_capture && aprs_rx_listening());
++	req(RREQ_MONITOR, 1);
++	CHECK(hw.audio);
++	req(RREQ_MONITOR, 0);
++	CHECK(!hw.audio && hw.led[LED_GREEN]);
 +	cfg.rx_mute = false;
 +	aprs_set_cfg(&cfg, now);
 +	run(100);
-+	CHECK(hw.audio && fm_capture && aprs_rx_listening());
-+	req(RREQ_MONITOR, 0);
++	CHECK(sm.view.state == RS_RX && hw.audio && hw.led[LED_GREEN] && fm_capture && aprs_rx_listening());
++	rx_signal(90, false);
++	poll_for(1000);
++	CHECK(sm.view.state != RS_RX && !hw.audio);
  	cfg.rx_on = false;
  	aprs_set_cfg(&cfg, now);
  	run(100);
@@ -194,7 +205,7 @@ diff --git a/docs/user/13-aprs.md b/docs/user/13-aprs.md
  | SmartBeaconing | More often when you move fast, at once after a turn, rarely when you stand still |
  | Send via | AFSK (on FM), DMR, or both |
  | KISS on USB | The radio works as a KISS TNC for APRS programs on the computer |
-+| Mute APRS audio | Silences the speaker on the configured APRS frequency while APRS reception is enabled. The decoder, messages, beacons and digipeater continue to operate. Other frequencies retain their audio. |
++| Mute APRS audio | Silences the speaker on the configured APRS frequency while APRS reception is enabled. The decoder, messages, beacons and digipeater continue to operate, and the green LED still lights for a packet. **Monitor** opens the speaker as on any channel. Other frequencies retain their audio. |
  | Stations heard | Stations the radio heard (radios that can receive APRS), newest first. A station that sent its position shows how far away and which way it was from yours, when the radio has a position too; the age on that row is then the age of that position. Other rows show when the station was last heard. Objects and items a station sends don't count as its position, and a position more than a day old is dropped. Select one and choose Message to fill its callsign |
  | SSID | The number after your callsign (`N0ABC-9`): 0 to 15, 7 by default. **OK** steps up, holding **OK** steps down; 0 sends the callsign alone. See SSID below. Dimmed on radios that can't send APRS over the air |
  

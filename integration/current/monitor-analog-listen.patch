@@ -101,6 +101,39 @@ diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
  		bool navigate = sm->view.monitor_scan.auto_digital && radio_auto_navigation(req->type);
  		if (!navigate && req->type != RREQ_POWER_OFF && req->type != RREQ_STANDBY)
  			return; // discard retunes and every pending TX producer under RX ownership
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -238,6 +238,15 @@
+ 		return false;
+ 	}
+ }
++
++// What the request gate (radio_task.c send) lets through while a monitor session blocks transmitting: the session's
++// own commands, settings, power, the Monitor key (it opens the speaker on a held signal, monitor_listen_key) and,
++// for AUTO, navigation. A TX producer waits for Stop instead of keying the restored channel
++static inline bool radio_monitor_gate_passes(radio_req_type_t type, bool auto_navigation)
++{
++	return (auto_navigation && radio_auto_navigation(type)) || type == RREQ_MONITOR_SCAN || type == RREQ_MONITOR ||
++	       type == RREQ_SETTINGS || type == RREQ_POWER_OFF || type == RREQ_STANDBY;
++}
+ #endif
+ 
+ // RREQ_TONE's argument: which (RADIO_TONE_*) in bits 25:24, the tone type in 23:16, the value in 15:0
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -139,9 +139,7 @@
+ 	// A producer that arrives before Stop finishes must not wait behind Stop
+ 	// in the queue and key the restored channel.
+ 	if (board.radio->monitor_tx_blocked != NULL && board.radio->monitor_tx_blocked() &&
+-	    !(__atomic_load_n(&auto_navigation_enabled, __ATOMIC_ACQUIRE) && radio_auto_navigation(req->type)) &&
+-	    req->type != RREQ_MONITOR_SCAN && req->type != RREQ_SETTINGS &&
+-	    req->type != RREQ_POWER_OFF && req->type != RREQ_STANDBY)
++	    !radio_monitor_gate_passes(req->type, __atomic_load_n(&auto_navigation_enabled, __ATOMIC_ACQUIRE)))
+ 		return false;
+ #endif
+ 	if (xQueueSend(requests, req, wait) != pdTRUE) {
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
@@ -116,10 +149,13 @@ diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
 diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
 --- a/tests/host/radioCoreTest.c
 +++ b/tests/host/radioCoreTest.c
-@@ -13826,6 +13826,14 @@
+@@ -13818,6 +13818,17 @@
  	hw.st.rssi_dbm = -71;
  	run(90);
  	CHECK(sm.view.monitor_scan.state == MC_VERIFY && sm.view.monitor_scan.mode == MC_UNKNOWN);
++	// The radio task's request gate lets the Monitor key through to the session; PTT waits for Stop
++	CHECK(scan_hw_rx_only && radio_monitor_gate_passes(RREQ_MONITOR, false) &&
++	      !radio_monitor_gate_passes(RREQ_PTT, false) && !radio_monitor_gate_passes(RREQ_PTT, true));
 +	req(RREQ_MONITOR, 1);
 +	CHECK(sm.view.monitor_scan.manual_audio && sm.view.ch.mode == RADIO_MODE_FM && hw.audio);
 +	req(RREQ_PTT, 1);
