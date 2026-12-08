@@ -1,0 +1,942 @@
+diff --git a/boards/dm32/board.mk b/boards/dm32/board.mk
+index 6fa0b11..7e774ce 100644
+--- a/boards/dm32/board.mk
++++ b/boards/dm32/board.mk
+@@ -6,7 +6,7 @@ PLATFORM   := hrc7000
+ APP_BASE   := 0x0300C000
+ # The CPS-compatible codeplug image sits at +0x700000 in the 16 MB data flash, below it is all stock data
+ # (docs/spec/open-firmware-cps.md 7.4, hardware-dm32.md 10.1)
+-MCU_DEFS   := -DCODEPLUG_OPENFW_EEPROM_BASE=0x700000u -DCODEPLUG_OPENFW_FLASH_BASE=0x720000u
++MCU_DEFS   := -DCODEPLUG_DM32_ZONE_SCAN=1 -DCODEPLUG_OPENFW_EEPROM_BASE=0x700000u -DCODEPLUG_OPENFW_FLASH_BASE=0x720000u
+ BOARD_DIRS := boards/dm32 drivers/rf/rfbus drivers/rf/fd6818 drivers/rf/subaudio drivers/modem/hrc7000 drivers/display/st7789 drivers/flash/spi_nor \
+ 	drivers/input/keymatrix drivers/input/quadrature drivers/input/sharedptt drivers/cal/baofeng \
+ 	drivers/bcast/rda5807m drivers/bus/i2c_gpio
+diff --git a/core/codeplug/codeplug.c b/core/codeplug/codeplug.c
+index 1a5cbd7..2244d06 100644
+--- a/core/codeplug/codeplug.c
++++ b/core/codeplug/codeplug.c
+@@ -488,11 +488,76 @@ static void index_channels(void)
+ 
+ static uint16_t zone_priority[ZONE_SLOTS];
+ 
++#if CODEPLUG_DM32_ZONE_SCAN
++// The first byte is the mode. The rest are keyed by physical slots so deleting
++// a preceding zone cannot move the selection to a different zone.
++static uint8_t scan_zones[1 + CODEPLUG_SCAN_ZONE_BYTES];
++
++static bool scan_slot_selected(unsigned slot)
++{
++	return (scan_zones[1 + slot / 8u] & (1u << (slot % 8u))) != 0;
++}
++
++static bool scan_slot_set(int slot, bool on)
++{
++	uint8_t next[sizeof scan_zones];
++	memcpy(next, scan_zones, sizeof next);
++	if (slot < 0) {
++		next[0] = on;
++	} else {
++		uint8_t bit = (uint8_t)(1u << (slot % 8));
++		uint8_t *byte = &next[1 + slot / 8];
++		*byte = on ? (uint8_t)(*byte | bit) : (uint8_t)(*byte & ~bit);
++	}
++	if (memcmp(next, scan_zones, sizeof next) != 0) {
++		if (!codeplug_kv_set(CODEPLUG_KEY_SCAN_ZONES, next, sizeof next))
++			return false;
++		memcpy(scan_zones, next, sizeof next);
++	}
++	return true;
++}
++
++bool codeplug_scan_zones(uint8_t *mask)
++{
++	storage_lock();
++	bool on = source == CODEPLUG_OPENFW && scan_zones[0] == 1;
++	if (mask != NULL) {
++		memset(mask, 0, CODEPLUG_SCAN_ZONE_BYTES);
++		for (unsigned i = 0; i < zone_count; i++)
++			if (scan_slot_selected(zone_slot[i]))
++				mask[i / 8u] |= (uint8_t)(1u << (i % 8u));
++	}
++	storage_unlock();
++	return on;
++}
++
++bool codeplug_scan_zone_selected(uint16_t index)
++{
++	storage_lock();
++	bool on = index < zone_count && scan_slot_selected(zone_slot[index]);
++	storage_unlock();
++	return on;
++}
++
++bool codeplug_scan_zone_set(int16_t index, bool on)
++{
++	storage_lock();
++	bool ok = source == CODEPLUG_OPENFW && index >= -1 && index < zone_count &&
++		scan_slot_set(index < 0 ? -1 : zone_slot[index], on);
++	storage_unlock();
++	return ok;
++}
++#endif
++
+ static void index_zones(void)
+ {
+ 	uint8_t layout, bits[(ZONE_SLOTS + 7u) / 8u];
+ 	zone_count = 0;
+ 	memset(zone_priority, 0, sizeof zone_priority);
++#if CODEPLUG_DM32_ZONE_SCAN
++	if (codeplug_kv_get(CODEPLUG_KEY_SCAN_ZONES, scan_zones, sizeof scan_zones) != sizeof scan_zones)
++		memset(scan_zones, 0, sizeof scan_zones);
++#endif
+ 	zone_channels = 80;
+ 	zone_record = ZONE_RECORD_80;
+ 	if (!flash_read(ZONE_LAYOUT, &layout, 1) || !flash_read(ZONE_BITMAP, bits, sizeof(bits))) {
+@@ -1144,6 +1209,10 @@ bool codeplug_start_new(void)
+ 		     // The settings area: keys from before the other firmware (it never wrote there) would come back to
+ 		     // life in a codeplug meant to be clean (docs/spec/codeplug-settings.md 5)
+ 		     flash_write(EE(CODEPLUG_KV_ADDR), NULL, STORAGE_SECTOR);
++#if CODEPLUG_DM32_ZONE_SCAN
++		if (ok)
++			memset(scan_zones, 0, sizeof scan_zones);
++#endif
+ 		ev_bad = 0;	// cleared: ours from now on (a failure re-reads it, materialize)
+ 		banks_unread = 0;	// the owner chose to clear it: materialize writes every bitmap
+ 		ok = ok && materialize();
+@@ -1171,6 +1240,27 @@ uint16_t codeplug_free_channel(void)
+ 	return n <= CH_MAX ? n : 0;
+ }
+ 
++#if CODEPLUG_DM32_ZONE_SCAN
++bool codeplug_scan_channel_set(uint16_t number, bool skip)
++{
++	storage_lock();
++	uint8_t flags;
++	bool ok = source == CODEPLUG_OPENFW && is_used(number);
++	if (ok) {
++		uint32_t addr = channel_addr(number) + CH_FLAG4;
++		ok = flash_read(addr, &flags, 1);
++		if (ok && ((flags & FLAG4_ZONE_SKIP) != 0) != skip) {
++			flags = skip ? (uint8_t)(flags | FLAG4_ZONE_SKIP) : (uint8_t)(flags & ~FLAG4_ZONE_SKIP);
++			ok = flash_write(addr, &flags, 1);
++			if (ok)
++				serial++;
++		}
++	}
++	storage_unlock();
++	return ok;
++}
++#endif
++
+ bool codeplug_set_channel(uint16_t number, const channel_t *ch)
+ {
+ 	uint8_t r[CH_SIZE];
+@@ -1351,6 +1441,10 @@ bool codeplug_set_zone(uint16_t index, const zone_t *z)
+ 	} else if (ok) {
+ 		slot = zone_slot[index];
+ 	}
++#if CODEPLUG_DM32_ZONE_SCAN
++	if (ok && append)
++		ok = scan_slot_set(slot, false);
++#endif
+ 	if (ok) {
+ 		uint16_t priority = 0;
+ 		for (uint16_t i = 0; i < z->count; i++)
+diff --git a/core/codeplug/codeplug.h b/core/codeplug/codeplug.h
+index 49583ca..1282e29 100644
+--- a/core/codeplug/codeplug.h
++++ b/core/codeplug/codeplug.h
+@@ -197,6 +197,14 @@ uint16_t codeplug_free_channel(void);
+ // exists, index 0 replaces it with a stored zone). Channels that aren't stored are refused
+ bool codeplug_set_zone(uint16_t index, const zone_t *z);
+ bool codeplug_delete_zone(uint16_t index);
++#if CODEPLUG_DM32_ZONE_SCAN
++#define CODEPLUG_SCAN_ZONE_BYTES ((CODEPLUG_ZONES_MAX + 7u) / 8u)
++// Snapshot in visible zone order. A NULL mask requests just the on/off switch.
++bool codeplug_scan_zones(uint8_t *mask);
++bool codeplug_scan_zone_selected(uint16_t index);
++bool codeplug_scan_zone_set(int16_t index, bool on); // -1 toggles multi-zone scan
++bool codeplug_scan_channel_set(uint16_t number, bool skip);
++#endif
+ // The index of the zone the last successful codeplug_set_zone wrote. An added zone takes the lowest free record, so
+ // it can land before zones that were there (core/codeplug/zone_edit.c follows it)
+ uint16_t codeplug_zone_written(void);
+diff --git a/core/codeplug/codeplug_kv.h b/core/codeplug/codeplug_kv.h
+index 94378f2..d342182 100644
+--- a/core/codeplug/codeplug_kv.h
++++ b/core/codeplug/codeplug_kv.h
+@@ -39,6 +39,7 @@
+ #define CODEPLUG_KEY_TARGET	0x1000u		// call targets the contact record can't hold (0x1000-0x17FF)
+ #define CODEPLUG_KEY_TLIST	0x1800u		// receive lists of call targets (0x1800-0x18FF)
+ #define CODEPLUG_KEY_TRAFFIC	0x1900u		// traffic keys, each a system's (0x1900-0x1CFF)
++#define CODEPLUG_KEY_SCAN_ZONES 0x000Au	// multi-zone scan mode and bitmap of physical zone slots
+ #define CODEPLUG_KEY_ZONE_PRIORITY 0x1E00u	// little-endian channel number, keyed by physical zone slot
+ #define CODEPLUG_KEY_ZONE_TAG	0x1D00u		// reserved: per-zone mode records, 0x1D00 + zone (0x1D00-0x1DFF)
+ 
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 921d7c2..6580f60 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -5248,6 +5248,66 @@ static bool rx2_service(radio_sm_t *sm, uint32_t now_ms)
+ static void rx2_release(radio_sm_t *sm) { (void)sm; }
+ #endif
+ 
++#if CODEPLUG_DM32_ZONE_SCAN
++// Shared by the radio task's multi-zone hop and its cancellation path.
++static zone_t scan_zone_scratch;
++
++static bool scan_selected_zone(const radio_sm_t *sm, unsigned zone)
++{
++	return (sm->scan_zones[zone / 8u] & (1u << (zone % 8u))) != 0;
++}
++
++static bool scan_across_next(radio_sm_t *sm, uint32_t now_ms)
++{
++	uint16_t count = codeplug_zone_count();
++	uint16_t current = sm->view.zone_index;
++	if (!count || current >= count)
++		return false;
++	channel_t ch;
++	// First check the remainder of this zone, then the selected zones in
++	// order. Finish with the beginning of this zone, up to the current stop.
++	for (uint16_t pass = 0; pass <= count; pass++) {
++		uint16_t zi = (uint16_t)((current + pass) % count);
++		if (!scan_selected_zone(sm, zi))
++			continue;
++		const zone_t *z = &sm->zone;
++		if (zi != current) {
++			if (!read_zone(zi, &scan_zone_scratch))
++				continue;
++			z = &scan_zone_scratch;
++		}
++		uint16_t start = pass == 0 ? sm->view.zone_pos + 1u : 0;
++		uint16_t end = pass == count ? sm->view.zone_pos : z->count;
++		for (uint16_t pos = start; pos < end; pos++) {
++			uint16_t number = z->channels[pos];
++			if (number == sm->view.channel_number || !channel_read(number, &ch) ||
++			    ch.scan_skip || !scan_listens(&ch, number))
++				continue;
++			// Reuse the frequency nuisance list for channel numbers in this mode.
++			bool skip = false;
++			for (unsigned i = 0; i < sm->scan.skipped; i++)
++				skip |= sm->scan.skip_hz[i] == number;
++			if (skip)
++				continue;
++			set_zone(sm, zi, z);
++			set_channel(sm, pos, &ch);
++			tune(sm, now_ms);
++			return true;
++		}
++	}
++	return false;
++}
++#endif
++
++static uint32_t scan_zone_stop(const radio_sm_t *sm)
++{
++#if CODEPLUG_DM32_ZONE_SCAN
++	if (sm->scan_across_zones)
++		return RADIO_SCAN_ZONE_STOP | sm->view.channel_number;
++#endif
++	return RADIO_SCAN_ZONE_STOP | sm->view.zone_pos;
++}
++
+ static void scan_publish(radio_sm_t *sm)
+ {
+ 	const scan_t *sc = &sm->scan;
+@@ -5291,7 +5351,18 @@ static void scan_stop(radio_sm_t *sm, bool cancel, uint32_t now_ms)
+ 				sm->vfo_ch.tx_hz = sm->view.ch.tx_hz = sc->origin_tx_hz;
+ 				tune(sm, now_ms);
+ 			}
+-		} else if (sm->view.zone_pos != sc->origin_pos) {
++#if CODEPLUG_DM32_ZONE_SCAN
++		} else if (sm->scan_across_zones && sm->view.zone_index != sm->scan_origin_zone) {
++			channel_t ch;
++			const zone_t *origin = &scan_zone_scratch;
++			if (read_zone(sm->scan_origin_zone, &scan_zone_scratch) && sc->origin_pos < origin->count &&
++			    channel_read(origin->channels[sc->origin_pos], &ch)) {
++				set_zone(sm, sm->scan_origin_zone, origin);
++				set_channel(sm, sc->origin_pos, &ch);
++				tune(sm, now_ms);
++			}
++#endif
++		} else if (sm->view.zone_pos != sc->origin_pos && sc->origin_pos < sm->zone.count) {
+ 			channel_t ch;
+ 			if (channel_read(sm->zone.channels[sc->origin_pos], &ch)) {
+ 				set_channel(sm, sc->origin_pos, &ch);
+@@ -5305,6 +5376,9 @@ static void scan_stop(radio_sm_t *sm, bool cancel, uint32_t now_ms)
+ 	if (hear_all && (sm->view.ch.mode == RADIO_MODE_DMR || air_mode(sm->view.ch.mode))) {
+ 		set_hear_all_latch(sm, true);
+ 	}
++#endif
++#if CODEPLUG_DM32_ZONE_SCAN
++	sm->scan_across_zones = false;
+ #endif
+ 	scan_publish(sm);
+ }
+@@ -5340,6 +5414,13 @@ static bool scan_step(radio_sm_t *sm, uint32_t now_ms)
+ 		sm->vfo_ch.mode = sm->view.ch.mode = sc->vfo_mode;
+ 		vfo_set_hz(sm, hz);
+ 		tune(sm, now_ms);
++#if CODEPLUG_DM32_ZONE_SCAN
++	} else if (sm->scan_across_zones) {
++		if (!scan_across_next(sm, now_ms)) {
++			scan_stop(sm, false, now_ms);
++			return false;
++		}
++#endif
+ 	} else {
+ 		bool resume_peek = sc->peeking && !scan_pos_skipped(sc, sc->sweep_pos) && scan_usable(sc->sweep_pos, sm);
+ 		same_hold = resume_peek && sc->phase != SCAN_PH_RESUME;
+@@ -5455,6 +5536,16 @@ static void scan_start(radio_sm_t *sm, uint8_t kind, uint32_t lo_hz, uint32_t hi
+ 	scan_begin(sc, kind, &cfg, now_ms);
+ 	sc->step_hz = step_hz;
+ 	sc->vfo_mode = sm->view.ch.mode;
++#if CODEPLUG_DM32_ZONE_SCAN
++	sm->scan_across_zones = kind == SCAN_ZONE && codeplug_scan_zones(sm->scan_zones);
++	if (sm->scan_across_zones) {
++		sm->scan_origin_zone = sm->view.zone_index;
++		sc->cfg.priority = false;
++		activity(sm, now_ms);
++		scan_step(sm, now_ms);
++		return;
++	}
++#endif
+ 	if (kind == SCAN_ZONE && sm->zone.count > 1 && sm->zone.priority) {
+ 		for (uint16_t i = 0; i < sm->zone.count; i++) {
+ 			if (sm->zone.channels[i] == sm->zone.priority && scan_usable(i, sm)) {
+@@ -5879,7 +5970,7 @@ static void scan_service(radio_sm_t *sm, const radio_status_t *st, uint32_t now_
+ 	}
+ 	if (!returning && sc->phase == SCAN_PH_HOLD && was != SCAN_PH_HOLD && was != SCAN_PH_RESUME) {
+ 		if (sc->kind == SCAN_ZONE)
+-			sm->view.scan_last_stop = RADIO_SCAN_ZONE_STOP | sm->view.zone_pos;
++			sm->view.scan_last_stop = scan_zone_stop(sm);
+ 		else if (sc->kind == SCAN_VFO)
+ 			sm->view.scan_last_stop = sm->view.ch.rx_hz;
+ 		if (sm->set.scan_beep)
+@@ -5942,11 +6033,16 @@ static void scan_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms
+ 		if (!scan_on(&sm->scan) || dual_running(sm))
+ 			break;
+ 		bool vfo = sm->scan.kind == SCAN_VFO;
+-		uint32_t current = vfo ? sm->view.ch.rx_hz : RADIO_SCAN_ZONE_STOP | sm->view.zone_pos;
++		uint32_t current = vfo ? sm->view.ch.rx_hz : scan_zone_stop(sm);
+ 		uint32_t target = req->arg == RSCAN_NUISANCE ? current : req->arg2;
+ 		if (!target || vfo == ((target & RADIO_SCAN_ZONE_STOP) != 0))
+ 			break;
+-		bool ok = vfo ? scan_nuisance_hz(&sm->scan, target) : scan_nuisance_pos(&sm->scan, (uint16_t)target);
++		bool by_number = false;
++#if CODEPLUG_DM32_ZONE_SCAN
++		by_number = sm->scan_across_zones;
++#endif
++		bool ok = vfo || by_number ? scan_nuisance_hz(&sm->scan, target & ~RADIO_SCAN_ZONE_STOP) :
++			scan_nuisance_pos(&sm->scan, (uint16_t)target);
+ 		if (ok) {
+ 			if (target == sm->view.scan_last_stop)
+ 				sm->view.scan_last_stop = 0;
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index aa065cb..4702672 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -454,6 +454,11 @@ typedef struct {
+ 	bool tot_warned;		// the time-out warning sounded for this transmission
+ #if CONFIG_SCAN
+ 	scan_t scan;
++#if CODEPLUG_DM32_ZONE_SCAN
++	uint8_t scan_zones[CODEPLUG_SCAN_ZONE_BYTES];
++	uint16_t scan_origin_zone;
++	bool scan_across_zones;
++#endif
+ 	radio_dual_ref_t dual[2];	// SCAN_DUAL: the two channels
+ 	uint8_t dual_sel;		// ... the selected one (PTT)
+ 	uint8_t dual_at;		// ... the one the receiver is on
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 46583b6..b3c143f 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -337,6 +337,11 @@ msgctxt "VFO_TOAST_BACK_TO_CHANNELS"
+ msgid "Back to channels"
+ msgstr "Volver a canales"
+ 
++#: core/ui/ui_app.c
++msgctxt "SCAN_TOAST_PICK_ZONES"
++msgid "Select zones in Zone scan list"
++msgstr ""
++
+ #: core/ui/ui_app.c core/ui/ui_menus.c
+ msgctxt "WHY_SCAN_NOT_IN_BUILD"
+ msgid "Scan: not in this build"
+@@ -352,6 +357,11 @@ msgctxt "SCAN_TOAST_SCANNING_BAND"
+ msgid "Scanning RX bands"
+ msgstr "Escaneando bandas RX"
+ 
++#: core/ui/ui_app.c
++msgctxt "SCAN_TOAST_SCANNING_SELECTED"
++msgid "Scanning selected zones"
++msgstr ""
++
+ #: core/ui/ui_app.c
+ msgctxt "SCAN_TOAST_SCANNING_ZONE"
+ msgid "Scanning this zone"
+@@ -5467,6 +5477,26 @@ msgctxt "PICKER_HINT"
+ msgid "{PTT once  OK use  Hold OK set|OK use  Hold OK set}"
+ msgstr "{PTT una vez  OK usar  Mant OK fijar|OK usar  Mant OK fijar}"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SCAN_ZONE_LIST"
++msgid "Zone scan list"
++msgstr ""
++
++#: core/ui/ui_menus.c
++msgctxt "SCAN_SELECTION_HINT"
++msgid "OK select  Back"
++msgstr ""
++
++#: core/ui/ui_menus.c
++msgctxt "SCAN_MULTI_ZONE"
++msgid "Zone scan"
++msgstr ""
++
++#: core/ui/ui_menus.c
++msgctxt "SCAN_CHANNEL_LIST"
++msgid "Channel scan list"
++msgstr ""
++
+ #: core/ui/ui_menus.c
+ msgctxt "SCAN_MENU_STOP"
+ msgid "Stop scan"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 1bdb174..7b32a2e 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -337,6 +337,11 @@ msgctxt "VFO_TOAST_BACK_TO_CHANNELS"
+ msgid "Back to channels"
+ msgstr "Retour aux canaux"
+ 
++#: core/ui/ui_app.c
++msgctxt "SCAN_TOAST_PICK_ZONES"
++msgid "Select zones in Zone scan list"
++msgstr ""
++
+ #: core/ui/ui_app.c core/ui/ui_menus.c
+ msgctxt "WHY_SCAN_NOT_IN_BUILD"
+ msgid "Scan: not in this build"
+@@ -352,6 +357,11 @@ msgctxt "SCAN_TOAST_SCANNING_BAND"
+ msgid "Scanning RX bands"
+ msgstr "Balayage des bandes RX"
+ 
++#: core/ui/ui_app.c
++msgctxt "SCAN_TOAST_SCANNING_SELECTED"
++msgid "Scanning selected zones"
++msgstr ""
++
+ #: core/ui/ui_app.c
+ msgctxt "SCAN_TOAST_SCANNING_ZONE"
+ msgid "Scanning this zone"
+@@ -5467,6 +5477,26 @@ msgctxt "PICKER_HINT"
+ msgid "{PTT once  OK use  Hold OK set|OK use  Hold OK set}"
+ msgstr "{PTT 1x OK val mtnOK|OK val mtnOK}"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SCAN_ZONE_LIST"
++msgid "Zone scan list"
++msgstr ""
++
++#: core/ui/ui_menus.c
++msgctxt "SCAN_SELECTION_HINT"
++msgid "OK select  Back"
++msgstr ""
++
++#: core/ui/ui_menus.c
++msgctxt "SCAN_MULTI_ZONE"
++msgid "Zone scan"
++msgstr ""
++
++#: core/ui/ui_menus.c
++msgctxt "SCAN_CHANNEL_LIST"
++msgid "Channel scan list"
++msgstr ""
++
+ #: core/ui/ui_menus.c
+ msgctxt "SCAN_MENU_STOP"
+ msgid "Stop scan"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 0cb9ac8..4754748 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -337,6 +337,11 @@ msgctxt "VFO_TOAST_BACK_TO_CHANNELS"
+ msgid "Back to channels"
+ msgstr "Torna ai canali"
+ 
++#: core/ui/ui_app.c
++msgctxt "SCAN_TOAST_PICK_ZONES"
++msgid "Select zones in Zone scan list"
++msgstr ""
++
+ #: core/ui/ui_app.c core/ui/ui_menus.c
+ msgctxt "WHY_SCAN_NOT_IN_BUILD"
+ msgid "Scan: not in this build"
+@@ -352,6 +357,11 @@ msgctxt "SCAN_TOAST_SCANNING_BAND"
+ msgid "Scanning RX bands"
+ msgstr "Scansione bande RX"
+ 
++#: core/ui/ui_app.c
++msgctxt "SCAN_TOAST_SCANNING_SELECTED"
++msgid "Scanning selected zones"
++msgstr ""
++
+ #: core/ui/ui_app.c
+ msgctxt "SCAN_TOAST_SCANNING_ZONE"
+ msgid "Scanning this zone"
+@@ -5467,6 +5477,26 @@ msgctxt "PICKER_HINT"
+ msgid "{PTT once  OK use  Hold OK set|OK use  Hold OK set}"
+ msgstr "{PTT una volta  OK usa  Tieni OK imposta|OK usa  Tieni OK imposta}"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SCAN_ZONE_LIST"
++msgid "Zone scan list"
++msgstr ""
++
++#: core/ui/ui_menus.c
++msgctxt "SCAN_SELECTION_HINT"
++msgid "OK select  Back"
++msgstr ""
++
++#: core/ui/ui_menus.c
++msgctxt "SCAN_MULTI_ZONE"
++msgid "Zone scan"
++msgstr ""
++
++#: core/ui/ui_menus.c
++msgctxt "SCAN_CHANNEL_LIST"
++msgid "Channel scan list"
++msgstr ""
++
+ #: core/ui/ui_menus.c
+ msgctxt "SCAN_MENU_STOP"
+ msgid "Stop scan"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 9f98bc4..a2548fc 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -339,6 +339,11 @@ msgctxt "VFO_TOAST_BACK_TO_CHANNELS"
+ msgid "Back to channels"
+ msgstr "返回信道"
+ 
++#: core/ui/ui_app.c
++msgctxt "SCAN_TOAST_PICK_ZONES"
++msgid "Select zones in Zone scan list"
++msgstr ""
++
+ #: core/ui/ui_app.c core/ui/ui_menus.c
+ msgctxt "WHY_SCAN_NOT_IN_BUILD"
+ msgid "Scan: not in this build"
+@@ -354,6 +359,11 @@ msgctxt "SCAN_TOAST_SCANNING_BAND"
+ msgid "Scanning RX bands"
+ msgstr "正在扫描接收频段"
+ 
++#: core/ui/ui_app.c
++msgctxt "SCAN_TOAST_SCANNING_SELECTED"
++msgid "Scanning selected zones"
++msgstr ""
++
+ #: core/ui/ui_app.c
+ msgctxt "SCAN_TOAST_SCANNING_ZONE"
+ msgid "Scanning this zone"
+@@ -5469,6 +5479,26 @@ msgctxt "PICKER_HINT"
+ msgid "{PTT once  OK use  Hold OK set|OK use  Hold OK set}"
+ msgstr "{PTT 一次  OK 使用  长按 OK 设定|OK 使用  长按 OK 设定}"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SCAN_ZONE_LIST"
++msgid "Zone scan list"
++msgstr ""
++
++#: core/ui/ui_menus.c
++msgctxt "SCAN_SELECTION_HINT"
++msgid "OK select  Back"
++msgstr ""
++
++#: core/ui/ui_menus.c
++msgctxt "SCAN_MULTI_ZONE"
++msgid "Zone scan"
++msgstr ""
++
++#: core/ui/ui_menus.c
++msgctxt "SCAN_CHANNEL_LIST"
++msgid "Channel scan list"
++msgstr ""
++
+ #: core/ui/ui_menus.c
+ msgctxt "SCAN_MENU_STOP"
+ msgid "Stop scan"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index e8b6a67..7c955ea 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -1131,18 +1131,38 @@ static void vfo_key(void)
+ 
+ void ui_scan_toggle(void)
+ {
++	bool on = !ui_st.scanning;
++#if CODEPLUG_DM32_ZONE_SCAN
++	bool across = false;
++	if (on && !view->vfo) {
++		uint8_t zones[CODEPLUG_SCAN_ZONE_BYTES];
++		across = codeplug_scan_zones(zones);
++		if (across) {
++			bool any = false;
++			for (unsigned i = 0; i < sizeof zones; i++)
++				any |= zones[i] != 0;
++			if (!any) {
++				ui_toast(TR(SCAN_TOAST_PICK_ZONES, "Select zones in Zone scan list"));
++				return;
++			}
++		}
++	}
++#endif
+ #if CONFIG_DUAL_WATCH
+ 	if (ui_st.dual.on)	// dual watch is a kind of scan to the radio: a zone scan takes its place
+ 		ui_dual_stop();
+ #endif
+-	bool on = !ui_st.scanning;
+ 	if (!ui_svc_scan(on)) {
+ 		ui_toast(TR(WHY_SCAN_NOT_IN_BUILD, "Scan: not in this build"));
+ 		return;
+ 	}
+ 	ui_st.scanning = on;
+ 	ui_toast(!on ? TR(SCAN_TOAST_STOPPED, "Scan stopped") : view->vfo ?
+-		TR(SCAN_TOAST_SCANNING_BAND, "Scanning RX bands") : TR(SCAN_TOAST_SCANNING_ZONE, "Scanning this zone"));
++		TR(SCAN_TOAST_SCANNING_BAND, "Scanning RX bands") :
++#if CODEPLUG_DM32_ZONE_SCAN
++	across ? TR(SCAN_TOAST_SCANNING_SELECTED, "Scanning selected zones") :
++#endif
++	TR(SCAN_TOAST_SCANNING_ZONE, "Scanning this zone"));
+ }
+ 
+ static void scan_skip_key(void)
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 0d7195c..e530df3 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -141,8 +141,8 @@ static void hub_item(uint16_t i, ui_item_t *it)
+ 		sb_u32(&b, ui_st.unread, 1);
+ 		sb_str(&b, TR(HUB_VALUE_NEW, " new"));
+ 		it->flags |= UI_ITEM_WARN;
+-	} else if (e == HUB_ZONES) {
+-		// The zone (or VFO), left out where it doesn't fit beside the label (an empty last alternate)
++	} else if (e == HUB_ZONES && !ui_st.scanning) {
++		// Only show the zone (or VFO) when its name isn't changing as the scan advances.
+ 		sb_str(&b, TEXT_ALT_OPEN);
+ 		sb_str(&b, ui_view()->vfo ? "VFO" : ui_view()->zone_name);
+ 		sb_str(&b, TEXT_ALT_NEXT TEXT_ALT_CLOSE);
+@@ -10636,10 +10636,86 @@ static void scan_menu_enter(void)
+ 	scan_bound_edit = 0;
+ }
+ 
++#if CODEPLUG_DM32_ZONE_SCAN
++enum { SCAN_SELECT_ZONES = CODEPLUG_ZONES_MAX, SCAN_PICK_ZONE };
++
++static const char *scan_selection_title(void)
++{
++	uint16_t mode = ui_frame()->arg;
++	if (mode == SCAN_SELECT_ZONES)
++		return TR(SCAN_ZONE_LIST, "Zone scan list");
++	if (mode == SCAN_PICK_ZONE)
++		return TR(TITLE_ZONES, "Zones");
++	return zone_of_frame()->name;
++}
++
++static uint16_t scan_selection_count(void)
++{
++	return ui_frame()->arg < CODEPLUG_ZONES_MAX ? zone_of_frame()->count : codeplug_zone_count();
++}
++
++static void scan_selection_item(uint16_t i, ui_item_t *it)
++{
++	uint16_t mode = ui_frame()->arg;
++	char name[CODEPLUG_NAME_LEN + 1];
++	bool on = false;
++	if (mode < CODEPLUG_ZONES_MAX) {
++		channel_t ch;
++		const zone_t *z = zone_of_frame();
++		if (i >= z->count || !codeplug_channel(z->channels[i], &ch))
++			return;
++		str_copy(name, sizeof name, ch.name);
++		on = !ch.scan_skip;
++	} else {
++		if (!codeplug_zone_name(i, name))
++			return;
++		on = mode == SCAN_SELECT_ZONES && codeplug_scan_zone_selected(i);
++	}
++	sbuf_t b;
++	sb_init(&b, it->label, sizeof it->label);
++	sb_u32(&b, i + 1u, 1);
++	sb_str(&b, ". ");
++	sb_str(&b, name);
++	if (mode != SCAN_PICK_ZONE)
++		str_copy(it->value, sizeof it->value, on ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off"));
++}
++
++static void scan_selection_select(uint16_t i, bool hold)
++{
++	(void)hold;
++	uint16_t mode = ui_frame()->arg;
++	bool ok;
++	if (mode == SCAN_PICK_ZONE) {
++		zone_cached = 0xFFFF;
++		ui_push(SCR_SCAN_SELECTION, i);
++		return;
++	}
++	if (mode == SCAN_SELECT_ZONES) {
++		ok = ui_svc_scan_selection_set(false, (int16_t)i, !codeplug_scan_zone_selected(i));
++	} else {
++		const zone_t *z = zone_of_frame();
++		channel_t ch;
++		ok = i < z->count && codeplug_channel(z->channels[i], &ch) &&
++			ui_svc_scan_selection_set(true, (int16_t)z->channels[i], ch.scan_skip);
++	}
++	if (!ok)
++		ui_toast(TR(TOAST_CANT_SAVE_NOW, "Couldn't save now: try again"));
++	ui_dirty();
++}
++
++static const ui_scr_def_t scan_selection_screen = {
++	.name = "scan-selection", .flags = SF_LIST | SF_FIELD,
++	.title = scan_selection_title, .count = scan_selection_count,
++	.item = scan_selection_item, .select = scan_selection_select,
++	.hint = TRN(SCAN_SELECTION_HINT, "OK select  Back"),
++};
++#endif
++
++#define SCAN_TOOLS_ROWS (1u + (CONFIG_VFO ? 2u : 0u) + (CONFIG_SCAN && CONFIG_UI_SETTINGS ? 1u : 0u))
++
+ static uint16_t scan_count(void)
+ {
+-	return ui_frame()->arg == 1 ? 1u + (CONFIG_VFO ? 2u : 0u) +
+-		(CONFIG_SCAN && CONFIG_UI_SETTINGS ? 1u : 0u) : 3u;
++	return ui_frame()->arg == 1 ? SCAN_TOOLS_ROWS + (CODEPLUG_DM32_ZONE_SCAN ? 3u : 0u) : 3u;
+ }
+ 
+ static uint8_t scan_bound_setting(uint8_t row)
+@@ -10651,6 +10727,16 @@ static void scan_item(uint16_t i, ui_item_t *it)
+ {
+ 	if (ui_frame()->arg == 1) {
+ 		item_num(it, (uint16_t)(i + 1u));
++#if CODEPLUG_DM32_ZONE_SCAN
++		if (i >= SCAN_TOOLS_ROWS) {
++			static const tr_id_t labels[] = { TRN(SCAN_MULTI_ZONE, "Zone scan"),
++				TRN(SCAN_ZONE_LIST, "Zone scan list"), TRN(SCAN_CHANNEL_LIST, "Channel scan list") };
++			str_copy(it->label, sizeof it->label, tr(labels[i - SCAN_TOOLS_ROWS]));
++			if (i == SCAN_TOOLS_ROWS)
++				str_copy(it->value, sizeof it->value, codeplug_scan_zones(NULL) ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off"));
++			return;
++		}
++#endif
+ 		if (i == 0) {
+ 			str_copy(it->label, sizeof it->label, ui_st.scanning ? TR(SCAN_MENU_STOP, "Stop scan") : TR(SCAN_MENU_START, "Start scan"));
+ 		} else if (CONFIG_VFO && i <= 2) {
+@@ -10723,6 +10809,18 @@ static bool scan_menu_key(const input_event_t *ev)
+ static void scan_select(uint16_t i, bool hold)
+ {
+ 	if (ui_frame()->arg == 1) {
++#if CODEPLUG_DM32_ZONE_SCAN
++		if (i >= SCAN_TOOLS_ROWS) {
++			if (i == SCAN_TOOLS_ROWS) {
++				if (!ui_svc_scan_selection_set(false, -1, !codeplug_scan_zones(NULL)))
++					ui_toast(TR(TOAST_CANT_SAVE_NOW, "Couldn't save now: try again"));
++				ui_dirty();
++			} else {
++				ui_push(SCR_SCAN_SELECTION, i == SCAN_TOOLS_ROWS + 1 ? SCAN_SELECT_ZONES : SCAN_PICK_ZONE);
++			}
++			return;
++		}
++#endif
+ 		if (i == 0) {
+ 			ui_go_home();
+ 			ui_scan_toggle();
+@@ -11000,6 +11098,9 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ 	[SCR_PICKER] = &picker_screen, [SCR_INFO] = &info_screen, [SCR_CONFIRM] = &confirm_screen,
+ #if CONFIG_DIAG
+ 	[SCR_DIAG] = &diag_screen,
++#endif
++#if CODEPLUG_DM32_ZONE_SCAN
++	[SCR_SCAN_SELECTION] = &scan_selection_screen,
+ #endif
+ 	[SCR_EMERGENCY] = &emergency_screen, [SCR_SCAN] = &scan_screen,
+ 	[SCR_ROAM] = &roam_screen, [SCR_APRS] = &ui_aprs_screen, [SCR_APRS_HEARD] = &ui_aprs_heard_screen,
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index 81073bd..5ba9858 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -18,6 +18,9 @@
+ typedef enum {
+ 	SCR_HOME, SCR_QUICK, SCR_HUB, SCR_FIND, SCR_ACTIONS, SCR_CONTACTS, SCR_MESSAGES, SCR_MESSAGE, SCR_COMPOSE,
+ 	SCR_RECENT, SCR_ZONES, SCR_ZONE, SCR_TOOLS, SCR_SETTINGS, SCR_GROUP, SCR_PICKER, SCR_INFO, SCR_CONFIRM,
++#if CODEPLUG_DM32_ZONE_SCAN
++	SCR_SCAN_SELECTION,
++#endif
+ 	SCR_DIAG, SCR_EMERGENCY, SCR_SCAN, SCR_ROAM, SCR_APRS, SCR_APRS_HEARD, SCR_FIXED_POS, SCR_ABOUT,
+ 	SCR_VOLUME,			// the volume editor (VOL key, radios without a knob)
+ 	SCR_CHANNELS, SCR_CHANNEL,	// every codeplug channel by number; one channel's settings (arg = its number)
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 297c362..b533699 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -136,6 +136,9 @@ bool ui_svc_monitor_toggle(bool from_hold);	// FM latch, including a Monitor key
+ bool ui_svc_vox(bool on);
+ // Make temporary channel changes permanent (storage-cps): false when busy, off a stored channel, or unavailable
+ bool ui_svc_save_channel(void);
++#if CODEPLUG_DM32_ZONE_SCAN
++bool ui_svc_scan_selection_set(bool channel, int16_t index, bool on);
++#endif
+ // Store a whole channel (the channel editor, ui.md 2.1) at number 1..CODEPLUG_CHANNELS_MAX, as a storage job like
+ // ui_svc_save_channel. from: the stored channel ch is a copy of (number itself when edited in place), 0 = none; a
+ // copy of a channel of a kind takes its mode with it (channel-modes.md 2.4). false: a write is still going on, or no
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 2db1d81..0ad613c 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -1762,6 +1762,28 @@ static void write_channel_job(void *ctx)
+ }
+ 
+ // conv: the block of a P25 or NXDN channel (the channel editor's), NULL: none given
++#if CODEPLUG_DM32_ZONE_SCAN
++static void scan_selection_job(void *ctx)
++{
++	(void)ctx;
++	int16_t index = (int16_t)job.channel;
++	bool ok = job.id ? codeplug_scan_channel_set((uint16_t)index, !job.temp) :
++		codeplug_scan_zone_set(index, job.temp);
++	if (!ok)
++		save_failed(TRN(STORE_ERR_CODEPLUG_WRITE, "Couldn't write the codeplug: not saved"));
++}
++
++bool ui_svc_scan_selection_set(bool channel, int16_t index, bool on)
++{
++	if (job_busy() || codeplug_foreign())
++		return false;
++	job.channel = (uint16_t)index;
++	job.id = channel;
++	job.temp = on;
++	return storage_job_post(scan_selection_job, NULL);
++}
++#endif
++
+ static bool write_channel_post(uint16_t number, const channel_t *ch, uint16_t from, const void *conv, bool own)
+ {
+ 	if (number == 0 || number > CODEPLUG_CHANNELS_MAX || job_busy()) {
+diff --git a/core/ui/ui_svc_stub.c b/core/ui/ui_svc_stub.c
+index 686022e..0231f80 100644
+--- a/core/ui/ui_svc_stub.c
++++ b/core/ui/ui_svc_stub.c
+@@ -68,6 +68,16 @@ WEAK bool ui_svc_privacy(bool on) { (void)on; return false; }
+ WEAK bool ui_svc_monitor(bool on) { (void)on; return false; }
+ WEAK bool ui_svc_monitor_toggle(bool from_hold) { (void)from_hold; return false; }
+ WEAK bool ui_svc_vox(bool on) { (void)on; return false; }
++#if CODEPLUG_DM32_ZONE_SCAN
++WEAK bool ui_svc_scan_selection_set(bool channel, int16_t index, bool on)
++{
++	(void)channel;
++	(void)index;
++	(void)on;
++	return false;
++}
++#endif
++
+ WEAK bool ui_svc_save_channel(void) { return false; }
+ WEAK bool ui_svc_write_channel(uint16_t number, const channel_t *ch, uint16_t from) { (void)number; (void)ch; (void)from; return false; }
+ #if CONFIG_P25 || CONFIG_NXDN || CONFIG_YSF || CONFIG_DSTAR
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 1f6e390..eb47135 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -546,6 +546,7 @@ RFTEST  := radioFeaturesTest.c $(CORE)/radio/radio_sm.c $(CORE)/codeplug/codeplu
+ 
+ # CONFIG_NET_USRP without the gateway: only the radio core's half (host audio PTT, the shared stream) is tested here;
+ # the network half is usrpNetTest
++radioFeaturesTest: CFLAGS += -DCODEPLUG_DM32_ZONE_SCAN=1
+ radioFeaturesTest: $(RFTEST) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/dmr/call/*.h) $(wildcard $(CORE)/usbaudio/*.h)
+ 	$(CC) $(CFLAGS) $(CORE_HAL) -DCONFIG_RSSI_GRAPH=1 -I. -DDMR_RX_TRACE=0 -DCONFIG_DMR_IP_GATEWAY=0 -DCONFIG_HOTSPOT=0 -DCONFIG_APRS=0 \
+ 		-DCONFIG_NET_USRP=1 -o $@ $(RFTEST) -lm
+diff --git a/tests/host/radioFeaturesTest.c b/tests/host/radioFeaturesTest.c
+index 772d0e9..798f279 100644
+--- a/tests/host/radioFeaturesTest.c
++++ b/tests/host/radioFeaturesTest.c
+@@ -358,6 +358,16 @@ bool codeplug_channel(uint16_t n, channel_t *out)
+ }
+ static zone_t zone2;		// dual watch: a second zone when nzones is 2
+ static uint16_t nzones;
++#if CODEPLUG_DM32_ZONE_SCAN
++static uint8_t selected_zones;
++static bool multi_zone_scan;
++bool codeplug_scan_zones(uint8_t *mask)
++{
++	memset(mask, 0, CODEPLUG_SCAN_ZONE_BYTES);
++	mask[0] = selected_zones;
++	return multi_zone_scan;
++}
++#endif
+ uint16_t codeplug_zone_count(void) { return nzones; }
+ bool codeplug_zones_stored(void) { return true; }
+ bool codeplug_zone(uint16_t i, zone_t *out)
+@@ -1555,6 +1565,50 @@ static void set_resume_stop(radio_settings_t *s) { s->scan_resume = SCAN_RESUME_
+ static void set_resume_carrier(radio_settings_t *s) { s->scan_resume = SCAN_RESUME_CARRIER; s->scan_priority = false; }
+ static void set_priority(radio_settings_t *s) { s->scan_priority = true; }
+ 
++#if CODEPLUG_DM32_ZONE_SCAN
++static void test_multi_zone_scan(void)
++{
++	start();
++	add(8, "Far", 445900000, RADIO_MODE_FM);
++	memset(&zone2, 0, sizeof zone2);
++	strcpy(zone2.name, "Far zone");
++	zone2.count = 2;
++	zone2.channels[0] = 3; // excluded by the channel's saved Scan flag
++	zone2.channels[1] = 8;
++	nzones = 2;
++	multi_zone_scan = true;
++	selected_zones = 3;
++	req(RREQ_SCAN, RSCAN_ZONE);
++	bool reached = false, skipped = true;
++	for (unsigned i = 0; i < 30; i++) {
++		run(25);
++		skipped &= sm.view.channel_number != 3;
++		if (sm.view.zone_index == 1) {
++			reached = true;
++			break;
++		}
++	}
++	CHECK(reached && skipped && sm.view.channel_number == 8);
++	req(RREQ_SCAN, RSCAN_NUISANCE);
++	CHECK(sm.scan.skipped == 1 && sm.view.zone_index == 0);
++	req(RREQ_SCAN, RSCAN_CANCEL);
++	CHECK(sm.view.zone_index == 0 && sm.view.channel_number == 1);
++
++	selected_zones = 2;
++	req(RREQ_SCAN, RSCAN_ZONE);
++	CHECK(sm.view.zone_index == 1 && sm.view.channel_number == 8);
++	req(RREQ_SCAN, RSCAN_CANCEL);
++	CHECK(sm.view.zone_index == 0 && sm.view.channel_number == 1);
++	selected_zones = 0;
++	req(RREQ_SCAN, RSCAN_ZONE);
++	CHECK(sm.view.scan == SCAN_OFF && sm.view.channel_number == 1);
++	multi_zone_scan = false;
++	req(RREQ_SCAN, RSCAN_ZONE);
++	CHECK(sm.view.scan == SCAN_ZONE && sm.view.zone_index == 0 && sm.view.channel_number == 2);
++	req(RREQ_SCAN, RSCAN_STOP);
++}
++#endif
++
+ static void test_zone_scan_dwell_setting(void)
+ {
+ 	start();
+@@ -5317,6 +5371,9 @@ int main(void)
+ 	test_vibe_module();
+ 	test_zone_scan();
+ 	test_scan_ptt_and_modes();
++#if CODEPLUG_DM32_ZONE_SCAN
++	test_multi_zone_scan();
++#endif
+ 	test_zone_scan_dwell_setting();
+ 	test_zone_priority_watch();
+ 	test_zone_priority_resume_modes();
