@@ -433,6 +433,8 @@ def prepare(tree, dstar=False):
 	run('git', 'apply', '--binary', PATCH_DIR / 'frequency-copy.patch', cwd=tree)
 	# Home names the last P25 and NXDN call, a scan says SCAN not DMon (#363); the channel editor offers dPMR (#362)
 	run('git', 'apply', '--binary', PATCH_DIR / 'ui-air-last-heard-scan-word-dpmr.patch', cwd=tree)
+	# APRS AFSK twist: a board's 1200 Hz tone gain over 2200 Hz; the DM-32 sent 2200 Hz 3.5 dB louder (measured off air)
+	run('git', 'apply', '--binary', PATCH_DIR / 'afsk-twist.patch', cwd=tree)
 	if dstar:
 		run('git', 'apply', '--binary', PATCH_DIR / 'dstar-tx-gmsk.patch', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
