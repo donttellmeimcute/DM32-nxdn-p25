@@ -13,10 +13,10 @@ index a15bbc2..97e1ab9 100644
  	uint8_t home_name_first;	// 1: emphasize the memory channel name in Pink Home
 diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
 new file mode 100644
-index 0000000..41c827f
+index 0000000..c9df0ed
 --- /dev/null
 +++ b/core/ui/custom_ui.inc
-@@ -0,0 +1,970 @@
+@@ -0,0 +1,972 @@
 +// SPDX-License-Identifier: MIT
 +// Copyright (c) 2026 The RadioFoundry Authors
 +// Copyright (c) 2026 Custom UI author (changes)
@@ -550,7 +550,7 @@ index 0000000..41c827f
 +	}
 +}
 +
-+static bool cu_home_dual(const radio_view_t *v, const ui_state_t *s)
++static __attribute__((noinline)) bool cu_home_dual(const radio_view_t *v, const ui_state_t *s)
 +{
 +	if (s->home_compact_dual)
 +		return false;
@@ -706,7 +706,9 @@ index 0000000..41c827f
 +	return true;
 +}
 +
-+static bool cu_home(const radio_view_t *v, const ui_state_t *s)
++// The entry points are not inlined: merged into ui_draw_home, ui_draw_list and ui_draw_quick they grew those frames
++// and the UI task's stack check (tools/stack_check.py) came out 32 bytes over
++static __attribute__((noinline)) bool cu_home(const radio_view_t *v, const ui_state_t *s)
 +{
 +#if CONFIG_DUAL_WATCH
 +	if (s->dual.on)
@@ -858,7 +860,7 @@ index 0000000..41c827f
 +
 +// ---- lists: the menu and every submenu ---------------------------------------------------------------------
 +
-+static bool cu_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l)
++static __attribute__((noinline)) bool cu_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l)
 +{
 +	if (l->body != NULL || l->header != NULL || gfx_width() < 200 || gfx_height() < 300)
 +		return false;	// text pages and search results keep their own layout
@@ -942,7 +944,7 @@ index 0000000..41c827f
 +
 +// ---- Quick settings ---------------------------------------------------------------------------------------------
 +
-+static bool cu_quick(const radio_view_t *v, const ui_state_t *s)
++static __attribute__((noinline)) bool cu_quick(const radio_view_t *v, const ui_state_t *s)
 +{
 +	if (gfx_width() < 200 || gfx_height() < 300)
 +		return false;
