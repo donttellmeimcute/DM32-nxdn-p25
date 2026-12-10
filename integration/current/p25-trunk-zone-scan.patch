@@ -1,0 +1,76 @@
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -3878,17 +3932,24 @@ static void dmr_end(radio_sm_t *sm) { (void)sm; }
+ #if CONFIG_SCAN
+ // A channel scan and dual watch can listen to (number: where it is stored, 0 the VFO): not parked, and one a stop can
+ // judge. A P25 trunked channel is left out: it follows its system's control channel, nothing a stop of a few hundred
+-// milliseconds decides, and so is a Tier III one. An NXDN channel at a rate the board's air interface can't receive hears nothing
++// milliseconds decides, and so is a Tier III one. An NXDN channel at a rate the board's air interface can't receive
++// hears nothing, and a YSF channel at a deviation it can't receive
+ static bool scan_listens(const channel_t *ch, uint16_t number)
+ {
+-	(void)number;
+-	if (parked(ch) || ch->kind == CODEPLUG_KIND_P25_TRUNK || ch->kind == CODEPLUG_KIND_DMR_TRUNK) {
++		if (parked(ch) || ch->kind == CODEPLUG_KIND_DMR_TRUNK ||
++	    (ch->kind == CODEPLUG_KIND_P25_TRUNK && !CONFIG_P25_TRUNK))
++{
+ 		return false;
+ 	}
+ #if CONFIG_NXDN
+ 	if (ch->mode == RADIO_MODE_NXDN && !radio_nxdn_receives(ch, number)) {
+ 		return false;
+ 	}
++#endif
++#if CONFIG_YSF
++	if (ch->mode == RADIO_MODE_YSF && !radio_ysf_receives(ch, number)) {
++		return false;
++	}
+ #endif
+ 	return true;
+ }
+@@ -4641,9 +4702,19 @@ static void scan_service(radio_sm_t *sm, const radio_status_t *st, uint32_t now_
+ #endif
+ 	} else
+ #endif
++#if CONFIG_P25_TRUNK
++	bool p25_trunk = sm->view.ch.kind == CODEPLUG_KIND_P25_TRUNK;
++	if (p25_trunk) {
++		scan_level(sc, now_ms, st->rssi_dbm);
++		sync = sm->view.p25.trunk == RADIO_P25_TRUNK_CONTROL;
++		active = sm->view.p25.trunk == RADIO_P25_TRUNK_VOICE;
++		carrier = carrier || sync || active ||
++			  (now_ms - sc->tuned_ms >= SCAN_SETTLE_MS && dmr_strength_heard(sm, st->rssi_dbm));
++	} else
++#endif
+ #if CONFIG_AIR
+ 	if (air) {
+-		// P25, NXDN: a carrier by either reading, as on DMR. Sync: a call of the channel's NAC or RAN whose
++		// P25, NXDN, YSF: a carrier by either reading, as on DMR. Sync: a call of the channel's NAC, RAN or DG-ID whose
+ 		// squelch isn't decided yet (a late entry before its talk group or group is read). Active: a call that
+ 		// plays. A call decided against (another talk group, encrypted) holds nothing
+ 		uint8_t h = air_heard(sm);
+@@ -4659,10 +4730,19 @@ static void scan_service(radio_sm_t *sm, const radio_status_t *st, uint32_t now_
+ 	{
+ 		active = sm->view.state == RS_RX && (sm->view.squelch != 0 || carrier);
+ 	}
+-	sc->cfg.probe_ms = dmr ? RADIO_SCAN_DMR_PROBE_MS : air ? RADIO_SCAN_AIR_PROBE_MS :
+-			   tone_needed(sm) ? RADIO_SCAN_FM_PROBE_MS : 0;
+-	sc->cfg.sync_ms = dmr ? RADIO_SCAN_DMR_SYNC_MS : air ? RADIO_SCAN_AIR_SYNC_MS : 0;
+-	sc->cfg.carrier_hold_ms = dmr || air ? RADIO_SCAN_DMR_CARRIER_MS : 0;
++#if CONFIG_P25_TRUNK
++	if (p25_trunk) {
++		sc->cfg.probe_ms = 600;
++		sc->cfg.sync_ms = 1800;
++		sc->cfg.carrier_hold_ms = RADIO_SCAN_DMR_CARRIER_MS;
++	} else
++#endif
++	{
++		sc->cfg.probe_ms = dmr ? RADIO_SCAN_DMR_PROBE_MS : air ? RADIO_SCAN_AIR_PROBE_MS :
++				   tone_needed(sm) ? RADIO_SCAN_FM_PROBE_MS : 0;
++		sc->cfg.sync_ms = dmr ? RADIO_SCAN_DMR_SYNC_MS : air ? RADIO_SCAN_AIR_SYNC_MS : 0;
++		sc->cfg.carrier_hold_ms = dmr || air ? RADIO_SCAN_DMR_CARRIER_MS : 0;
++	}
+ 	uint8_t was = sc->phase;
+ 	switch (scan_poll(sc, now_ms, active, carrier, sync)) {
+ 	case SCAN_ACT_NEXT:
