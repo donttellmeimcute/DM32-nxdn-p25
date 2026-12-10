@@ -412,11 +412,14 @@ def prepare(tree, dstar=False):
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-dgid-side-keys.patch', cwd=tree)
 	# Dual watch: what the Left/Right (P1/P2) keys do by default and when assigned to the zone functions (#308)
 	run('git', 'apply', '--binary', PATCH_DIR / 'dual-watch-zone-key-docs.patch', cwd=tree)
+	# Select the components shown in the Home battery indicator.
+	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'dm32-battery-display.patch', cwd=tree)
+	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Stock codeplug import: DCS words are BCD nibbles, not a decimal number (#338)
 	run('git', 'apply', '--binary', PATCH_DIR / 'stock-dcs-bcd.patch', cwd=tree)
 	# DMR without an AES engine (DMR + FM preset): refuse AES and Enhanced Privacy channels with the mode reason (#338)
 	run('git', 'apply', '--binary', PATCH_DIR / 'dmr-aes-not-in-build.patch', cwd=tree)
-	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-zone-scan-lists.patch', cwd=tree)
+	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'dm32-zone-scan-lists.patch', cwd=tree)
 	# The scan lists' tab count builds in every host test, with the board macro unset
 	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-zone-scan-lists-host-build.patch', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)

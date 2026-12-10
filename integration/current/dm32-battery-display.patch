@@ -1,0 +1,270 @@
+diff --git a/core/settings/settings.h b/core/settings/settings.h
+index a15bbc2..7f507cb 100644
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -287,6 +287,8 @@ typedef struct {
+ #define SETTINGS_HOME_NO_SCAN_NUMBER	0x04u
+ #define SETTINGS_HOME_ORANGE_THEME	0x08u	// fifth theme; the original theme byte also holds crash-contact bits
+ #define SETTINGS_THEME_BLACK_ORANGE	4u
++#define SETTINGS_HOME_BATTERY_SHIFT	4u
++#define SETTINGS_HOME_BATTERY_MASK	(7u << SETTINGS_HOME_BATTERY_SHIFT)
+ #define SETTINGS_PAGE_BYTES	236u
+ #define SETTINGS_PAGES_MAX	16u
+ #define SETTINGS_PAGES		((sizeof(settings_t) + SETTINGS_PAGE_BYTES - 1u) / SETTINGS_PAGE_BYTES)
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 712171c..6e89588 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -2670,7 +2670,7 @@ void ui_app_init(void)
+ 					  UI_SET_ALIAS_SHOW, UI_SET_PTT_LOCKED, UI_SET_HEAR_ALL_DEFAULT, UI_SET_MESSAGE_TONE,
+ 					  UI_SET_UPDOWN_HOME, UI_SET_LABEL_FIRST, UI_SET_LOW_BATTERY, UI_SET_AUTO_OFF_MIN, UI_SET_THEME, UI_SET_ACCENT,
+ 					  UI_SET_STRIP, UI_SET_VIBRATE, UI_SET_VOLUME, UI_SET_LANGUAGE,
+-					  UI_SET_KNOB_WHEN_LOCKED, UI_SET_HOME_ZONE,
++					  UI_SET_KNOB_WHEN_LOCKED, UI_SET_HOME_ZONE, UI_SET_BATTERY_DISPLAY,
+ #if CONFIG_SCAN
+ 					  UI_SET_SCAN_CHANNEL_NUMBER,
+ #endif
+@@ -2792,6 +2792,9 @@ void ui_apply_setting(uint8_t id, int32_t v)
+ #if CONFIG_SCAN
+ 	case UI_SET_SCAN_CHANNEL_NUMBER: ui_st.home_no_scan_number = v == 0; break;
+ #endif
++	case UI_SET_BATTERY_DISPLAY:
++		ui_st.battery_display = (uint8_t)(v >= 0 && v <= UI_BATTERY_ALL ? v : 0);
++		break;
+ 	case UI_SET_HOME_TEXT_COLOR: ui_st.home_text_color = v >= 0 && v < UI_ACCENT_COUNT ? (uint8_t)v : 0; break;
+ 	case UI_SET_HOME_COMPACT_DUAL: ui_st.home_compact_dual = v != 0; break;
+ 	case UI_SET_AUTO_LOCK_S: ui_st.auto_lock_s = clamp_u16(v); break;
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index e717187..62270a5 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9363,6 +9363,18 @@ static const tr_id_t n_led_mode[] = { TRN(VALUE_DEFAULT, "Default"),
+ #endif
+ 	TRN(VALUE_OFF, "Off") };
+ 
++static const int16_t v_battery_display[] = {
++	0, UI_BATTERY_BAR ^ UI_BATTERY_DEFAULT, UI_BATTERY_PERCENT ^ UI_BATTERY_DEFAULT,
++	UI_BATTERY_VOLTS ^ UI_BATTERY_DEFAULT, (UI_BATTERY_VOLTS | UI_BATTERY_PERCENT) ^ UI_BATTERY_DEFAULT,
++	(UI_BATTERY_VOLTS | UI_BATTERY_BAR) ^ UI_BATTERY_DEFAULT, UI_BATTERY_ALL ^ UI_BATTERY_DEFAULT, UI_BATTERY_DEFAULT,
++};
++static const tr_id_t n_battery_display[] = {
++	TRN(SET_VALUE_BATTERY_BAR_PERCENT, "Bar + %"), TRN(SET_VALUE_BATTERY_BAR, "Bar"),
++	TRN(SET_VALUE_BATTERY_PERCENT, "Percent"), TRN(SET_VALUE_BATTERY_VOLTS, "Voltage"),
++	TRN(SET_VALUE_BATTERY_VOLTS_PERCENT, "Voltage + %"), TRN(SET_VALUE_BATTERY_VOLTS_BAR, "Voltage + bar"),
++	TRN(SET_VALUE_BATTERY_ALL, "Voltage + bar + %"), TRN(VALUE_OFF, "Off"),
++};
++
+ static const set_item_t s_display[] = {
+ 	NUMBER(TRN(SET_LABEL_BRIGHTNESS, "Brightness"), "backlight", UI_SET_BRIGHTNESS, 10, 100, 10, "%"),
+ 	LIST(TRN(SET_LABEL_BACKLIGHT_DIM_OFF, "Backlight Dim/Off"), "timeout", UI_SET_BACKLIGHT_S, v_backlight,
+@@ -9391,6 +9403,8 @@ static const set_item_t s_display[] = {
+ #if CONFIG_DUAL_WATCH
+ 	TOGGLE(TRN(SET_LABEL_HOME_COMPACT_DUAL, "Hide second watch pane"), "compact display dual watch", UI_SET_HOME_COMPACT_DUAL),
+ #endif
++	LIST(TRN(SET_LABEL_BATTERY_DISPLAY, "Battery indicator"), "battery voltage percent bar", UI_SET_BATTERY_DISPLAY,
++		v_battery_display, n_battery_display),
+ #if CONFIG_SCAN
+ 	TOGGLE(TRN(SET_LABEL_SCAN_CHANNEL_NUMBER, "Scan channel number"), "hide prefix zone scan name",
+ 		UI_SET_SCAN_CHANNEL_NUMBER),
+@@ -9702,7 +9716,7 @@ static bool set_hidden(const set_item_t *s)
+ 	if (s->type != ST_ACTION && s->id == UI_SET_REF_TRIM)
+ 		return !(feats() & UI_FEAT_REF_TRIM);	// only a radio whose board has the trim
+ 	return !board_has_battery() && s->type != ST_ACTION &&
+-	       (s->id == UI_SET_BATTERY_SAVER || s->id == UI_SET_LOW_BATTERY);
++	       (s->id == UI_SET_BATTERY_SAVER || s->id == UI_SET_LOW_BATTERY || s->id == UI_SET_BATTERY_DISPLAY);
+ }
+ 
+ // The i-th setting of group g that this radio has, NULL past the end
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 9c0a4a1..a102ba7 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -766,25 +766,39 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
+ 	}
+ 	int ty = (ph - f->h + 1) / 2;
+ 
+-	// Right side, right to left: battery %, battery icon, signal bars, unread messages, lock
++	// Right side, right to left: battery text and bar, signal bars, unread messages, lock
+ 	sbuf_t b;
+ 	int rx = w;
+ 	if (!merged) {
+-		color_t bc = sfg;
+-		if (!s->no_battery) {
+-			char pct[6];
+-			sb_init(&b, pct, sizeof pct);
+-			sb_u32(&b, s->battery_pct, 1);
+-			sb_chr(&b, '%');
+-			rx -= gfx_text_width(f, pct);
+-			// Settings > Power saving > Low battery warning
+-			uint8_t low = s->low_batt_pct ? s->low_batt_pct : 15;
+-			bc = s->battery_pct <= low ? swarn : sfg;
+-			gfx_text(f, rx, ty, pct, bc);
++		uint8_t battery = s->no_battery ? 0 : s->battery_display ^ UI_BATTERY_DEFAULT;
++		uint8_t low = s->low_batt_pct ? s->low_batt_pct : 15;
++		color_t bc = s->battery_pct <= low ? swarn : sfg;
++		if (battery & (UI_BATTERY_PERCENT | UI_BATTERY_VOLTS)) {
++			char text[16];
++			sb_init(&b, text, sizeof text);
++			if (battery & UI_BATTERY_VOLTS) {
++				if (v->battery_mv == 0) {
++					sb_str(&b, "--");
++				} else {
++					uint32_t dv = (v->battery_mv + 50u) / 100u;
++					sb_u32(&b, dv / 10u, 1);
++					sb_chr(&b, '.');
++					sb_u32(&b, dv % 10u, 1);
++				}
++				sb_chr(&b, 'V');
++			}
++			if (battery & UI_BATTERY_PERCENT) {
++				if (battery & UI_BATTERY_VOLTS)
++					sb_chr(&b, ' ');
++				sb_u32(&b, s->battery_pct, 1);
++				sb_chr(&b, '%');
++			}
++			rx -= gfx_text_width(f, text);
++			gfx_text(f, rx, ty, text, bc);
+ 		}
+ 		int bh = f->ascent - 2 < 5 ? 5 : f->ascent - 2;
+ 		// Leave room for the mode and the lock and unread indicators when they are present.
+-		bool bigger = centered && w >= 220 && !s->unread && !s->locked && !s->scanning && !v->monitor &&
++		bool bigger = centered && w >= 220 && battery != UI_BATTERY_ALL && !s->unread && !s->locked && !s->scanning && !v->monitor &&
+ 			      st != RS_TX_DENIED && !v->aprs_tx;
+ #if CONFIG_DUAL_WATCH
+ 		bigger = bigger && !s->dual.on;
+@@ -793,7 +807,7 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
+ 			bh += 3;
+ 		int by = bigger ? (ph - bh) / 2 : ty + f->ascent - bh;
+ 		int bw = bh * 2;
+-		if (!s->no_battery) {
++		if (battery & UI_BATTERY_BAR) {
+ 			rx -= bw + 2;
+ 			if (factory_ui_enabled())
+                 factory_battery(rx, by, bw, bh, s->battery_pct, sfg, !filled && bc == sfg ? ui_col.rx : bc);
+diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
+index e0bbe7d..ed720ea 100644
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -118,6 +118,7 @@ enum { UI_GPS_OFF, UI_GPS_SEARCHING, UI_GPS_FIX };
+ typedef struct {
+ 	uint32_t now_ms;
+ 	uint8_t battery_pct;
++	uint8_t battery_display;	// status strip components XORed with the default so zero is the default
+ 	bool no_battery;		// the radio has no battery: no icon, percentage or battery pages (board_has_battery)
+ 	bool dmr_off;			// the DMR channel's modem has been off a while (ui_app.c), not just a moment
+ 	bool entry;			// VFO frequency entry in progress
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index b533699..d085d86 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -516,9 +516,19 @@ typedef enum {
+ 	UI_SET_DIGITAL_BASS, UI_SET_DIGITAL_TREBLE,
+ 	UI_SET_DSTAR_TX_EQ,
+ 	UI_SET_POS_YSF_CALLS,
++	UI_SET_BATTERY_DISPLAY,
+ 	UI_SET_COUNT
+ } ui_setting_t;
+ 
++// Battery status strip components. Bar and percent is the default for existing settings.
++enum {
++	UI_BATTERY_BAR = 1u,
++	UI_BATTERY_PERCENT = 2u,
++	UI_BATTERY_VOLTS = 4u,
++	UI_BATTERY_DEFAULT = UI_BATTERY_BAR | UI_BATTERY_PERCENT,
++	UI_BATTERY_ALL = UI_BATTERY_DEFAULT | UI_BATTERY_VOLTS,
++};
++
+ // UI_SET_CLASSIC_STYLE values. Keep the stored values for Pink and RadioFoundry.
+ enum { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY, UI_STYLE_COUNT };
+ 
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 0ad613c..e5c26d9 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -337,6 +337,9 @@ int32_t ui_svc_setting_get(uint8_t id)
+ 	case UI_SET_DMR_REPLAY:
+ 		return ui_svc_view.dmr.replay_enabled;
+ #endif
++	case UI_SET_BATTERY_DISPLAY:
++		settings_read(&st);
++		return (st.home_flags & SETTINGS_HOME_BATTERY_MASK) >> SETTINGS_HOME_BATTERY_SHIFT;
+ 	case UI_SET_HOME_TEXT_COLOR:
+ 		settings_read(&st);
+ 		return st.home_text_color < UI_ACCENT_COUNT ? st.home_text_color : UI_ACCENT_DEFAULT;
+@@ -615,6 +618,14 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ 		return (value == 0 || ui_svc_view.dmr.codec) &&
+ 		       radio_req_dmr_replay(value ? RADIO_DMR_REPLAY_ON : RADIO_DMR_REPLAY_OFF);
+ #endif
++	case UI_SET_BATTERY_DISPLAY: {
++		uint8_t stored = (uint8_t)clamp16(value, 0, UI_BATTERY_ALL);
++		st = settings_begin();
++		st->home_flags = (uint8_t)((st->home_flags & ~SETTINGS_HOME_BATTERY_MASK) |
++					   (stored << SETTINGS_HOME_BATTERY_SHIFT));
++		settings_end(hal_millis());
++		return true;
++	}
+ 	case UI_SET_HOME_TEXT_COLOR:
+ 		st = settings_begin();
+ 		st->home_text_color = (uint8_t)clamp16(value, 0, UI_ACCENT_COUNT - 1);
+diff --git a/core/ui/ui_svc_stub.c b/core/ui/ui_svc_stub.c
+index 0231f80..c382b0d 100644
+--- a/core/ui/ui_svc_stub.c
++++ b/core/ui/ui_svc_stub.c
+@@ -256,10 +256,23 @@ static int32_t settings[UI_SET_RAM_COUNT] = {
+ // (ui_svc_storage.c keeps the ones settings_t has fields for: these are the defaults of the rest, and the UI's
+ // stand-ins in a build without the store)
+ 
+-int32_t ui_svc_ram_get(uint8_t id) { return id < UI_SET_RAM_COUNT ? settings[id] : 0; }
++static uint8_t battery_display;
++
++int32_t ui_svc_ram_get(uint8_t id)
++{
++	if (id == UI_SET_BATTERY_DISPLAY)
++		return battery_display;
++	return id < UI_SET_RAM_COUNT ? settings[id] : 0;
++}
+ 
+ bool ui_svc_ram_set(uint8_t id, int32_t value)
+ {
++	if (id == UI_SET_BATTERY_DISPLAY) {
++		if (value < 0 || value > UI_BATTERY_ALL)
++			return false;
++		battery_display = (uint8_t)value;
++		return true;
++	}
+ 	if (id >= UI_SET_RAM_COUNT)
+ 		return false;	// past the table (RAM is short): the codeplug's, set through ui_svc_storage.c
+ 	settings[id] = value;
+diff --git a/docs/user/17-settings.md b/docs/user/17-settings.md
+index 3642845..f47643b 100644
+--- a/docs/user/17-settings.md
++++ b/docs/user/17-settings.md
+@@ -69,6 +69,7 @@ Some settings are on the menu before the feature behind them exists, or don't ap
+ | Large channel name | On, Off | Off | On Pink Home, emphasizes a stored channel’s name and keeps the frequency visible | Works |
+ | Zone name on Home | On, Off | On | Shows the active zone when there is room. The VFO still shows its frequency information. | Works |
+ | Scan channel number | On, Off | On | Shows the number before the name on Home during a zone scan. Turn it off to give the name more space. | Scan builds |
++| Battery indicator | Bar + %, Bar, Percent, Voltage, Voltage + %, Voltage + bar, Voltage + bar + %, Off | Bar + % | Selects which battery indicators appear on Home. | Radios with a battery |
+ | Home text color | Default, Red, Orange, Yellow, Teal, Light blue, Purple, Pink | Default | Changes the Home foreground without replacing transmit, receive or warning colors. The display adjusts the tint for the chosen background. | Color screens |
+ | Hide second watch pane | On, Off | Off | Home shows the selected channel and the DUAL or DW indicator. Both channels remain in the watch. | Dual watch builds |
+ | Status LEDs | Default, Scan amber, Off | Default | Gives an amber blink while a zone or VFO scan is searching, or turns the indicators off | Works |
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 5b5c308..2e1361c 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -5605,6 +5605,16 @@ static void test_ui_settings(void)
+ 	CHECK((sv.theme & SETTINGS_SMALL_MASK) == 0 && (sv.home_flags & SETTINGS_HOME_ORANGE_THEME));
+ 	CHECK(ui_svc_setting_set(UI_SET_HOME_ZONE, 0) && ui_svc_setting_set(UI_SET_SCAN_CHANNEL_NUMBER, 0) &&
+ 	      ui_svc_setting_set(UI_SET_HOME_COMPACT_DUAL, 1));
++	CHECK(ui_svc_setting_get(UI_SET_BATTERY_DISPLAY) == 0);
++	settings_read(&sv);
++	uint8_t home_flags = sv.home_flags;
++	for (int32_t mode = 0; mode <= UI_BATTERY_ALL; mode++) {
++		CHECK(ui_svc_setting_set(UI_SET_BATTERY_DISPLAY, mode));
++		CHECK(ui_svc_setting_get(UI_SET_BATTERY_DISPLAY) == mode);
++		settings_read(&sv);
++		CHECK((sv.home_flags & ~SETTINGS_HOME_BATTERY_MASK) == home_flags);
++	}
++	CHECK(ui_svc_setting_set(UI_SET_BATTERY_DISPLAY, 0));
+ 	CHECK(ui_svc_setting_get(UI_SET_THEME) == SETTINGS_THEME_BLACK_ORANGE);
+ 	CHECK(ui_svc_setting_set(UI_SET_THEME, 0) && ui_svc_setting_get(UI_SET_THEME) == 0 &&
+ 	      ui_svc_setting_get(UI_SET_HOME_ZONE) == 0 && ui_svc_setting_get(UI_SET_SCAN_CHANNEL_NUMBER) == 0 &&
