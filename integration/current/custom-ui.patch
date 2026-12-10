@@ -35,7 +35,7 @@ index a15bbc2..97e1ab9 100644
  	uint8_t home_name_first;	// 1: emphasize the memory channel name in Pink Home
 diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
 new file mode 100644
-index 0000000..70b3725
+index 0000000..3f3d047
 --- /dev/null
 +++ b/core/ui/custom_ui.inc
 @@ -0,0 +1,993 @@
@@ -584,7 +584,7 @@ index 0000000..70b3725
 +	cu_strip(v, s, v->state, NULL);
 +	cu_dual_pane(v, s, 0, top, ph);
 +	cu_dual_pane(v, s, 1, top + ph + CU_GAP, ph);
-+	cu_bar(s, "MENU", "*QUICK", "MODE");
++	cu_bar(s, "MENU", "*QUICK", "A/B");
 +	ui_draw_banner(s);
 +	return true;
 +}
@@ -896,7 +896,7 @@ index 0000000..70b3725
 +			 receiving ? cu_rssi_segments(v->rssi_dbm, true) : 0, CU_GREEN, CU_DIM);
 +	}
 +	cu_heard(v, s, heard_y, heard_rows);
-+	cu_bar(s, "MENU", "", "MODE");
++	cu_bar(s, "MENU", "", "A/B");
 +	ui_draw_banner(s);
 +	return true;
 +}
