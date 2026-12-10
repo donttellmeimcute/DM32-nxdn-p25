@@ -21,7 +21,7 @@ index fef0a1f..96adba3 100644
  
  static int8_t volume(void)
 diff --git a/core/settings/settings.h b/core/settings/settings.h
-index a15bbc2..0ce8eed 100644
+index a15bbc2..2c6b4fc 100644
 --- a/core/settings/settings.h
 +++ b/core/settings/settings.h
 @@ -251,7 +251,7 @@ typedef struct {
@@ -29,16 +29,16 @@ index a15bbc2..0ce8eed 100644
  	uint8_t vfo_nxdn_key[2];
  	uint8_t vfo_dmr_kid[2];
 -	uint8_t classic_style;	// 0: Pink, 1: RadioFoundry, 2: Centered Home, 3: Factory Classic
-+	uint8_t classic_style;	// 0: Pink, 1: RadioFoundry, 2: Centered Home, 3: Factory Classic, 4: Custom, 5: Custom Tan, 6: Custom Olive
++	uint8_t classic_style;	// 0: Pink, 1: RadioFoundry, 2: Centered Home, 3: Factory Classic, 4: Custom, 5: Custom Tan, 6: Custom Olive, 7: Custom Navy, 8: Custom Dark
  	// 0: default; 1..20: legacy 25 ms units. The adaptive setting has its own stored value.
  	uint8_t zone_scan_dwell_25ms;	// was reserved_vfo
  	uint8_t home_name_first;	// 1: emphasize the memory channel name in Pink Home
 diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
 new file mode 100644
-index 0000000..c97bb2a
+index 0000000..33906ba
 --- /dev/null
 +++ b/core/ui/custom_ui.inc
-@@ -0,0 +1,1023 @@
+@@ -0,0 +1,1050 @@
 +// SPDX-License-Identifier: MIT
 +// Copyright (c) 2026 The RadioFoundry Authors
 +// Copyright (c) 2026 Custom UI author (changes)
@@ -63,9 +63,11 @@ index 0000000..c97bb2a
 +#define CU_INK		cu_p.ink	// text on the selected bubble
 +#define CU_DIM		cu_p.dim	// meter segments that are off, secondary text
 +#define CU_LINE		cu_p.line	// disabled text, signal bars that are off
++#define CU_SEL		cu_p.sel	// the selected bubble, the state pill, the banner
++#define CU_AMBER	cu_p.edit	// a value being edited, warnings
++#define CU_HEARD	cu_p.heard	// text on the black screen (the Last heard list)
 +#define CU_GREEN	RGB565(34, 163, 34)
 +#define CU_RED		RGB565(255, 42, 31)
-+#define CU_AMBER	RGB565(232, 160, 40)
 +#define CU_WHITE	RGB565(255, 255, 255)
 +
 +#define CU_GAP		4	// between bubbles
@@ -80,23 +82,50 @@ index 0000000..c97bb2a
 +	return ui_style >= UI_STYLE_CUSTOM && ui_style_available();
 +}
 +
-+static struct { color_t box, tan, ink, dim, line; } cu_p;
++static struct { color_t box, tan, ink, dim, line, sel, edit, heard, tag, tag_line, tag_ink; } cu_p;
 +
 +static void cu_pal(void)
 +{
-+	if (ui_style == UI_STYLE_CUSTOM_TAN) {
-+		cu_p.box = RGB565(201, 191, 159);
-+		cu_p.tan = RGB565(58, 58, 57);
++	// Custom: charcoal bubbles, tan text and selection. Tan, Olive, Navy and Dark change some of these roles.
++	cu_p.box = RGB565(58, 58, 57);
++	cu_p.tan = RGB565(201, 191, 159);
++	cu_p.ink = RGB565(35, 35, 31);
++	cu_p.dim = RGB565(163, 157, 136);
++	cu_p.line = RGB565(105, 102, 90);
++	cu_p.edit = RGB565(232, 160, 40);
++	cu_p.sel = cu_p.heard = cu_p.tag_line = cu_p.tag_ink = cu_p.tan;
++	cu_p.tag = CU_BG;
++	switch (ui_style) {
++	case UI_STYLE_CUSTOM_TAN:	// the two swapped; the black screen keeps tan text
++		cu_p.box = cu_p.heard = RGB565(201, 191, 159);
++		cu_p.tan = cu_p.sel = cu_p.tag_line = cu_p.tag_ink = RGB565(58, 58, 57);
 +		cu_p.ink = RGB565(201, 191, 159);
++		cu_p.tag = cu_p.box;
 +		cu_p.dim = RGB565(120, 114, 96);
 +		cu_p.line = RGB565(150, 144, 120);
-+	} else {
-+		bool olive = ui_style == UI_STYLE_CUSTOM_OLIVE;	// Custom with the charcoal replaced by olive green
-+		cu_p.box = olive ? RGB565(70, 78, 36) : RGB565(58, 58, 57);
-+		cu_p.tan = RGB565(201, 191, 159);
-+		cu_p.ink = RGB565(35, 35, 31);
-+		cu_p.dim = RGB565(163, 157, 136);
-+		cu_p.line = olive ? RGB565(122, 128, 84) : RGB565(105, 102, 90);
++		break;
++	case UI_STYLE_CUSTOM_OLIVE:	// the charcoal replaced by olive green
++		cu_p.box = RGB565(70, 78, 36);
++		cu_p.line = RGB565(122, 128, 84);
++		break;
++	case UI_STYLE_CUSTOM_NAVY:	// navy bubbles, white text, orange selection and tags
++		cu_p.box = RGB565(27, 42, 92);
++		cu_p.tan = cu_p.ink = cu_p.heard = cu_p.tag_line = cu_p.tag_ink = CU_WHITE;
++		cu_p.sel = cu_p.tag = RGB565(232, 115, 26);
++		cu_p.dim = RGB565(141, 152, 196);
++		cu_p.line = RGB565(100, 112, 160);
++		break;
++	case UI_STYLE_CUSTOM_DARK:	// very dark charcoal bubbles, white text, amber selection and tags
++		cu_p.box = RGB565(31, 31, 30);
++		cu_p.tan = cu_p.heard = cu_p.tag_line = cu_p.tag_ink = CU_WHITE;
++		cu_p.ink = RGB565(26, 26, 25);
++		cu_p.sel = cu_p.tag = RGB565(232, 160, 40);
++		cu_p.edit = RGB565(250, 215, 90);	// told apart from the amber selection
++		cu_p.dim = RGB565(154, 154, 152);
++		cu_p.line = RGB565(100, 100, 98);
++		break;
++	default:
++		break;
 +	}
 +}
 +
@@ -112,7 +141,7 @@ index 0000000..c97bb2a
 +	ui_col.rx = CU_GREEN;
 +	ui_col.warn = CU_AMBER;
 +	ui_col.idle = CU_BOX;
-+	ui_col.focus = CU_TAN;
++	ui_col.focus = CU_SEL;
 +	ui_col.focus_fg = CU_INK;
 +	ui_col.hint_bg = CU_BOX;
 +	ui_col.priv = CU_DIM;
@@ -402,14 +431,14 @@ index 0000000..c97bb2a
 +	cu_bubble(CU_STRIP_X_PAD, CU_STRIP_Y, w - 2 * CU_STRIP_X_PAD, CU_STRIP_H, 9, CU_BOX);
 +
 +	const char *word = TR(TOP_STATE_IDLE, "IDLE");
-+	color_t fill = CU_TAN, ink = CU_INK;
++	color_t fill = CU_SEL, ink = CU_INK;
 +	bool idle = false;
 +	if (st == RS_IDLE && s->scanning)
 +		word = TR(TOP_CHIP_SCAN, "SCAN");
 +	switch (st) {
-+	case RS_RX: word = "RX"; fill = CU_GREEN; break;
++	case RS_RX: word = "RX"; fill = CU_GREEN; ink = CU_ONCOL; break;
 +	case RS_TX: word = v->aprs_tx ? "TX APRS" : "TX"; fill = CU_RED; ink = CU_WHITE; break;
-+	case RS_TX_DENIED: word = TR(TOP_STATE_NO_TX, "NO TX"); fill = CU_AMBER; break;
++	case RS_TX_DENIED: word = TR(TOP_STATE_NO_TX, "NO TX"); fill = CU_AMBER; ink = CU_ONCOL; break;
 +	default: idle = true; break;
 +	}
 +#if CONFIG_DUAL_WATCH
@@ -501,7 +530,7 @@ index 0000000..c97bb2a
 +	if (s->toast != NULL) {
 +		static char up[64];
 +		cu_upper(up, sizeof up, s->toast);
-+		cu_bubble(CU_STRIP_X_PAD, y, w - 2 * CU_STRIP_X_PAD, CU_BAR_H, 9, CU_TAN);
++		cu_bubble(CU_STRIP_X_PAD, y, w - 2 * CU_STRIP_X_PAD, CU_BAR_H, 9, CU_SEL);
 +		cu_text(ui_layout.small, w / 2, cy, up, CU_INK, CU_CENTER, w - 2 * 14);
 +		return;
 +	}
@@ -542,13 +571,12 @@ index 0000000..c97bb2a
 +
 +	// The tag: A or B, filled green on a call, red on air, outlined and empty at rest; the selected one has an arrow
 +	int tw = 24, tgx = x0 + 5, tgy = y + 6, tgh = ph - 12;
-+	color_t tag_ink = CU_TAN;
++	color_t tag_ink = cu_p.tag_ink;
 +	if (rx || tx) {
 +		cu_bubble(tgx, tgy, tw, tgh, 6, rx ? CU_GREEN : CU_RED);
 +		tag_ink = rx ? CU_ONCOL : CU_WHITE;
 +	} else {
-+		// Custom Tan: a tan bubble with a charcoal outline and letter; the others keep the black inside
-+		cu_bubble_outline(tgx, tgy, tw, tgh, 6, 2, CU_TAN, ui_style == UI_STYLE_CUSTOM_TAN ? CU_BOX : CU_BG);
++		cu_bubble_outline(tgx, tgy, tw, tgh, 6, 2, cu_p.tag_line, cu_p.tag);
 +	}
 +	cu_text(L->medium, tgx + tw / 2, y + ph * 42 / 120, i ? "B" : "A", tag_ink, CU_CENTER, tw);
 +	if (sel) {
@@ -672,8 +700,7 @@ index 0000000..c97bb2a
 +static void cu_heard(const radio_view_t *v, const ui_state_t *s, int y, int rows)
 +{
 +	const font_t *f = ui_layout.small;
-+	// The list sits on the black screen, so Custom Tan draws it in tan (its text colour is charcoal)
-+	color_t hc = ui_style == UI_STYLE_CUSTOM_TAN ? RGB565(201, 191, 159) : CU_TAN;
++	color_t hc = CU_HEARD;	// the list sits on the black screen
 +	int w = gfx_width(), rowh = f->h + 2, n = 0;
 +	static char who[40], mid[24], age[16], up[40];
 +	sbuf_t b;
@@ -967,7 +994,7 @@ index 0000000..c97bb2a
 +		l->item(i, &it);
 +		int y = top + r * step;
 +		bool focus = i == l->focus && !(it.flags & UI_ITEM_INFO);
-+		color_t bg = focus ? ((it.flags & UI_ITEM_EDIT) ? CU_AMBER : CU_TAN) : CU_BOX;
++		color_t bg = focus ? ((it.flags & UI_ITEM_EDIT) ? CU_AMBER : CU_SEL) : CU_BOX;
 +		color_t fg = focus ? ((it.flags & UI_ITEM_EDIT) ? CU_ONCOL : CU_INK) : (it.flags & UI_ITEM_DIM) ? CU_LINE : (it.flags & UI_ITEM_WARN) ? CU_AMBER : CU_TAN;
 +		color_t vfg = focus ? ((it.flags & UI_ITEM_EDIT) ? CU_ONCOL : CU_INK) : (it.flags & UI_ITEM_TEMP) ? CU_AMBER : CU_DIM;
 +		cu_bubble(CU_STRIP_X_PAD, y, w - 2 * CU_STRIP_X_PAD, rowh, 11, bg);
@@ -1034,7 +1061,7 @@ index 0000000..c97bb2a
 +		bool ok = ui_quick_tile(i, v, s, label, sizeof label, value, sizeof value);
 +		bool focus = i == s->quick_focus;
 +		bool edit = focus && s->quick_edit;
-+		color_t bg = focus ? (edit ? CU_AMBER : CU_TAN) : CU_BOX;
++		color_t bg = focus ? (edit ? CU_AMBER : CU_SEL) : CU_BOX;
 +		color_t fg = focus ? (edit ? CU_ONCOL : CU_INK) : ok ? CU_TAN : CU_LINE;
 +		cu_bubble(x, y, tw, th, 10, bg);
 +		sbuf_t b;
@@ -2837,20 +2864,21 @@ index dcfab9a..7c74eec 100644
          sb_str(&b, "T");
          if (ch.tx_tone.type == TONE_NONE) sb_chr(&b, '-'); else sb_tone(&b, &ch.tx_tone);
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index ecf36cc..3862691 100644
+index ecf36cc..b0c2313 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
-@@ -9058,9 +9058,11 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
+@@ -9058,9 +9058,12 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
  };
  #if CONFIG_UI_COLOR
  #if CONFIG_UI_KAWAII
 -static const int16_t v_style[] = { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY };
-+static const int16_t v_style[] = { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY, UI_STYLE_CUSTOM, UI_STYLE_CUSTOM_TAN, UI_STYLE_CUSTOM_OLIVE };
++static const int16_t v_style[] = { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY, UI_STYLE_CUSTOM, UI_STYLE_CUSTOM_TAN, UI_STYLE_CUSTOM_OLIVE, UI_STYLE_CUSTOM_NAVY, UI_STYLE_CUSTOM_DARK };
  static const tr_id_t n_style[] = { TRN(SET_VALUE_ACCENT_PINK, "Pink"), TRX(SET_VALUE_STYLE_CLASSIC, "RadioFoundry"),
 -	TRN(SET_VALUE_STYLE_CENTERED, "Centered Home"), TRX(SET_VALUE_STYLE_FACTORY, "Factory Classic") };
 +	TRN(SET_VALUE_STYLE_CENTERED, "Centered Home"), TRX(SET_VALUE_STYLE_FACTORY, "Factory Classic"),
 +	TRX(SET_VALUE_STYLE_CUSTOM, "Custom"), TRX(SET_VALUE_STYLE_CUSTOM_TAN, "Custom Tan"),
-+	TRX(SET_VALUE_STYLE_CUSTOM_OLIVE, "Custom Olive") };
++	TRX(SET_VALUE_STYLE_CUSTOM_OLIVE, "Custom Olive"), TRX(SET_VALUE_STYLE_CUSTOM_NAVY, "Custom Navy"),
++	TRX(SET_VALUE_STYLE_CUSTOM_DARK, "Custom Dark") };
  #endif
  static const int16_t v_theme[] = { UI_THEME_DARK, UI_THEME_LIGHT, UI_THEME_HIGH_CONTRAST, UI_THEME_NIGHT,
  	UI_THEME_BLACK_ORANGE };
@@ -2937,7 +2965,7 @@ index 9c0a4a1..ba3e651 100644
 +
 +#include "custom_ui.inc"
 diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
-index 297c362..f5e6dc5 100644
+index 297c362..78d8e0d 100644
 --- a/core/ui/ui_svc.h
 +++ b/core/ui/ui_svc.h
 @@ -517,7 +517,7 @@ typedef enum {
@@ -2945,7 +2973,7 @@ index 297c362..f5e6dc5 100644
  
  // UI_SET_CLASSIC_STYLE values. Keep the stored values for Pink and RadioFoundry.
 -enum { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY, UI_STYLE_COUNT };
-+enum { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY, UI_STYLE_CUSTOM, UI_STYLE_CUSTOM_TAN, UI_STYLE_CUSTOM_OLIVE, UI_STYLE_COUNT };
++enum { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY, UI_STYLE_CUSTOM, UI_STYLE_CUSTOM_TAN, UI_STYLE_CUSTOM_OLIVE, UI_STYLE_CUSTOM_NAVY, UI_STYLE_CUSTOM_DARK, UI_STYLE_COUNT };
  
  // UI_SET_ACCENT values: the theme's own highlight (blue), or one of seven. Color displays only
  enum {
@@ -3013,7 +3041,7 @@ index 4954d71..863ea50 100644
  		printf("batteryTest: %d failures\n", failures);
  		return 1;
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 67d22f5..11dc880 100644
+index 67d22f5..b2a26ef 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
 @@ -11,6 +11,7 @@
@@ -3061,8 +3089,8 @@ index 67d22f5..11dc880 100644
 +{
 +    static const char *const sizes[] = { "240x320", "240x320i10x5" };
 +    const char *shots = getenv("CUSTOM_UI_SHOTS");
-+    static const char *const tags[] = { "", "tan-", "olive-" };
-+    for (unsigned n = 0; n < 3 * (sizeof sizes / sizeof sizes[0]); n++) {
++    static const char *const tags[] = { "", "tan-", "olive-", "navy-", "dark-" };
++    for (unsigned n = 0; n < 5 * (sizeof sizes / sizeof sizes[0]); n++) {
 +        unsigned g = n % 2, sty = UI_STYLE_CUSTOM + n / 2;
 +        char err[240] = "", issues[1][160], cmd[256];
 +        sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
