@@ -1,0 +1,155 @@
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -8925,6 +8925,11 @@
+ static const tr_id_t n_dual_wait[] = { TRX(VALUE_0_5_S, "0.5 s"), TRX(VALUE_1_S, "1 s"), TRX(VALUE_1_5_S, "1.5 s"),
+ 	TRX(VALUE_2_S, "2 s"), TRX(VALUE_3_S, "3 s"), TRX(VALUE_5_S, "5 s") };
+ #endif
++static const int16_t v_battery_saver[] = { 0, 1, 2, 3 };
++static const tr_id_t n_battery_saver[] = {
++	TRN(VALUE_OFF, "Off"), TRX(VALUE_SAVE_1_2, "1:2 (200 ms)"),
++	TRX(VALUE_SAVE_1_4, "1:4 (400 ms)"), TRX(VALUE_SAVE_1_8, "1:8 (800 ms)"),
++};
+ static const int16_t v_autooff[] = { 0, 30, 60, 120 };
+ static const tr_id_t n_autooff[] = { TRN(VALUE_OFF, "Off"), TRN(VALUE_30_MIN, "30 min"), TRX(VALUE_1_H, "1 h"),
+ 	TRX(VALUE_2_H, "2 h") };
+@@ -9204,7 +9209,7 @@
+ #endif
+ };
+ static const set_item_t s_power[] = {
+-	TOGGLE(TRN(LABEL_BATTERY_SAVER, "Battery saver"), NULL, UI_SET_BATTERY_SAVER),
++	LIST(TRN(LABEL_BATTERY_SAVER, "Battery saver"), NULL, UI_SET_BATTERY_SAVER, v_battery_saver, n_battery_saver),
+ 	LIST(TRN(SET_LABEL_AUTO_POWER_OFF, "Auto power off"), NULL, UI_SET_AUTO_OFF_MIN, v_autooff, n_autooff),
+ 	NUMBER(TRN(SET_LABEL_LOW_BATTERY_WARNING, "Low battery warning"), NULL, UI_SET_LOW_BATTERY, 5, 30, 5, "%"),
+ };
+--- a/core/ui/ui_svc_radio.c
++++ b/core/ui/ui_svc_radio.c
+@@ -772,7 +772,7 @@
+ 		rs.backlight_off_s = (uint16_t)(v16 > 0x3FFF ? 0xFFFF : v16 * 4u);
+ 		break;
+ 	case UI_SET_BATTERY_SAVER:
+-		rs.rx_save = value != 0 ? (rs.rx_save != 0 ? rs.rx_save : 1) : 0;
++		rs.rx_save = (uint8_t)(v16 > 3 ? 3 : v16);
+ 		break;
+ 	case UI_SET_REPLY_S:		// 0..30 s. The value shown for "the codeplug's" (at start-up) keeps it so
+ 		if (value != ui_svc_reply_shown(&rs)) {
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -187,7 +187,7 @@
+ 		if (id == UI_SET_BACKLIGHT_S)	// < 0: dims, never goes off
+ 			return rs.backlight_off_s == 0 && rs.backlight_dim_s != 0 ? -(int32_t)rs.backlight_dim_s
+ 										    : rs.backlight_dim_s;
+-		return rs.rx_save != 0;
++		return rs.rx_save;
+ #if CONFIG_VOX
+ 	case UI_SET_VOX_LEVEL:
+ 		radio_get_settings(&rs);
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -127,7 +127,7 @@
+ 	uint8_t vox_level;	// sensitivity 1 (needs a loud voice) .. 10
+ 	uint16_t vox_tail_ms;	// stays keyed this long after the voice stops
+ 	// Power
+-	uint8_t rx_save;	// receiver battery saving (CONFIG_BATTERY_SAVE): 0 off, 1..3 = sleep 1, 2, 4 x the listen time
++	uint8_t rx_save;	// receiver battery saving (CONFIG_BATTERY_SAVE): 0 off, 1..3 = sleep 200, 400, 800 ms
+ 	uint16_t rx_save_idle_s;	// starts after this long without activity
+ 	uint16_t battery_off_s;	// switch off after this long with the battery critical, 0 = never
+ 	uint16_t backlight_dim_s;	// for batt_backlight_pct (radio/battery.h): dim after, 0 = never
+--- a/docs/user/16-battery-and-power.md
++++ b/docs/user/16-battery-and-power.md
+@@ -69,8 +69,9 @@
+ ## Battery saver
+ 
+ **Settings > Power saving > Battery saver** puts the receiver to sleep on an idle FM channel. After 10 s without activity the
+-receiver sleeps and wakes for 100 ms at a time to listen. Any signal in a listening window wakes it fully. It is off
+-by default.
++receiver sleeps for 200, 400, or 800 ms with **1:2 (200 ms)**, **1:4 (400 ms)**, or **1:8 (800 ms)**, respectively.
++The receiver wakes for 100 ms at a time to listen. Any signal in a listening window wakes it fully. **Off** is the default.
++An earlier **On** setting keeps its stored sleep level, which is **1:2 (200 ms)** if On was selected from Off.
+ 
+ These stop the battery saver:
+ 
+--- a/docs/user/17-settings.md
++++ b/docs/user/17-settings.md
+@@ -146,7 +146,7 @@
+ 
+ | Setting | Values | Default | What it does | Status |
+ |---|---|---|---|---|
+-| Battery saver | On, Off | Off | On an idle FM channel the receiver sleeps between short listening windows ([Battery and power](16-battery-and-power.md)) | Works |
++| Battery saver | Off, 1:2 (200 ms), 1:4 (400 ms), 1:8 (800 ms) | Off | On an idle FM channel the receiver sleeps between short listening windows ([Battery and power](16-battery-and-power.md)) | Works |
+ | Auto power off | Off, 30 min, 1 h, 2 h | Off | Switch off after this time without use ([Battery and power](16-battery-and-power.md#auto-power-off)) | Works |
+ | Low battery warning | 5 to 30 %, steps of 5 | 15 % | Warn when the battery falls to this level ([Battery and power](16-battery-and-power.md)) | Works |
+ 
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -3185,6 +3185,7 @@
+ 	ui_svc_setting_set(UI_SET_VOX_LEVEL, 5);
+ 	ui_svc_setting_set(UI_SET_VOX_TAIL_MS, 1500);
+ 	ui_svc_setting_set(UI_SET_BACKLIGHT_S, 30);
++	ui_svc_setting_set(UI_SET_BATTERY_SAVER, 0);
+ 	ui_svc_setting_set(UI_SET_REF_TRIM, 0);
+ 	ui_svc_setting_set(UI_SET_POS_SOURCE, 0);
+ 	ui_svc_setting_set(UI_SET_POS_FIXED_LAT, 0);
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -5379,7 +5379,15 @@
+ 	radio_set_settings(&rs);
+ 	CHECK(ui_svc_setting_get(UI_SET_KEY_TONES) == 1 && ui_svc_setting_get(UI_SET_TONE_VOLUME) == 7);
+ 	CHECK(ui_svc_setting_get(UI_SET_TOT_S) == 90 && ui_svc_setting_get(UI_SET_BACKLIGHT_S) == 20);
+-	CHECK(ui_svc_setting_get(UI_SET_BATTERY_SAVER) == 1);
++	CHECK(ui_svc_setting_get(UI_SET_BATTERY_SAVER) == 2);
++	for (int32_t level = 0; level <= 3; level++) {
++		ui_svc_apply(UI_SET_BATTERY_SAVER, level);
++		settings_read(&sv);
++		CHECK(sv.rs_stored == 1 && sv.rs_rx_save == level && sv.rs_rx_save_idle_s == rs.rx_save_idle_s);
++		boot();
++		CHECK(ui_svc_setting_get(UI_SET_BATTERY_SAVER) == level);
++	}
++	ui_svc_apply(UI_SET_BATTERY_SAVER, 2);
+ 	// Backlight (EP): > 0 dims then goes off at 4x, 0 always on, < 0 dims after -value and never goes off
+ 	static const struct { int32_t v; uint16_t dim, off; int32_t back; } bl[] = {
+ 		{ 30, 30, 120, 30 }, { 0, 0, 0, 0 }, { -30, 30, 0, -30 },
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -2249,6 +2249,26 @@
+ 	}
+ }
+ 
++static void battery_saver_choices(void)
++{
++	static const char *const label[] = { "Off", "1:2_(200_ms)", "1:4_(400_ms)", "1:8_(800_ms)" };
++	char err[256] = "", script[128];
++	sim_reset(sim_geom_find("240x320i10x5"), SIM_MAP_K);
++	if (ui_svc_setting_get(UI_SET_BATTERY_SAVER) != 0) {
++		puts("FAIL battery saver default");
++		fails++;
++	}
++	for (int level = 1; level <= 4; level++) {
++		int expected = level % 4;
++		snprintf(script, sizeof script, "ok 7 7 ok expect:shows=%s long:back reboot", label[expected]);
++		if (!sim_run(script, err, sizeof err) || ui_svc_setting_get(UI_SET_BATTERY_SAVER) != expected) {
++			printf("FAIL battery saver level %d: %s\n", expected, err);
++			fails++;
++			return;
++		}
++	}
++}
++
+ static void no_battery_checks(void)
+ {
+ 	static const struct { const char *name, *script, *expect; } cases[] = {
+@@ -3011,6 +3031,7 @@
+     if (argc > 1 && !strcmp(argv[1], "--menu-icons")) { factory_menu_icon_checks(); return fails != 0; }
+     if (argc > 1 && !strcmp(argv[1], "--classic")) {
+ 	factory_classic_checks();
++	battery_saver_choices();
+ 	factory_menu_icon_checks();
+ 	factory_digital_checks();
+ 	factory_wiresx_checks();
+@@ -3108,6 +3129,7 @@
+ #endif
+ 	tools_shortcut_checks();
+ 	no_battery_checks();
++	battery_saver_choices();
+ #if CONFIG_GPS_SKY
+ 	gps_format_checks();
+ #endif

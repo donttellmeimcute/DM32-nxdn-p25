@@ -416,9 +416,14 @@ def prepare(tree, dstar=False):
 	run('git', 'apply', '--binary', PATCH_DIR / 'stock-dcs-bcd.patch', cwd=tree)
 	# DMR without an AES engine (DMR + FM preset): refuse AES and Enhanced Privacy channels with the mode reason (#338)
 	run('git', 'apply', '--binary', PATCH_DIR / 'dmr-aes-not-in-build.patch', cwd=tree)
-	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-zone-scan-lists.patch', cwd=tree)
+	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'dm32-zone-scan-lists.patch', cwd=tree)
 	# The scan lists' tab count builds in every host test, with the board macro unset
 	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-zone-scan-lists-host-build.patch', cwd=tree)
+	# Configurable FM receiver sleep and the 250 ms wake window.
+	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'battery-saver-ratios.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'battery-saver-long-ratios.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-saver-listen.patch', cwd=tree)
+	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 
