@@ -35,10 +35,10 @@ index a15bbc2..0ce8eed 100644
  	uint8_t home_name_first;	// 1: emphasize the memory channel name in Pink Home
 diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
 new file mode 100644
-index 0000000..9694fbf
+index 0000000..c97bb2a
 --- /dev/null
 +++ b/core/ui/custom_ui.inc
-@@ -0,0 +1,1021 @@
+@@ -0,0 +1,1023 @@
 +// SPDX-License-Identifier: MIT
 +// Copyright (c) 2026 The RadioFoundry Authors
 +// Copyright (c) 2026 Custom UI author (changes)
@@ -672,6 +672,8 @@ index 0000000..9694fbf
 +static void cu_heard(const radio_view_t *v, const ui_state_t *s, int y, int rows)
 +{
 +	const font_t *f = ui_layout.small;
++	// The list sits on the black screen, so Custom Tan draws it in tan (its text colour is charcoal)
++	color_t hc = ui_style == UI_STYLE_CUSTOM_TAN ? RGB565(201, 191, 159) : CU_TAN;
 +	int w = gfx_width(), rowh = f->h + 2, n = 0;
 +	static char who[40], mid[24], age[16], up[40];
 +	sbuf_t b;
@@ -702,9 +704,9 @@ index 0000000..9694fbf
 +			cu_age(aged, sizeof aged, s->now_ms - r->ms, true);
 +			// the age gives up its "AGO" before it runs into the talkgroup
 +			const char *shown = col2 + cu_tw(f, mid) + 8 + cu_tw(f, aged) <= ax ? aged : age;
-+			cu_text(f, ax, cy, shown, CU_TAN, CU_RIGHT, w / 3);
-+			cu_text(f, 6, cy, up, CU_TAN, CU_LEFT, col2 - 10);
-+			cu_text(f, col2, cy, mid, CU_TAN, CU_LEFT, ax - col2 - cu_tw(f, shown) - 6);
++			cu_text(f, ax, cy, shown, hc, CU_RIGHT, w / 3);
++			cu_text(f, 6, cy, up, hc, CU_LEFT, col2 - 10);
++			cu_text(f, col2, cy, mid, hc, CU_LEFT, ax - col2 - cu_tw(f, shown) - 6);
 +			n++;
 +		}
 +		return;
@@ -717,8 +719,8 @@ index 0000000..9694fbf
 +			cu_upper(up, sizeof up, r->caller);
 +			cu_age(age, sizeof age, s->now_ms - r->ms, true);
 +			int cy = y + rowh / 2;
-+			cu_text(f, w - 6, cy, age, CU_TAN, CU_RIGHT, w / 3);
-+			cu_text(f, 6, cy, up, CU_TAN, CU_LEFT, w - 12 - cu_tw(f, age) - 8);
++			cu_text(f, w - 6, cy, age, hc, CU_RIGHT, w / 3);
++			cu_text(f, 6, cy, up, hc, CU_LEFT, w - 12 - cu_tw(f, age) - 8);
 +		}
 +	}
 +#endif
