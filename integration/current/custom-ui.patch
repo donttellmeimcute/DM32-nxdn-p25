@@ -13,10 +13,10 @@ index a15bbc2..97e1ab9 100644
  	uint8_t home_name_first;	// 1: emphasize the memory channel name in Pink Home
 diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
 new file mode 100644
-index 0000000..3b97964
+index 0000000..41c827f
 --- /dev/null
 +++ b/core/ui/custom_ui.inc
-@@ -0,0 +1,968 @@
+@@ -0,0 +1,970 @@
 +// SPDX-License-Identifier: MIT
 +// Copyright (c) 2026 The RadioFoundry Authors
 +// Copyright (c) 2026 Custom UI author (changes)
@@ -197,7 +197,7 @@ index 0000000..3b97964
 +// Width of s in the face a firmware font stands for (the shrink in cu_text is not counted)
 +static int cu_tw(const font_t *f, const char *s)
 +{
-+	char t[CU_ALT_MAX];
++	static char t[CU_ALT_MAX];	// not on the stack: the UI task's is tight (stack_check), and only it draws
 +	bool more;
 +	if (strchr(s, TEXT_ALT_OPEN[0])) {
 +		gfx_text_alt(s, 0, t, sizeof t, &more);
@@ -246,7 +246,7 @@ index 0000000..3b97964
 +// edge. Shrunk through the faces, then cut with dots, to fit max_w. Returns the width drawn
 +static int cu_text_px(int px, int x, int cy, const char *s, color_t c, int align, int max_w)
 +{
-+	char alt[CU_ALT_MAX], fit[64];
++	static char alt[CU_ALT_MAX], fit[64];
 +	const cu_sface_t *fc = NULL;
 +	const char *shown = s;
 +	// Each face from the requested one down: the text's alternates (shorter wordings) first, then a smaller face
@@ -453,7 +453,7 @@ index 0000000..3b97964
 +	int y = h - CU_BAR_H - CU_STRIP_Y;
 +	int cy = y + CU_BAR_H / 2;
 +	if (s->toast != NULL) {
-+		char up[64];
++		static char up[64];
 +		cu_upper(up, sizeof up, s->toast);
 +		cu_bubble(CU_STRIP_X_PAD, y, w - 2 * CU_STRIP_X_PAD, CU_BAR_H, 9, CU_TAN);
 +		cu_text(ui_layout.small, w / 2, cy, up, CU_INK, CU_CENTER, w - 2 * 14);
@@ -511,7 +511,7 @@ index 0000000..3b97964
 +	}
 +
 +	int tx0 = tgx + tw + 8, tw_max = x0 + bw - 8 - tx0;
-+	char buf[64], up[64];
++	static char buf[64], up[64];
 +	sbuf_t b;
 +	cu_text(L->tiny, tx0 + tw_max / 2, y + 10, p->vfo ? "VFO" : p->zone, CU_TAN, CU_CENTER, tw_max);
 +	// Name (a VFO shows its frequency, or the digits being typed)
@@ -625,7 +625,7 @@ index 0000000..3b97964
 +{
 +	const font_t *f = ui_layout.small;
 +	int w = gfx_width(), rowh = f->h + 2, n = 0;
-+	char who[40], mid[24], age[16], up[40];
++	static char who[40], mid[24], age[16], up[40];
 +	sbuf_t b;
 +	if (v->ch.mode == RADIO_MODE_DMR) {
 +		for (uint8_t i = 0; i < ui_recent_count() && n < rows; i++) {
@@ -649,7 +649,7 @@ index 0000000..3b97964
 +			int cy = y + n * rowh + rowh / 2;
 +			int col2 = w * 5 / 12;
 +			int ax = w - 6;
-+			char aged[20];
++			static char aged[20];
 +			cu_age(age, sizeof age, s->now_ms - r->ms, false);
 +			cu_age(aged, sizeof aged, s->now_ms - r->ms, true);
 +			// the age gives up its "AGO" before it runs into the talkgroup
@@ -719,8 +719,9 @@ index 0000000..3b97964
 +	bool tx = v->state == RS_TX, receiving = v->state == RS_RX;
 +	bool data = tx && (v->tx_auto || v->aprs_tx);
 +	bool analog = v->ch.mode == RADIO_MODE_FM;
-+	char buf[64], l1[48], l2[48], up[64], caller[CODEPLUG_NAME_LEN + 12];
-+	char call[24] = "", rest[24] = "";
++	static char buf[64], l1[48], l2[48], up[64], caller[CODEPLUG_NAME_LEN + 12];
++	static char call[24], rest[24];
++	call[0] = rest[0] = 0;
 +	sbuf_t b;
 +	bool rx = false;
 +	l1[0] = l2[0] = 0;
@@ -748,7 +749,7 @@ index 0000000..3b97964
 +#endif
 +#if CONFIG_UI_KAWAII && (CONFIG_P25 || CONFIG_NXDN || CONFIG_YSF || CONFIG_M17 || CONFIG_DSTAR)
 +	if (classic_air_index(v) >= 0) {
-+		char detail[48];
++		static char detail[48];
 +		rx = classic_air_caller(v, caller, sizeof caller);
 +		classic_air_fields(v, rx, tx, l1, sizeof l1, detail, sizeof detail);
 +		str_copy(l2, sizeof l2, detail);
@@ -796,7 +797,7 @@ index 0000000..3b97964
 +	cu_upper(up, sizeof up, buf);
 +
 +	uint32_t hz = tx ? radio_tx_frequency(v) : v->ch.rx_hz;
-+	char fl[40];
++	static char fl[40];
 +	sb_init(&b, fl, sizeof fl);
 +	if (!analog) {
 +		sb_str(&b, l2);
@@ -818,7 +819,7 @@ index 0000000..3b97964
 +	} else if (rx && call[0]) {
 +		// A call: the caller large, then who, then the talkgroup
 +		cu_text_px(44, cx, my + 50, call, CU_GREEN, CU_CENTER, inner);
-+		char who[48];
++		static char who[48];
 +		sbuf_t wb;
 +		sb_init(&wb, who, sizeof who);
 +#if CONFIG_DMR
@@ -897,7 +898,7 @@ index 0000000..3b97964
 +		color_t vfg = focus ? CU_INK : (it.flags & UI_ITEM_TEMP) ? CU_AMBER : CU_DIM;
 +		cu_bubble(CU_STRIP_X_PAD, y, w - 2 * CU_STRIP_X_PAD, rowh, 11, bg);
 +
-+		char label[56], val[48], text[64];
++		static char label[56], val[48], text[64];
 +		sbuf_t b;
 +		sb_init(&b, text, sizeof text);
 +		if (it.num) {
@@ -923,7 +924,8 @@ index 0000000..3b97964
 +	}
 +
 +	const char *title = l->name != NULL ? l->name : l->prefix;
-+	char tt[40] = "";
++	static char tt[40];
++	tt[0] = 0;
 +	if (title != NULL)
 +		cu_upper(tt, sizeof tt, title);
 +	cu_bar(s, "OK", tt, "BACK");
