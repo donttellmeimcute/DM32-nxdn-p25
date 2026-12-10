@@ -21,7 +21,7 @@ index fef0a1f..96adba3 100644
  
  static int8_t volume(void)
 diff --git a/core/settings/settings.h b/core/settings/settings.h
-index a15bbc2..2c6b4fc 100644
+index a15bbc2..ede2422 100644
 --- a/core/settings/settings.h
 +++ b/core/settings/settings.h
 @@ -251,7 +251,7 @@ typedef struct {
@@ -29,16 +29,16 @@ index a15bbc2..2c6b4fc 100644
  	uint8_t vfo_nxdn_key[2];
  	uint8_t vfo_dmr_kid[2];
 -	uint8_t classic_style;	// 0: Pink, 1: RadioFoundry, 2: Centered Home, 3: Factory Classic
-+	uint8_t classic_style;	// 0: Pink, 1: RadioFoundry, 2: Centered Home, 3: Factory Classic, 4: Custom, 5: Custom Tan, 6: Custom Olive, 7: Custom Navy, 8: Custom Dark
++	uint8_t classic_style;	// 0: Pink, 1: RadioFoundry, 2: Centered Home, 3: Factory Classic, 4: Custom, 5: Custom Tan, 6: Custom Olive, 7: Custom Navy, 8: Custom Dark, 9-11: Purple, Blue, Gray
  	// 0: default; 1..20: legacy 25 ms units. The adaptive setting has its own stored value.
  	uint8_t zone_scan_dwell_25ms;	// was reserved_vfo
  	uint8_t home_name_first;	// 1: emphasize the memory channel name in Pink Home
 diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
 new file mode 100644
-index 0000000..33906ba
+index 0000000..1740563
 --- /dev/null
 +++ b/core/ui/custom_ui.inc
-@@ -0,0 +1,1050 @@
+@@ -0,0 +1,1073 @@
 +// SPDX-License-Identifier: MIT
 +// Copyright (c) 2026 The RadioFoundry Authors
 +// Copyright (c) 2026 Custom UI author (changes)
@@ -123,6 +123,29 @@ index 0000000..33906ba
 +		cu_p.edit = RGB565(250, 215, 90);	// told apart from the amber selection
 +		cu_p.dim = RGB565(154, 154, 152);
 +		cu_p.line = RGB565(100, 100, 98);
++		break;
++	case UI_STYLE_CUSTOM_PURPLE:	// dark purple bubbles, pink text and selection
++		cu_p.box = RGB565(58, 31, 92);
++		cu_p.tan = RGB565(255, 158, 203);
++		cu_p.ink = RGB565(42, 18, 69);
++		cu_p.dim = RGB565(182, 120, 160);
++		cu_p.line = RGB565(120, 84, 130);
++		goto text_colour;
++	case UI_STYLE_CUSTOM_BLUE:	// navy bubbles, light blue text and selection
++		cu_p.box = RGB565(27, 42, 92);
++		cu_p.tan = RGB565(159, 211, 255);
++		cu_p.ink = RGB565(16, 32, 74);
++		cu_p.dim = RGB565(111, 143, 192);
++		cu_p.line = RGB565(80, 104, 150);
++		goto text_colour;
++	case UI_STYLE_CUSTOM_GRAY:	// medium gray bubbles, yellow text and selection
++		cu_p.box = RGB565(104, 104, 104);
++		cu_p.tan = RGB565(255, 225, 77);
++		cu_p.ink = RGB565(38, 38, 38);
++		cu_p.dim = RGB565(170, 166, 140);
++		cu_p.line = RGB565(150, 148, 120);
++	text_colour:	// the selection, the black-screen text and the tags follow the text colour
++		cu_p.sel = cu_p.heard = cu_p.tag_line = cu_p.tag_ink = cu_p.tan;
 +		break;
 +	default:
 +		break;
@@ -2864,21 +2887,23 @@ index dcfab9a..7c74eec 100644
          sb_str(&b, "T");
          if (ch.tx_tone.type == TONE_NONE) sb_chr(&b, '-'); else sb_tone(&b, &ch.tx_tone);
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index ecf36cc..b0c2313 100644
+index ecf36cc..877c7b6 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
-@@ -9058,9 +9058,12 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
+@@ -9058,9 +9058,14 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
  };
  #if CONFIG_UI_COLOR
  #if CONFIG_UI_KAWAII
 -static const int16_t v_style[] = { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY };
-+static const int16_t v_style[] = { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY, UI_STYLE_CUSTOM, UI_STYLE_CUSTOM_TAN, UI_STYLE_CUSTOM_OLIVE, UI_STYLE_CUSTOM_NAVY, UI_STYLE_CUSTOM_DARK };
++static const int16_t v_style[] = { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY, UI_STYLE_CUSTOM, UI_STYLE_CUSTOM_TAN, UI_STYLE_CUSTOM_OLIVE, UI_STYLE_CUSTOM_NAVY, UI_STYLE_CUSTOM_DARK,
++	UI_STYLE_CUSTOM_PURPLE, UI_STYLE_CUSTOM_BLUE, UI_STYLE_CUSTOM_GRAY };
  static const tr_id_t n_style[] = { TRN(SET_VALUE_ACCENT_PINK, "Pink"), TRX(SET_VALUE_STYLE_CLASSIC, "RadioFoundry"),
 -	TRN(SET_VALUE_STYLE_CENTERED, "Centered Home"), TRX(SET_VALUE_STYLE_FACTORY, "Factory Classic") };
 +	TRN(SET_VALUE_STYLE_CENTERED, "Centered Home"), TRX(SET_VALUE_STYLE_FACTORY, "Factory Classic"),
 +	TRX(SET_VALUE_STYLE_CUSTOM, "Custom"), TRX(SET_VALUE_STYLE_CUSTOM_TAN, "Custom Tan"),
 +	TRX(SET_VALUE_STYLE_CUSTOM_OLIVE, "Custom Olive"), TRX(SET_VALUE_STYLE_CUSTOM_NAVY, "Custom Navy"),
-+	TRX(SET_VALUE_STYLE_CUSTOM_DARK, "Custom Dark") };
++	TRX(SET_VALUE_STYLE_CUSTOM_DARK, "Custom Dark"), TRX(SET_VALUE_STYLE_CUSTOM_PURPLE, "Custom Purple"),
++	TRX(SET_VALUE_STYLE_CUSTOM_BLUE, "Custom Blue"), TRX(SET_VALUE_STYLE_CUSTOM_GRAY, "Custom Gray") };
  #endif
  static const int16_t v_theme[] = { UI_THEME_DARK, UI_THEME_LIGHT, UI_THEME_HIGH_CONTRAST, UI_THEME_NIGHT,
  	UI_THEME_BLACK_ORANGE };
@@ -2965,15 +2990,16 @@ index 9c0a4a1..ba3e651 100644
 +
 +#include "custom_ui.inc"
 diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
-index 297c362..78d8e0d 100644
+index 297c362..8d62df4 100644
 --- a/core/ui/ui_svc.h
 +++ b/core/ui/ui_svc.h
-@@ -517,7 +517,7 @@ typedef enum {
+@@ -517,7 +517,8 @@ typedef enum {
  } ui_setting_t;
  
  // UI_SET_CLASSIC_STYLE values. Keep the stored values for Pink and RadioFoundry.
 -enum { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY, UI_STYLE_COUNT };
-+enum { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY, UI_STYLE_CUSTOM, UI_STYLE_CUSTOM_TAN, UI_STYLE_CUSTOM_OLIVE, UI_STYLE_CUSTOM_NAVY, UI_STYLE_CUSTOM_DARK, UI_STYLE_COUNT };
++enum { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY, UI_STYLE_CUSTOM, UI_STYLE_CUSTOM_TAN, UI_STYLE_CUSTOM_OLIVE, UI_STYLE_CUSTOM_NAVY, UI_STYLE_CUSTOM_DARK, UI_STYLE_CUSTOM_PURPLE, UI_STYLE_CUSTOM_BLUE, UI_STYLE_CUSTOM_GRAY,
++	UI_STYLE_COUNT };
  
  // UI_SET_ACCENT values: the theme's own highlight (blue), or one of seven. Color displays only
  enum {
@@ -3041,7 +3067,7 @@ index 4954d71..863ea50 100644
  		printf("batteryTest: %d failures\n", failures);
  		return 1;
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 67d22f5..b2a26ef 100644
+index 67d22f5..c7457d7 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
 @@ -11,6 +11,7 @@
@@ -3089,8 +3115,8 @@ index 67d22f5..b2a26ef 100644
 +{
 +    static const char *const sizes[] = { "240x320", "240x320i10x5" };
 +    const char *shots = getenv("CUSTOM_UI_SHOTS");
-+    static const char *const tags[] = { "", "tan-", "olive-", "navy-", "dark-" };
-+    for (unsigned n = 0; n < 5 * (sizeof sizes / sizeof sizes[0]); n++) {
++    static const char *const tags[] = { "", "tan-", "olive-", "navy-", "dark-", "purple-", "blue-", "gray-" };
++    for (unsigned n = 0; n < 8 * (sizeof sizes / sizeof sizes[0]); n++) {
 +        unsigned g = n % 2, sty = UI_STYLE_CUSTOM + n / 2;
 +        char err[240] = "", issues[1][160], cmd[256];
 +        sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
