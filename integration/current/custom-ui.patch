@@ -1,3 +1,25 @@
+diff --git a/boards/dm32/power_dm32.c b/boards/dm32/power_dm32.c
+index fef0a1f..96adba3 100644
+--- a/boards/dm32/power_dm32.c
++++ b/boards/dm32/power_dm32.c
+@@ -12,8 +12,6 @@
+ // 2S Li-ion: raw / 8.32 = volts x 10. The port's raw / 8.2 read 8.21 V where a meter on the pack read 8.09 V (radio
+ // on vs. off, about 30 mV of load), so 8.32 (hardware-dm32.md 3.7). 6.4 V is where the old port warned
+ #define BAT_RAW_PER_10V		832u		// ADC counts per 10 V
+-#define BAT_FULL_MV		8200u
+-#define BAT_EMPTY_MV		6400u
+ #define SWITCH_SAMPLES		3
+ 
+ static battery_avg_t bat;
+@@ -45,7 +43,7 @@ static uint16_t battery_mv(void)
+ 
+ static uint8_t battery_pct(void)
+ {
+-	return battery_linear_pct(battery_mv(), BAT_EMPTY_MV, BAT_FULL_MV);
++	return battery_liion_pct(battery_mv(), 2);	// 2S pack: full at 8.4 V, empty at 6.4 V
+ }
+ 
+ static int8_t volume(void)
 diff --git a/core/settings/settings.h b/core/settings/settings.h
 index a15bbc2..97e1ab9 100644
 --- a/core/settings/settings.h
@@ -13,7 +35,7 @@ index a15bbc2..97e1ab9 100644
  	uint8_t home_name_first;	// 1: emphasize the memory channel name in Pink Home
 diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
 new file mode 100644
-index 0000000..ab279f0
+index 0000000..70b3725
 --- /dev/null
 +++ b/core/ui/custom_ui.inc
 @@ -0,0 +1,993 @@
@@ -562,7 +584,7 @@ index 0000000..ab279f0
 +	cu_strip(v, s, v->state, NULL);
 +	cu_dual_pane(v, s, 0, top, ph);
 +	cu_dual_pane(v, s, 1, top + ph + CU_GAP, ph);
-+	cu_bar(s, "MENU", "*QUICK", "A/B");
++	cu_bar(s, "MENU", "*QUICK", "MODE");
 +	ui_draw_banner(s);
 +	return true;
 +}
@@ -825,7 +847,7 @@ index 0000000..ab279f0
 +	sb_freq(&b, hz);
 +	sb_str(&b, " mHz");
 +
-+	int sq_y = my + mh - 22;
++	int sq_y = my + mh - 16;
 +	if (tx && !data) {
 +		cu_text_px(40, cx, my + 48, cu_tx_word(v), CU_RED, CU_CENTER, inner);
 +		cu_text(L->small, cx, my + 88, l1, CU_TAN, CU_CENTER, inner);
@@ -874,7 +896,7 @@ index 0000000..ab279f0
 +			 receiving ? cu_rssi_segments(v->rssi_dbm, true) : 0, CU_GREEN, CU_DIM);
 +	}
 +	cu_heard(v, s, heard_y, heard_rows);
-+	cu_bar(s, "MENU", "", "A/B");
++	cu_bar(s, "MENU", "", "MODE");
 +	ui_draw_banner(s);
 +	return true;
 +}
@@ -2311,8 +2333,308 @@ index 0000000..5be8054
 +	{ 44, 31, 10, 0x5a, saira_44_g, saira_44_bits }, // cap height 31
 +};
 +#define CU_SAIRA_COUNT (int)(sizeof cu_saira / sizeof cu_saira[0])
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 54e80df..9823c9e 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -502,6 +502,26 @@ msgctxt "WHY_VOX_NOT_ON_RADIO_YET"
+ msgid "VOX: not on this radio yet"
+ msgstr "VOX: aún no en esta radio"
+ 
++#: core/ui/ui_app.c
++msgctxt "QUICK_TOAST_VFO_AUTO_MODE"
++msgid "VFO: automatic mode"
++msgstr "VFO: modo automático"
++
++#: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_screens.c
++msgctxt "DENY_WHY_RX_ONLY"
++msgid "This channel is RX only"
++msgstr "Este canal es solo RX"
++
++#: core/ui/ui_app.c
++msgctxt "QUICK_WHY_FM_ONLY_BROADCAST"
++msgid "FM only in the broadcast band"
++msgstr "Solo FM en banda comercial"
++
++#: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_screens.c
++msgctxt "WHY_AIR_BAND_RX_ONLY"
++msgid "Air band: receive only"
++msgstr "Banda aérea: solo RX"
++
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_BANDWIDTH_25_KHZ"
+ msgid "Bandwidth 25 kHz"
+@@ -517,31 +537,11 @@ msgctxt "QUICK_TOAST_TONE_KEYS"
+ msgid "Up/Dn tone  # TX/RX"
+ msgstr "Arr/Ab tono  # TX/RX"
+ 
+-#: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_screens.c
+-msgctxt "DENY_WHY_RX_ONLY"
+-msgid "This channel is RX only"
+-msgstr "Este canal es solo RX"
+-
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_KEY_EDIT"
+ msgid "# type  0-9 ID  * key"
+ msgstr "# tipo  0-9 ID  * clave"
+ 
+-#: core/ui/ui_app.c
+-msgctxt "QUICK_TOAST_VFO_AUTO_MODE"
+-msgid "VFO: automatic mode"
+-msgstr "VFO: modo automático"
+-
+-#: core/ui/ui_app.c
+-msgctxt "QUICK_WHY_FM_ONLY_BROADCAST"
+-msgid "FM only in the broadcast band"
+-msgstr "Solo FM en banda comercial"
+-
+-#: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_screens.c
+-msgctxt "WHY_AIR_BAND_RX_ONLY"
+-msgid "Air band: receive only"
+-msgstr "Banda aérea: solo RX"
+-
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_TRUNK_ALL"
+ msgid "Trunk: every group"
+@@ -727,6 +727,11 @@ msgctxt "TALK_WHY_DMR_CHANNELS_ONLY"
+ msgid "Talk target: DMR channels only"
+ msgstr "Destino: solo canales DMR"
+ 
++#: core/ui/ui_app.c
++msgctxt "HOME_TOAST_MODE_VFO_ONLY"
++msgid "Mode is set by the channel"
++msgstr ""
++
+ #: core/ui/ui_app.c
+ msgctxt "DMR_REPLAY_OFF"
+ msgid "Enable Record calls first"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index eeee819..ece348e 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -502,6 +502,26 @@ msgctxt "WHY_VOX_NOT_ON_RADIO_YET"
+ msgid "VOX: not on this radio yet"
+ msgstr "VOX : non disponible"
+ 
++#: core/ui/ui_app.c
++msgctxt "QUICK_TOAST_VFO_AUTO_MODE"
++msgid "VFO: automatic mode"
++msgstr ""
++
++#: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_screens.c
++msgctxt "DENY_WHY_RX_ONLY"
++msgid "This channel is RX only"
++msgstr "Canal en RX seule"
++
++#: core/ui/ui_app.c
++msgctxt "QUICK_WHY_FM_ONLY_BROADCAST"
++msgid "FM only in the broadcast band"
++msgstr "FM seule (Radio FM)"
++
++#: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_screens.c
++msgctxt "WHY_AIR_BAND_RX_ONLY"
++msgid "Air band: receive only"
++msgstr "Bande Air: RX seule"
++
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_BANDWIDTH_25_KHZ"
+ msgid "Bandwidth 25 kHz"
+@@ -517,31 +537,11 @@ msgctxt "QUICK_TOAST_TONE_KEYS"
+ msgid "Up/Dn tone  # TX/RX"
+ msgstr "Haut/Bas ton  # TX/RX"
+ 
+-#: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_screens.c
+-msgctxt "DENY_WHY_RX_ONLY"
+-msgid "This channel is RX only"
+-msgstr "Canal en RX seule"
+-
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_KEY_EDIT"
+ msgid "# type  0-9 ID  * key"
+ msgstr ""
+ 
+-#: core/ui/ui_app.c
+-msgctxt "QUICK_TOAST_VFO_AUTO_MODE"
+-msgid "VFO: automatic mode"
+-msgstr ""
+-
+-#: core/ui/ui_app.c
+-msgctxt "QUICK_WHY_FM_ONLY_BROADCAST"
+-msgid "FM only in the broadcast band"
+-msgstr "FM seule (Radio FM)"
+-
+-#: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_screens.c
+-msgctxt "WHY_AIR_BAND_RX_ONLY"
+-msgid "Air band: receive only"
+-msgstr "Bande Air: RX seule"
+-
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_TRUNK_ALL"
+ msgid "Trunk: every group"
+@@ -727,6 +727,11 @@ msgctxt "TALK_WHY_DMR_CHANNELS_ONLY"
+ msgid "Talk target: DMR channels only"
+ msgstr "Cible : DMR seul"
+ 
++#: core/ui/ui_app.c
++msgctxt "HOME_TOAST_MODE_VFO_ONLY"
++msgid "Mode is set by the channel"
++msgstr ""
++
+ #: core/ui/ui_app.c
+ msgctxt "DMR_REPLAY_OFF"
+ msgid "Enable Record calls first"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 1234aa4..c3f085c 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -502,6 +502,26 @@ msgctxt "WHY_VOX_NOT_ON_RADIO_YET"
+ msgid "VOX: not on this radio yet"
+ msgstr "VOX: non ancora su questa radio"
+ 
++#: core/ui/ui_app.c
++msgctxt "QUICK_TOAST_VFO_AUTO_MODE"
++msgid "VFO: automatic mode"
++msgstr ""
++
++#: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_screens.c
++msgctxt "DENY_WHY_RX_ONLY"
++msgid "This channel is RX only"
++msgstr "Questo canale è solo RX"
++
++#: core/ui/ui_app.c
++msgctxt "QUICK_WHY_FM_ONLY_BROADCAST"
++msgid "FM only in the broadcast band"
++msgstr "Solo FM in banda broadcast"
++
++#: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_screens.c
++msgctxt "WHY_AIR_BAND_RX_ONLY"
++msgid "Air band: receive only"
++msgstr "Banda aerea: solo ricezione"
++
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_BANDWIDTH_25_KHZ"
+ msgid "Bandwidth 25 kHz"
+@@ -517,31 +537,11 @@ msgctxt "QUICK_TOAST_TONE_KEYS"
+ msgid "Up/Dn tone  # TX/RX"
+ msgstr "Su/Giù tono  # TX/RX"
+ 
+-#: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_screens.c
+-msgctxt "DENY_WHY_RX_ONLY"
+-msgid "This channel is RX only"
+-msgstr "Questo canale è solo RX"
+-
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_KEY_EDIT"
+ msgid "# type  0-9 ID  * key"
+ msgstr ""
+ 
+-#: core/ui/ui_app.c
+-msgctxt "QUICK_TOAST_VFO_AUTO_MODE"
+-msgid "VFO: automatic mode"
+-msgstr ""
+-
+-#: core/ui/ui_app.c
+-msgctxt "QUICK_WHY_FM_ONLY_BROADCAST"
+-msgid "FM only in the broadcast band"
+-msgstr "Solo FM in banda broadcast"
+-
+-#: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_screens.c
+-msgctxt "WHY_AIR_BAND_RX_ONLY"
+-msgid "Air band: receive only"
+-msgstr "Banda aerea: solo ricezione"
+-
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_TRUNK_ALL"
+ msgid "Trunk: every group"
+@@ -727,6 +727,11 @@ msgctxt "TALK_WHY_DMR_CHANNELS_ONLY"
+ msgid "Talk target: DMR channels only"
+ msgstr "Destinaz.: solo canali DMR"
+ 
++#: core/ui/ui_app.c
++msgctxt "HOME_TOAST_MODE_VFO_ONLY"
++msgid "Mode is set by the channel"
++msgstr ""
++
+ #: core/ui/ui_app.c
+ msgctxt "DMR_REPLAY_OFF"
+ msgid "Enable Record calls first"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 65b4dd2..22885b2 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -504,6 +504,26 @@ msgctxt "WHY_VOX_NOT_ON_RADIO_YET"
+ msgid "VOX: not on this radio yet"
+ msgstr "VOX：本机尚未支持"
+ 
++#: core/ui/ui_app.c
++msgctxt "QUICK_TOAST_VFO_AUTO_MODE"
++msgid "VFO: automatic mode"
++msgstr ""
++
++#: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_screens.c
++msgctxt "DENY_WHY_RX_ONLY"
++msgid "This channel is RX only"
++msgstr "本信道仅接收"
++
++#: core/ui/ui_app.c
++msgctxt "QUICK_WHY_FM_ONLY_BROADCAST"
++msgid "FM only in the broadcast band"
++msgstr "广播波段仅 FM"
++
++#: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_screens.c
++msgctxt "WHY_AIR_BAND_RX_ONLY"
++msgid "Air band: receive only"
++msgstr "航空波段：仅接收"
++
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_BANDWIDTH_25_KHZ"
+ msgid "Bandwidth 25 kHz"
+@@ -519,31 +539,11 @@ msgctxt "QUICK_TOAST_TONE_KEYS"
+ msgid "Up/Dn tone  # TX/RX"
+ msgstr "上下键选亚音  # 收发"
+ 
+-#: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_screens.c
+-msgctxt "DENY_WHY_RX_ONLY"
+-msgid "This channel is RX only"
+-msgstr "本信道仅接收"
+-
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_KEY_EDIT"
+ msgid "# type  0-9 ID  * key"
+ msgstr ""
+ 
+-#: core/ui/ui_app.c
+-msgctxt "QUICK_TOAST_VFO_AUTO_MODE"
+-msgid "VFO: automatic mode"
+-msgstr ""
+-
+-#: core/ui/ui_app.c
+-msgctxt "QUICK_WHY_FM_ONLY_BROADCAST"
+-msgid "FM only in the broadcast band"
+-msgstr "广播波段仅 FM"
+-
+-#: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_screens.c
+-msgctxt "WHY_AIR_BAND_RX_ONLY"
+-msgid "Air band: receive only"
+-msgstr "航空波段：仅接收"
+-
+ #: core/ui/ui_app.c
+ msgctxt "QUICK_TOAST_TRUNK_ALL"
+ msgid "Trunk: every group"
+@@ -729,6 +729,11 @@ msgctxt "TALK_WHY_DMR_CHANNELS_ONLY"
+ msgid "Talk target: DMR channels only"
+ msgstr "通话目标：仅 DMR 信道"
+ 
++#: core/ui/ui_app.c
++msgctxt "HOME_TOAST_MODE_VFO_ONLY"
++msgid "Mode is set by the channel"
++msgstr ""
++
+ #: core/ui/ui_app.c
+ msgctxt "DMR_REPLAY_OFF"
+ msgid "Enable Record calls first"
 diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
-index b74d90a..073506d 100644
+index b74d90a..94f94ac 100644
 --- a/core/ui/ui_app.c
 +++ b/core/ui/ui_app.c
 @@ -1331,6 +1331,8 @@ bool ui_home_key(const input_event_t *ev)
@@ -2323,6 +2645,153 @@ index b74d90a..073506d 100644
 +			ui_dual_ab_key();	// Custom style: BACK on Home is the A/B key (a toast when the watch is off)
  		} else if (ui_st.dual.on) {
  			ui_dual_back();
+ #endif
+@@ -1944,6 +1946,65 @@ static void quick_unavailable(uint8_t kind)
+ 	}
+ }
+ 
++// The VFO's next mode (the Quick tile, and SK2 in the Custom style); `break` below is `return`
++static __attribute__((noinline)) void vfo_mode_next(void)
++{
++	bool air_band = radio_am_capable() && radio_am_band(view->ch.rx_hz);
++	bool low_fm = board_nfm_rx_only(view->ch.rx_hz);
++	if (air_band || low_fm || view->bcast) {
++		if (view->vfo_am) {
++			ui_svc_vfo_mode(RADIO_MODE_FM, VFO_VARIANT_DEFAULT);
++			ui_toast(TR(QUICK_TOAST_VFO_AUTO_MODE, "VFO: automatic mode"));
++		} else if (low_fm) {
++			ui_toast(TR(DENY_WHY_RX_ONLY, "This channel is RX only"));
++		} else {
++			ui_toast(view->bcast ? TR(QUICK_WHY_FM_ONLY_BROADCAST, "FM only in the broadcast band") :
++				TR(WHY_AIR_BAND_RX_ONLY, "Air band: receive only"));
++		}
++		return;
++	}
++	static const struct { uint8_t mode, variant; uint32_t feature; } modes[] = {
++#if CONFIG_AM_RX
++		{ RADIO_MODE_FM, VFO_VARIANT_AM, 0 },
++#endif
++		{ RADIO_MODE_FM, 0, 0 }, { RADIO_MODE_DMR, 0, 0 }, { RADIO_MODE_P25, 0, UI_FEAT_P25 },
++		{ RADIO_MODE_NXDN, VFO_VARIANT_FIRST, UI_FEAT_NXDN },
++		{ RADIO_MODE_NXDN, VFO_VARIANT_SECOND, UI_FEAT_NXDN },
++		{ RADIO_MODE_YSF, VFO_VARIANT_DEFAULT, UI_FEAT_YSF },
++#if CONFIG_M17
++		{ RADIO_MODE_M17, 0, UI_FEAT_M17 },
++#endif
++#if CONFIG_DSTAR
++		{ RADIO_MODE_DSTAR, 0, UI_FEAT_DSTAR },
++#endif
++#if CONFIG_MONITOR_SCAN
++		{ RADIO_MODE_AUTO, 0, 0 },
++#endif
++	};
++	uint32_t features = ui_svc_features();
++	unsigned count = sizeof modes / sizeof modes[0];
++	unsigned current = CONFIG_AM_RX ? 1 : 0;	// plain FM if the current mode is absent
++	uint8_t variant = ui_vfo_variant(view);
++	for (unsigned i = 0; i < count; i++)
++		if (modes[i].mode == view->ch.mode && modes[i].variant == variant)
++			current = i;
++	for (unsigned step = 1; step < count; step++) {
++		unsigned i = (current + step) % count;
++		if ((modes[i].feature == 0 || (features & modes[i].feature)) &&
++		    (modes[i].mode != RADIO_MODE_DMR || CONFIG_VFO_DMR) &&
++		    (modes[i].variant != VFO_VARIANT_AM || radio_am_vfo_allowed(view->ch.rx_hz)) &&
++		    ui_svc_vfo_mode(modes[i].mode, modes[i].variant)) {
++			static char msg[18];
++			sbuf_t b;
++			sb_init(&b, msg, sizeof msg);
++			sb_str(&b, "VFO: ");
++			sb_str(&b, ui_vfo_mode_name(modes[i].mode, modes[i].variant));
++			ui_toast(msg);
++			return;
++		}
++	}
++}
++
+ static void quick_activate(int tile)
+ {
+ 	char label[20], value[12];
+@@ -1998,63 +2059,9 @@ static void quick_activate(int tile)
+ 		ui_toast(TR(QUICK_TOAST_KEY_EDIT, "# type  0-9 ID  * key"));
+ 		break;
+ #endif
+-	case QT_MODE: {
+-		bool air_band = radio_am_capable() && radio_am_band(view->ch.rx_hz);
+-		bool low_fm = board_nfm_rx_only(view->ch.rx_hz);
+-		if (air_band || low_fm || view->bcast) {
+-			if (view->vfo_am) {
+-				ui_svc_vfo_mode(RADIO_MODE_FM, VFO_VARIANT_DEFAULT);
+-				ui_toast(TR(QUICK_TOAST_VFO_AUTO_MODE, "VFO: automatic mode"));
+-			} else if (low_fm) {
+-				ui_toast(TR(DENY_WHY_RX_ONLY, "This channel is RX only"));
+-			} else {
+-				ui_toast(view->bcast ? TR(QUICK_WHY_FM_ONLY_BROADCAST, "FM only in the broadcast band") :
+-					TR(WHY_AIR_BAND_RX_ONLY, "Air band: receive only"));
+-			}
+-			break;
+-		}
+-		static const struct { uint8_t mode, variant; uint32_t feature; } modes[] = {
+-#if CONFIG_AM_RX
+-			{ RADIO_MODE_FM, VFO_VARIANT_AM, 0 },
+-#endif
+-			{ RADIO_MODE_FM, 0, 0 }, { RADIO_MODE_DMR, 0, 0 }, { RADIO_MODE_P25, 0, UI_FEAT_P25 },
+-			{ RADIO_MODE_NXDN, VFO_VARIANT_FIRST, UI_FEAT_NXDN },
+-			{ RADIO_MODE_NXDN, VFO_VARIANT_SECOND, UI_FEAT_NXDN },
+-			{ RADIO_MODE_YSF, VFO_VARIANT_DEFAULT, UI_FEAT_YSF },
+-#if CONFIG_M17
+-			{ RADIO_MODE_M17, 0, UI_FEAT_M17 },
+-#endif
+-#if CONFIG_DSTAR
+-			{ RADIO_MODE_DSTAR, 0, UI_FEAT_DSTAR },
+-#endif
+-#if CONFIG_MONITOR_SCAN
+-			{ RADIO_MODE_AUTO, 0, 0 },
+-#endif
+-		};
+-		uint32_t features = ui_svc_features();
+-		unsigned count = sizeof modes / sizeof modes[0];
+-		unsigned current = CONFIG_AM_RX ? 1 : 0;	// plain FM if the current mode is absent
+-		uint8_t variant = ui_vfo_variant(view);
+-		for (unsigned i = 0; i < count; i++)
+-			if (modes[i].mode == view->ch.mode && modes[i].variant == variant)
+-				current = i;
+-		for (unsigned step = 1; step < count; step++) {
+-			unsigned i = (current + step) % count;
+-			if ((modes[i].feature == 0 || (features & modes[i].feature)) &&
+-			    (modes[i].mode != RADIO_MODE_DMR || CONFIG_VFO_DMR) &&
+-			    (modes[i].variant != VFO_VARIANT_AM || radio_am_vfo_allowed(view->ch.rx_hz)) &&
+-			    ui_svc_vfo_mode(modes[i].mode, modes[i].variant)) {
+-				static char msg[18];
+-				sbuf_t b;
+-				sb_init(&b, msg, sizeof msg);
+-				sb_str(&b, "VFO: ");
+-				sb_str(&b, ui_vfo_mode_name(modes[i].mode, modes[i].variant));
+-				ui_toast(msg);
+-				break;
+-			}
+-		}
++	case QT_MODE:
++		vfo_mode_next();
+ 		break;
+-	}
+ #if CONFIG_NXDN
+ 	case QT_NXDN_TRUNK: {
+ 		// Off, our group, every group: the VFO's RX frequency is then the control channel
+@@ -3034,6 +3041,14 @@ void ui_app_key(const input_event_t *ev)
+ 			ui_dual_key();
+ 			return;
+ 		case ACT_AB:
++			if (ui_svc_setting_get(UI_SET_CLASSIC_STYLE) == UI_STYLE_CUSTOM && sp == 0 && !typing) {
++				// Custom style: SK2 changes the mode (the VFO's; a stored channel has its own)
++				if (view->vfo)
++					vfo_mode_next();
++				else
++					ui_toast(TR(HOME_TOAST_MODE_VFO_ONLY, "Mode is set by the channel"));
++				return;
++			}
+ 			ui_dual_ab_key();
+ 			return;
  #endif
 diff --git a/core/ui/ui_dual.c b/core/ui/ui_dual.c
 index dcfab9a..629452d 100644
@@ -2449,6 +2918,31 @@ index 297c362..dd166c5 100644
  
  // UI_SET_ACCENT values: the theme's own highlight (blue), or one of seven. Color displays only
  enum {
+diff --git a/drivers/power/battery/battery.h b/drivers/power/battery/battery.h
+index 4741d5c..43b88f4 100644
+--- a/drivers/power/battery/battery.h
++++ b/drivers/power/battery/battery.h
+@@ -47,4 +47,20 @@ static inline uint8_t battery_linear_pct(uint32_t mv, uint32_t empty_mv, uint32_
+ 	return (uint8_t)((mv - empty_mv) * 100u / (full_mv - empty_mv));
+ }
+ 
++// A Li-ion pack of `cells` in series: the charge from the resting voltage, on the usual discharge curve (4.20 V a cell
++// is full, 3.20 V empty). The curve is steep at both ends, so a straight line between the two reads high for long
++static inline uint8_t battery_liion_pct(uint32_t mv, uint32_t cells)
++{
++	static const uint16_t cell_mv[] = { 3200, 3500, 3600, 3700, 3800, 3900, 4000, 4100, 4200 };
++	static const uint8_t pct[] = { 0, 7, 15, 30, 45, 60, 75, 88, 100 };
++	uint32_t c = mv / cells;
++	if (c <= cell_mv[0])
++		return 0;
++	for (unsigned i = 1; i < sizeof cell_mv / sizeof cell_mv[0]; i++) {
++		if (c < cell_mv[i])
++			return (uint8_t)(pct[i - 1] + (c - cell_mv[i - 1]) * (pct[i] - pct[i - 1]) / (cell_mv[i] - cell_mv[i - 1]));
++	}
++	return 100;
++}
++
+ #endif
 diff --git a/tests/host/Makefile b/tests/host/Makefile
 index 1f6e390..2839f67 100644
 --- a/tests/host/Makefile
@@ -2474,6 +2968,19 @@ index 1f6e390..2839f67 100644
  uiFlowTest: uiFlowTest.c $(UIDEPS)
  	$(CC) $(UIFLAGS) -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 -o $@ uiFlowTest.c $(UIAPP) -lz -lm
  
+diff --git a/tests/host/batteryTest.c b/tests/host/batteryTest.c
+index 4954d71..863ea50 100644
+--- a/tests/host/batteryTest.c
++++ b/tests/host/batteryTest.c
+@@ -40,6 +40,8 @@ int main(void)
+ 	CHECK(battery_linear_pct(6000, 6400, 8200) == 0 && battery_linear_pct(6400, 6400, 8200) == 0);
+ 	CHECK(battery_linear_pct(7300, 6400, 8200) == 50 && battery_linear_pct(8200, 6400, 8200) == 100);
+ 	CHECK(battery_linear_pct(9000, 6400, 8200) == 100);
++	CHECK(battery_liion_pct(8400, 2) == 100 && battery_liion_pct(8800, 2) == 100 && battery_liion_pct(6400, 2) == 0);
++	CHECK(battery_liion_pct(7400, 2) == 30 && battery_liion_pct(8200, 2) == 88);
+ 	if (failures) {
+ 		printf("batteryTest: %d failures\n", failures);
+ 		return 1;
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
 index 67d22f5..a198b4a 100644
 --- a/tests/host/uiFlowTest.c
