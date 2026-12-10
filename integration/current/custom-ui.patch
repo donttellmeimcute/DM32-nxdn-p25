@@ -13,10 +13,10 @@ index a15bbc2..97e1ab9 100644
  	uint8_t home_name_first;	// 1: emphasize the memory channel name in Pink Home
 diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
 new file mode 100644
-index 0000000..c9df0ed
+index 0000000..ab279f0
 --- /dev/null
 +++ b/core/ui/custom_ui.inc
-@@ -0,0 +1,972 @@
+@@ -0,0 +1,993 @@
 +// SPDX-License-Identifier: MIT
 +// Copyright (c) 2026 The RadioFoundry Authors
 +// Copyright (c) 2026 Custom UI author (changes)
@@ -405,10 +405,6 @@ index 0000000..c9df0ed
 +	cu_signal(rx, cy, rssi_bars(v->rssi_dbm));
 +	int room_end = rx - 6;
 +
-+	if (s->gps_status != UI_GPS_OFF && x + 16 <= room_end) {
-+		cu_pin(x, cy, s->gps_status == UI_GPS_FIX ? CU_TAN : CU_LINE);
-+		x += 18;
-+	}
 +	const char *mw = mode != NULL ? mode : mode_word(v);
 +#if CONFIG_DUAL_WATCH
 +	if (mode == NULL && s->dual.on && !v->aprs_tx) {
@@ -418,8 +414,13 @@ index 0000000..c9df0ed
 +#endif
 +	if (v->aprs_tx)
 +		mw = "FM";
-+	if (x + cu_tw(f, mw) <= room_end)
-+		x += cu_text(f, x, cy, mw, CU_TAN, CU_LEFT, room_end - x) + 6;
++	// The mode comes first and always shows (shrunk to what is left); the GPS pin and the tags take what remains
++	if (x + 8 < room_end)
++		x += cu_text(f, x, cy, mw, CU_TAN, CU_LEFT, room_end - x) + 8;
++	if (s->gps_status != UI_GPS_OFF && x + 16 <= room_end) {
++		cu_pin(x, cy, s->gps_status == UI_GPS_FIX ? CU_TAN : CU_LINE);
++		x += 18;
++	}
 +	// What the stock strip shows as icons: key lock, unread messages, digital monitor. Whatever fits, in that order
 +	char tag[8];
 +	sbuf_t tb;
@@ -513,7 +514,10 @@ index 0000000..c9df0ed
 +	int tx0 = tgx + tw + 8, tw_max = x0 + bw - 8 - tx0;
 +	static char buf[64], up[64];
 +	sbuf_t b;
-+	cu_text(L->tiny, tx0 + tw_max / 2, y + 10, p->vfo ? "VFO" : p->zone, CU_TAN, CU_CENTER, tw_max);
++	// The zone, and the channel's mode at the right of the same line
++	const char *pm = p->am ? "AM" : ui_mode_name(p->mode);
++	int mw = cu_text(L->tiny, tx0 + tw_max, y + 10, pm, main, CU_RIGHT, tw_max / 3);
++	cu_text(L->tiny, tx0 + (tw_max - mw - 8) / 2, y + 10, p->vfo ? "VFO" : p->zone, CU_TAN, CU_CENTER, tw_max - 2 * (mw + 8));
 +	// Name (a VFO shows its frequency, or the digits being typed)
 +	dual_name(s, i, buf, sizeof buf);
 +	cu_upper(up, sizeof up, buf);
@@ -538,22 +542,19 @@ index 0000000..c9df0ed
 +	uint32_t hz = tx ? radio_tx_frequency(v) : p->rx_hz;
 +	sb_init(&b, buf, sizeof buf);
 +	sb_freq(&b, hz);
-+	int fw = cu_text(L->small, tx0, y + 92, buf, CU_TAN, CU_LEFT, tw_max - CU_METER_W - 8);
++	cu_text(L->small, tx0, y + 92, buf, CU_TAN, CU_LEFT, tw_max - CU_METER_W - 8);
++	// The meter has its own place at the right and is always drawn
 +	int mx = x0 + bw - 8 - CU_METER_W;
-+	if (mx > tx0 + fw + 8) {
-+		if (tx)
-+			cu_meter(mx, y + 87, 5, CU_RED, CU_DIM);
-+		else if (rx)
-+			cu_meter(mx, y + 87, cu_rssi_segments(p->rssi_dbm, true), CU_GREEN, CU_DIM);
-+		else
-+			cu_meter(mx, y + 87, 0, CU_DIM, CU_DIM);
-+	}
++	if (tx)
++		cu_meter(mx, y + 87, 5, CU_RED, CU_DIM);
++	else if (rx)
++		cu_meter(mx, y + 87, cu_rssi_segments(p->rssi_dbm, true), CU_GREEN, CU_DIM);
++	else
++		cu_meter(mx, y + 87, 0, CU_DIM, CU_DIM);
 +}
 +
 +static __attribute__((noinline)) bool cu_home_dual(const radio_view_t *v, const ui_state_t *s)
 +{
-+	if (s->home_compact_dual)
-+		return false;
 +	int h = gfx_height();
 +	int top = CU_BODY_Y, bot = h - CU_BAR_H - CU_STRIP_Y - CU_GAP;
 +	int ph = (bot - top - CU_GAP) / 2;
@@ -722,8 +723,8 @@ index 0000000..c9df0ed
 +	bool data = tx && (v->tx_auto || v->aprs_tx);
 +	bool analog = v->ch.mode == RADIO_MODE_FM;
 +	static char buf[64], l1[48], l2[48], up[64], caller[CODEPLUG_NAME_LEN + 12];
-+	static char call[24], rest[24];
-+	call[0] = rest[0] = 0;
++	static char call[24], rest[48], loc[40];
++	call[0] = rest[0] = loc[0] = 0;
 +	sbuf_t b;
 +	bool rx = false;
 +	l1[0] = l2[0] = 0;
@@ -745,8 +746,20 @@ index 0000000..c9df0ed
 +			sb_u32(&b, v->dmr.ts, 1);
 +		sb_str(&b, " CC");
 +		sb_u32(&b, rx ? v->dmr.rx_cc : v->dmr.cc, 1);
-+		if (rx)
-+			cu_split_caller(v->dmr.call.src_name, v->dmr.call.src, call, sizeof call, rest, sizeof rest);
++		if (rx) {
++			// src_name is cut at 16 characters, which loses the city: ask for the ID database's whole text
++			static char full[49];	// DMR_IDDB_TEXT_MAX + 1
++			cu_split_caller(ui_svc_dmr_caller_text(v->dmr.call.src, full, sizeof full) ? full : v->dmr.call.src_name,
++					v->dmr.call.src, call, sizeof call, rest, sizeof rest);
++			// "NAME CITY STATE COUNTRY": the first word is the name, the rest is where they are
++			char *sp = strchr(rest, ' ');
++			if (sp != NULL) {
++				*sp++ = 0;
++				while (*sp == ' ')
++					sp++;
++				str_copy(loc, sizeof loc, sp);
++			}
++		}
 +	}
 +#endif
 +#if CONFIG_UI_KAWAII && (CONFIG_P25 || CONFIG_NXDN || CONFIG_YSF || CONFIG_M17 || CONFIG_DSTAR)
@@ -786,7 +799,11 @@ index 0000000..c9df0ed
 +	int my = CU_BODY_Y, mh = heard_y - CU_GAP - my, mw = w - 2 * CU_STRIP_X_PAD;
 +	int mx = CU_STRIP_X_PAD, cx = w / 2, inner = mw - 24;
 +	cu_bubble(mx, my, mw, mh, 10, CU_BOX);
-+	cu_text(L->tiny, cx, my + 10, v->vfo ? "VFO" : s->home_no_zone ? "" : v->zone_name, CU_TAN, CU_CENTER, inner);
++	{	// The zone, and the channel's mode at the right of the same line
++		int mwid = cu_text(L->tiny, mx + mw - 12, my + 10, mode_word(v), CU_TAN, CU_RIGHT, inner / 3);
++		cu_text(L->tiny, cx, my + 10, v->vfo ? "VFO" : s->home_no_zone ? "" : v->zone_name, CU_TAN, CU_CENTER,
++			inner - 2 * (mwid + 8));
++	}
 +
 +	// The name: the channel, a VFO's frequency or the digits being typed
 +	if (s->entry)
@@ -832,14 +849,18 @@ index 0000000..c9df0ed
 +		}
 +#endif
 +		if (who[0]) {
-+			cu_text(L->small, cx, my + 98, who, CU_TAN, CU_CENTER, inner);
++			cu_text(L->small, cx, my + 88, who, CU_TAN, CU_CENTER, inner);
 +			sb_init(&b, buf, sizeof buf);
 +			sb_str(&b, l1);
 +			if (l2[0]) {
 +				sb_chr(&b, ' ');
 +				sb_str(&b, l2);
 +			}
-+			cu_text(L->small, cx, my + 122, buf, CU_TAN, CU_CENTER, inner);
++			if (loc[0]) {
++				cu_text(L->small, cx, my + 105, loc, CU_TAN, CU_CENTER, inner);
++				cu_text(L->small, cx, my + 122, buf, CU_TAN, CU_CENTER, inner);
++			} else
++				cu_text(L->small, cx, my + 122, buf, CU_TAN, CU_CENTER, inner);
 +		} else {
 +			cu_text(L->small, cx, my + 98, l1, CU_TAN, CU_CENTER, inner);
 +			cu_text(L->small, cx, my + 122, l2, CU_TAN, CU_CENTER, inner);
@@ -2290,6 +2311,19 @@ index 0000000..5be8054
 +	{ 44, 31, 10, 0x5a, saira_44_g, saira_44_bits }, // cap height 31
 +};
 +#define CU_SAIRA_COUNT (int)(sizeof cu_saira / sizeof cu_saira[0])
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index b74d90a..073506d 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -1331,6 +1331,8 @@ bool ui_home_key(const input_event_t *ev)
+ 				ui_st.privacy = false;
+ 			ui_toast(TR(HOME_TOAST_CHANGES_UNDONE, "Changes undone"));
+ #if CONFIG_DUAL_WATCH
++		} else if (ui_svc_setting_get(UI_SET_CLASSIC_STYLE) == UI_STYLE_CUSTOM) {
++			ui_dual_ab_key();	// Custom style: BACK on Home is the A/B key (a toast when the watch is off)
+ 		} else if (ui_st.dual.on) {
+ 			ui_dual_back();
+ #endif
 diff --git a/core/ui/ui_dual.c b/core/ui/ui_dual.c
 index dcfab9a..629452d 100644
 --- a/core/ui/ui_dual.c
