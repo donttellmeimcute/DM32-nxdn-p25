@@ -284,6 +284,14 @@ Si omites P25, también se omite D-STAR. Si omites P25, NXDN y YSF, también se 
 MDC-1200 usa el modulador AFSK de APRS y se omite cuando desactivas APRS.
 Instala la imagen con **Usar mi propia compilación del firmware** en el flasher.
 
+El radio arranca en inglés por defecto; el idioma se cambia en **Ajustes → Pantalla → Idioma**. Para incluir otras
+interfaces en la imagen, usa `--lang` con uno o varios códigos (`es`, `it`, `fr`, `zh`; `en` siempre está incluido),
+separados por comas o espacios, o repite la opción: `python3 tools/build_current.py --lang zh`,
+`--lang zh,fr` o `--lang zh fr`. `--lang` selecciona exactamente esas interfaces (las demás se omiten para no gastar
+flash). Para arrancar en otro idioma, añade `--default-lang zh` (u otro código); su catálogo se compila aunque no
+aparezca en `--lang`. Sin `--default-lang`, el idioma inicial es inglés; sin `--lang` se mantienen los catálogos
+predeterminados del árbol.
+
 La compilación predeterminada del DM-32UV desactiva el servidor de estado HTTP y el repetidor DMR SFR para recuperar RAM.
 
 Las versiones que ofrece el flasher incluyen TX de banco de 220 a 230 MHz mediante PTT manual en FM estrecha.

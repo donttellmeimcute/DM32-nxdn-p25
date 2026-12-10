@@ -45,6 +45,61 @@ class SignalToolsDefaultsTest(unittest.TestCase):
         self.assertIn("CONFIG_MONITOR_SCAN=y", command)
         self.assertIn("CONFIG_CW=y", command)
 
+    def test_language_catalogs_can_be_built_in(self):
+        command = self.command("--lang", "zh")
+        self.assertIn("CONFIG_LANG_ZH=y", command)
+        for language in ("es", "it", "fr"):
+            command = self.command("--lang", language)
+            self.assertIn(f"CONFIG_LANG_{language.upper()}=y", command)
+
+    def test_language_option_accepts_several_codes(self):
+        for args in (("--lang", "zh,fr"), ("--lang", "zh", "fr"), ("--lang", "zh", "--lang", "fr")):
+            with self.subTest(args=args):
+                command = self.command(*args)
+                self.assertIn("CONFIG_LANG_ZH=y", command)
+                self.assertIn("CONFIG_LANG_FR=y", command)
+                self.assertIn("CONFIG_LANG_ES=n", command)
+                self.assertIn("CONFIG_LANG_IT=n", command)
+        command = self.command("--lang", "en,zh")
+        self.assertIn("CONFIG_LANG_ZH=y", command)
+
+    def test_english_only_selection_builds_no_other_catalog(self):
+        command = self.command("--lang", "en")
+        for language in ("es", "it", "fr", "zh"):
+            self.assertIn(f"CONFIG_LANG_{language.upper()}=n", command)
+
+    def test_language_selection_keeps_english_as_the_start_language(self):
+        command = self.command("--lang", "zh", "fr")
+        self.assertFalse([arg for arg in command if arg.startswith("CONFIG_LANG_DEFAULT_")])
+
+    def test_default_language_can_be_selected(self):
+        command = self.command("--default-lang", "zh")
+        self.assertIn("CONFIG_LANG_ZH=y", command)
+        self.assertIn("CONFIG_LANG_DEFAULT_ZH=y", command)
+        for language in ("es", "it", "fr"):
+            self.assertIn(f"CONFIG_LANG_DEFAULT_{language.upper()}=n", command)
+
+    def test_default_language_catalog_is_built_with_a_selection(self):
+        command = self.command("--lang", "fr", "--default-lang", "zh")
+        self.assertIn("CONFIG_LANG_FR=y", command)
+        self.assertIn("CONFIG_LANG_ZH=y", command)
+        self.assertIn("CONFIG_LANG_ES=n", command)
+        self.assertIn("CONFIG_LANG_DEFAULT_ZH=y", command)
+
+    def test_explicit_english_default_leaves_every_other_start_language_off(self):
+        command = self.command("--default-lang", "en")
+        for language in ("es", "it", "fr", "zh"):
+            self.assertIn(f"CONFIG_LANG_DEFAULT_{language.upper()}=n", command)
+
+    def test_unknown_language_is_rejected(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            self.command("--lang", "de")
+        self.assertEqual(error.exception.code, 2)
+
+    def test_language_options_are_opt_in(self):
+        command = self.command()
+        self.assertFalse([arg for arg in command if arg.startswith("CONFIG_LANG")])
+
     def test_conflicting_selection_is_rejected(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
             self.command("--with", "cw", "--without", "cw")

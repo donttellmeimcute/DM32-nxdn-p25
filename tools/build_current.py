@@ -6,6 +6,7 @@ fork: mode row with AM, extended RX, digital monitor on P25/NXDN, AES-256 for P2
 fetches the AMBE codec.
 
     python3 tools/build_current.py [--tree build/current] [--cross PREFIX] [--jobs N]
+                                   [--lang zh fr] [--default-lang zh]
 
 The image is TREE/build/dm32/rfoundry_dm32.bin; package it with TREE/tools/release.py.
 """
@@ -30,6 +31,23 @@ OPTIONAL_MODULES = {
 	**SIGNAL_MODULES,
 }
 EXPERIMENTAL_MODULES = {'monitor-scan': 'MONITOR_SCAN', 'cw': 'CW', 'satellite': 'SATELLITE_TLE'}
+# UI catalogs that have a CONFIG_LANG_<CODE> switch. English is always built in and needs no switch.
+LANGUAGES = {'es': 'ES', 'it': 'IT', 'fr': 'FR', 'zh': 'ZH'}
+LANGUAGE_CODES = ('en', *LANGUAGES)
+
+
+def language_codes(value):
+	"""One --lang word: a code or several codes separated by commas or spaces."""
+	codes = [code for code in value.replace(',', ' ').split() if code]
+	if not codes:
+		raise argparse.ArgumentTypeError('expected a language code: ' + ', '.join(LANGUAGE_CODES))
+	unknown = [code for code in codes if code not in LANGUAGE_CODES]
+	if unknown:
+		raise argparse.ArgumentTypeError('unknown language %s: choose from %s'
+		                                 % (', '.join(unknown), ', '.join(LANGUAGE_CODES)))
+	return codes
+
+
 PATCHES = (
 	'base.patch', 'channel-aes-ysf.patch', 'vfo-rx-bands.patch', 'ysf-tx-pcm.patch',
 	'ysf-vfo-identity.patch',
@@ -451,6 +469,12 @@ def main():
 	ap.add_argument('--with', dest='with_modules', action='append', choices=EXPERIMENTAL_MODULES, default=[],
 	                metavar='EXPERIMENTAL_MODULE',
 	                help='enable a module (repeatable; Frequency Scan and Morse are already on): ' + ', '.join(EXPERIMENTAL_MODULES))
+	ap.add_argument('--lang', action='append', nargs='+', type=language_codes, default=[], metavar='CODE',
+	                help='select the UI languages to compile (comma or space separated, repeatable): '
+	                + ', '.join(LANGUAGE_CODES) + '. English is always built; without --lang the tree defaults apply')
+	ap.add_argument('--default-lang', choices=LANGUAGE_CODES, default=None, metavar='CODE',
+	                help='the language the radio starts in (default: en): ' + ', '.join(LANGUAGE_CODES)
+	                + '; its catalog is built in even without --lang')
 	ap.add_argument('--dstar', action=argparse.BooleanOptionalAction, default=True,
 	                help='build experimental D-STAR DV for the VFO and stored channels (RF unverified)')
 	ap.add_argument('--no-m17', action='store_true', help='build with CONFIG_M17=n (M17 voice; Codec 2 real time on the MCU unverified)')
@@ -484,6 +508,12 @@ def main():
 	if args.no_mdc1200 or 'aprs' in disabled:
 		disabled.add('mdc1200')
 	dstar = 'dstar' not in disabled
+	# --lang selects the catalogs to compile; English is always built. The start language is English unless
+	# --default-lang names another one, whose catalog is then built in too.
+	languages = {LANGUAGES[code] for group in args.lang for codes in group for code in codes if code in LANGUAGES}
+	default_lang = args.default_lang or 'en'
+	if default_lang != 'en':
+		languages.add(LANGUAGES[default_lang])
 	prepare(tree, dstar)
 	if args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2.patch', cwd=tree)
@@ -508,12 +538,22 @@ def main():
 		variant_suffix = '' if args.variant == 'full' else '-' + args.variant
 		bench_options = (f'BUILD=build/dm32{variant_suffix}-bench-1p25m',)
 		version += '-bench-1p25m'
-	custom = args.without or args.with_modules or not args.dstar or args.no_m17 or args.no_mdc1200 or bench_options or args.p25_phase2
+	custom = args.without or args.with_modules or not args.dstar or args.no_m17 or args.no_mdc1200 or bench_options \
+	    or args.p25_phase2 or args.lang or args.default_lang
 	preset = 'custom' if custom else args.variant
 	options = {name: 'n' for key, name in OPTIONAL_MODULES.items() if key in disabled}
 	options['M17'] = 'n' if 'm17' in disabled else 'y'
 	options['MDC1200'] = 'n' if 'mdc1200' in disabled else 'y'
 	options['DSTAR'] = 'y' if dstar else 'n'
+	# --lang is a selection: the languages it does not name are left out, so several catalogs share the flash.
+	# Without it, the tree's own defaults apply; --default-lang only adds its catalog and the start switch.
+	if args.lang:
+		options.update({f'LANG_{code}': 'y' if code in languages else 'n' for code in LANGUAGES.values()})
+	elif languages:
+		options.update({f'LANG_{code}': 'y' for code in sorted(languages)})
+	if args.default_lang:
+		options.update({f'LANG_DEFAULT_{code}': 'y' if code == LANGUAGES.get(default_lang) else 'n'
+		                for code in LANGUAGES.values()})
 	options.update({name: 'y' if key in args.with_modules or (key in SIGNAL_MODULES and key not in disabled)
 	                else 'n' for key, name in EXPERIMENTAL_MODULES.items()})
 	run('make', '-j%d' % args.jobs, 'BOARD=dm32', 'CROSS=' + args.cross, 'GITVERSION=' + version,
