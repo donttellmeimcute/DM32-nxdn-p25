@@ -35,10 +35,10 @@ index a15bbc2..0ce8eed 100644
  	uint8_t home_name_first;	// 1: emphasize the memory channel name in Pink Home
 diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
 new file mode 100644
-index 0000000..96c467c
+index 0000000..9694fbf
 --- /dev/null
 +++ b/core/ui/custom_ui.inc
-@@ -0,0 +1,1020 @@
+@@ -0,0 +1,1021 @@
 +// SPDX-License-Identifier: MIT
 +// Copyright (c) 2026 The RadioFoundry Authors
 +// Copyright (c) 2026 Custom UI author (changes)
@@ -547,7 +547,8 @@ index 0000000..96c467c
 +		cu_bubble(tgx, tgy, tw, tgh, 6, rx ? CU_GREEN : CU_RED);
 +		tag_ink = rx ? CU_ONCOL : CU_WHITE;
 +	} else {
-+		cu_bubble_outline(tgx, tgy, tw, tgh, 6, 2, CU_TAN, CU_BG);
++		// Custom Tan: a tan bubble with a charcoal outline and letter; the others keep the black inside
++		cu_bubble_outline(tgx, tgy, tw, tgh, 6, 2, CU_TAN, ui_style == UI_STYLE_CUSTOM_TAN ? CU_BOX : CU_BG);
 +	}
 +	cu_text(L->medium, tgx + tw / 2, y + ph * 42 / 120, i ? "B" : "A", tag_ink, CU_CENTER, tw);
 +	if (sel) {
