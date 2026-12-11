@@ -117,7 +117,7 @@ void dstar_slow_tx(const uint8_t header[DSTAR_HEADER_WITH_FCS], const dstar_tx_d
 	bool text = data->message[0] != '\0';
 	unsigned text_blocks = text ? 4u : 0u;
 	unsigned capacity = (10u - text_blocks) * 5u;
-	// One header superframe between complete metadata bursts. Keep short key-ups useful by sending metadata first.
+	// Send text and GPS first, then use the remaining superframes for the call header.
 	if ((!text && !data->dprs_len) || (cycle != 0 && cycle * capacity >= data->dprs_len)) {
 		dstar_slow_header(header, sequence, slow);
 		return;

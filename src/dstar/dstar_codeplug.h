@@ -9,6 +9,13 @@
 #include "codeplug/codeplug_modes.h"
 
 #define DSTAR_MESSAGE_KEY (CODEPLUG_KEY_MODE_SET + CODEPLUG_KIND_DSTAR)
+#define DSTAR_SUFFIX_CHARS 4u
+
+static inline void dstar_suffix_read(char suffix[DSTAR_SUFFIX_CHARS + 1u])
+{
+	int n = codeplug_kv_get(CODEPLUG_KEY_DSTAR_SUFFIX, suffix, DSTAR_SUFFIX_CHARS);
+	suffix[n < 0 ? 0 : n > (int)DSTAR_SUFFIX_CHARS ? DSTAR_SUFFIX_CHARS : (unsigned)n] = '\0';
+}
 
 static inline void dstar_message_read(char message[DSTAR_MESSAGE_CHARS + 1])
 {

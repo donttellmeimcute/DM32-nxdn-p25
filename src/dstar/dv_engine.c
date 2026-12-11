@@ -88,8 +88,8 @@ static void fill(void *ctx)
 				if (++e->seq == DSTAR_SUPERFRAME_FRAMES) {
 				e->seq = 0;
 				unsigned capacity = e->tx_data.message[0] ? 30u : 50u;
-				e->data_cycle = e->data_cycle && e->data_cycle * capacity >= e->tx_data.dprs_len ?
-					0 : e->data_cycle + 1u;
+				if (!e->data_cycle || e->data_cycle * capacity < e->tx_data.dprs_len)
+					e->data_cycle++;
 			}
 				symbols(e, frame, DSTAR_FRAME_BITS);
 			}

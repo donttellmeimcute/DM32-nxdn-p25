@@ -24,6 +24,7 @@ typedef struct {
 	void (*end)(void *ctx);
 	void (*message)(const char text[DSTAR_MESSAGE_CHARS + 1], void *ctx);
 	void (*data)(const uint8_t *line, unsigned length, void *ctx);
+	void (*late_header)(const dstar_header_t *header, void *ctx);
 } dstar_stream_ops_t;
 
 typedef struct {
@@ -34,6 +35,7 @@ typedef struct {
 	uint8_t used, state;
 	bool invert, late;
 	uint8_t message_mask, slow_first[3];
+	uint8_t header_used, slow_header[DSTAR_HEADER_WITH_FCS];
 	char message[DSTAR_MESSAGE_CHARS + 1];
 	uint16_t data_used;
 	bool data_discard;
