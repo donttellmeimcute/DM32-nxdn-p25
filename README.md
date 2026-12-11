@@ -321,6 +321,7 @@ Apoyar en Ko-fi o regalar un radio es apoyar mi tiempo de desarrollo. El firmwar
 - Fila de modo con AM, recepción ampliada, DMon en P25/NXDN, AES-256 en DMR/P25/NXDN, tonos de permiso estilo Motorola y la
   serie anterior: **lyra XE1POC**.
 - **9V1BF** ayudó a mejorar D-STAR con capturas de RF y pruebas de interoperabilidad con el IC-705.
+- **Jim Ancona (N1ADJ)** y el **M17 Project**: suite de conformidad y vectores usados en la [prueba local de CRC‑16 de M17](docs/m17-crc-conformance.md).
 
 El proyecto se distribuye bajo [GPL-3.0-or-later](LICENSE) salvo que un archivo indique otra cosa (el código de RadioFoundry es MIT). Procedencia de cada fuente: [docs/licenses.md](docs/licenses.md).
 
