@@ -92,6 +92,13 @@ jobs:
           ./hrc7000AirTest
           ./phase2ReceiveGateTest
 
+      - name: Test P25 Phase 2 factory transmit selection
+        run: |
+          TREE=build/p25-phase2
+          cc -std=c99 -Wall -Wextra -Werror -I"$TREE/boards/dm32" -I"$TREE/platform/hrc7000" \
+            tests/p25Phase2FactoryTxTest.c -o "$TREE/p25Phase2FactoryTxTest"
+          "$TREE/p25Phase2FactoryTxTest"
+
       - name: Keep experimental P25 Phase 2 artifact
         uses: actions/upload-artifact@v4
         with:
@@ -287,7 +294,7 @@ jobs:
             if [[ -f targets/dm32-p25-phase2-tx.json ]]; then
               echo "Phase 2 admite TX experimental en los rangos y potencias con calibración RF medida."
             else
-              echo "Phase 2 recibe llamadas de grupo sin cifrar desde canales P25T. TX está pendiente de calibración RF medida."
+              echo "Phase 2 admite TX experimental en DM-32UV RF-B con calibración de fábrica y potencia L- o L."
             fi
             echo "La imagen Phase 2 conserva M17 y omite la repetición de llamadas DMR. La interoperabilidad RF sigue siendo experimental."
             echo

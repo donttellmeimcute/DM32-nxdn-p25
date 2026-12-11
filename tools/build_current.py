@@ -515,6 +515,7 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-rx-acquisition.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-follow-clock.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-sync-fade.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-factory-tx.patch', cwd=tree)
 		calibration = args.p25_phase2_calibration
 		default_calibration = ROOT / 'targets' / 'dm32-p25-phase2-tx.json'
 		if calibration is None and default_calibration.is_file():
