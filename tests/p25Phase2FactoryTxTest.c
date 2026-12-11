@@ -27,7 +27,11 @@ static struct radio {
 } fd = { .variant = &chip, .hz = RX_HZ, .state = FD6818_STATE_RX, .bw = DMR_BW };
 
 static bool bf_cal_valid(void) { return cal_valid; }
-static bool board_in_band(uint32_t hz, bool tx) { assert(hz && tx); return band_ok; }
+static bool board_in_band(uint32_t hz, bool tx)
+{
+    assert(tx);
+    return band_ok && ((hz >= 136000000 && hz <= 174000000) || (hz >= 400000000 && hz <= 480000000));
+}
 static bool board_manual_fm_tx_only(uint32_t hz) { assert(hz); return fm_only; }
 static bool hrc_rfburst_armed(void) { return false; }
 static bool monitor_tx_blocked(void) { return monitor_blocked; }
