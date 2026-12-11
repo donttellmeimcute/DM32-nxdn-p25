@@ -142,6 +142,15 @@ index 712171c..130b221 100644
  		return;
  	}
  	if (ev->action == ACT_USER_2 && ev->gesture == GESTURE_LONG) {
+@@ -3149,6 +3168,8 @@ void ui_app_key(const input_event_t *ev, uint32_t now)
+ 	const ui_scr_def_t *d = ui_scr[stack[sp].scr];
+ 	if (ev->action == ACT_QUICK && ev->gesture == GESTURE_PRESS && stack[sp].scr != SCR_QUICK &&
+ 			stack[sp].scr != SCR_DIAG && stack[sp].scr != SCR_HOME && !typing &&
++#if CONFIG_CHANNEL_EDIT
+ 			!(stack[sp].scr == SCR_CHANNEL && ui_channel_wants_star()) &&	// * types the row's key
++#endif
+ 			!ON_BL_TEST()) {	// * steps the rate in the backlight tests
+ 		ui_push(SCR_QUICK, 0);
 diff --git a/core/ui/ui_dual.c b/core/ui/ui_dual.c
 index dcfab9a..1e7dab8 100644
 --- a/core/ui/ui_dual.c

@@ -511,13 +511,15 @@ def main():
 	if args.dstar_tx_gmsk:
 		build_tree += '-dstar-gmsk'
 	tree = (args.tree or ROOT / 'build' / build_tree).resolve()
-	prepare(tree, dstar)
+	# Release presets share the same prepared source tree; CONFIG_DSTAR selects what is compiled.
+	prepare(tree, dstar=True)
 	if args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-rx-acquisition.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-follow-clock.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-sync-fade.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-factory-tx.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-build-budget.patch', cwd=tree)
 		calibration = args.p25_phase2_calibration
 		default_calibration = ROOT / 'targets' / 'dm32-p25-phase2-tx.json'
 		if calibration is None and default_calibration.is_file():
