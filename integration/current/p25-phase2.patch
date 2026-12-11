@@ -6212,7 +6212,7 @@ index f3dfe4a..976d39f 100644
 +			n.src = phase2.source;
 +			n.dst = tview.v.tg;
 +		}
- 		n.control_nac = tview.v.nac;
+ 		n.control_nac = n.trunk == RADIO_P25_TRUNK_HUNT ? 0 : tview.v.nac;
  		n.control_hz = tview.v.cc_hz;
  		if (n.trunk == RADIO_P25_TRUNK_VOICE)
  			n.voice_hz = tview.v.voice_hz;
@@ -8209,9 +8209,9 @@ index c80dda8..41d8b89 100644
  #if CONFIG_P25_TRUNK
 -	if (strcmp(t, "p25t") == 0) {
 +	if (strcmp(t, "p25t") == 0 || strcmp(t, "p25t2") == 0) {
- 		unsigned st = 0, tg = 0, cc = 0, voice = 0;
- 		if (arg == NULL || sscanf(arg, "%u,%u,%u,%u", &st, &tg, &cc, &voice) < 1 || st > RADIO_P25_TRUNK_VOICE) {
- 			snprintf(err, len, "bad %s", t);
+ 		unsigned st = 0, tg = 0, cc = 0, voice = 0, nac = 0x2a7;
+ 		if (arg == NULL || sscanf(arg, "%u,%u,%u,%u,%x", &st, &tg, &cc, &voice, &nac) < 1 ||
+ 		    st > RADIO_P25_TRUNK_VOICE || nac > 0xfff) {
 @@ -4108,6 +4108,7 @@ static bool run_token(char *t, char *err, size_t len)
  		view.ch.rx_only = true;
  		view.p25.flags = RADIO_P25_ON;
@@ -8219,7 +8219,7 @@ index c80dda8..41d8b89 100644
 +		view.p25.phase2 = st >= RADIO_P25_TRUNK_CONTROL && t[4] == '2';
  		view.p25.control_hz = cc;
  		view.p25.voice_hz = st == RADIO_P25_TRUNK_VOICE ? voice : 0;
- 		view.p25.control_nac = 0x2a7;
+ 		view.p25.control_nac = (uint16_t)nac;
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
 index 1c9bdd2..becd6ec 100644
 --- a/tests/host/uiFlowTest.c
@@ -8228,12 +8228,12 @@ index 1c9bdd2..becd6ec 100644
  	  "screen=home shows=Following_TG_201 shows=VC_852.350", 0, false },
  	{ "P25 trunked home: return to control", "dlmode:p25 p25t:3,201,851100000,852350000",
  	  "p25t:2,201,851100000,852350000", "screen=home shows=CC_851.100 hides=VC_852.350", 0, false },
-+	{ "P25 trunked home: synchronized Phase 2", "dlmode:p25", "p25t2:3,201",
-+	  "screen=home shows=P25_P2 shows=Following_TG_201", 0, false },
++	{ "P25 trunked home: synchronized Phase 2", "dlmode:p25", "p25t2:3,201,416250000,417012500,A27",
++	  "screen=home shows=P25_P2 shows=Following_TG_201 shows=VC_417.0125 shows=NAC_A27", 0, false },
 +	{ "P25 trunked home: Phase 2 clears on FDMA control", "dlmode:p25 p25t2:3,201",
 +	  "p25t:2,201", "screen=home shows=Control_channel hides=P25_P2", 0, false },
 +	{ "P25 trunked home: TDMA control in receive only", "dlmode:p25 p25t2:3,201",
-+	  "p25t2:2,201", "screen=home shows=P25_P2 shows=RX_only hides=Registering", 0, false },
++	  "p25t2:2,201,416250000,0,A27", "shows=P25_P2 shows=RX_only hides=Registering shows=CC_416.250 shows=NAC_A27", 0, false },
  	// The followed group's stored contact (#156): number and name, the name first with Talkgroup name first
  	{ "P25 trunked home: the followed group's name", "dlmode:p25", "p25t:3,8501 airdst:Law_1",
  	  "screen=home shows=TG_8501_Law_1 hides=Following", 0, false },
