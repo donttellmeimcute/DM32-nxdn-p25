@@ -18,12 +18,15 @@ test talkgroup. Start with the system set to listen only. Select the stored chan
 tracks TDMA voice grants from supported FDMA and TDMA control channels and shows `P25 P2` on a Phase 2 channel.
 Operation after programming runs on the radio. The DM-32UV Phase 2 build omits DMR call replay to fit RAM.
 
-The build enables Phase 2 receive by default. To enable Phase 2 transmit for RF testing, pass
-`--p25-phase2-calibration FILE` with a measured profile for this board and configure an authorized system and unit
-ID. The profile is a JSON object keyed by board name, with a list of entries containing `low_hz`, `high_hz`,
-`power`, `gain_q12` and five ascending `drive` values starting at zero. These values come from measurements of
-the uplink modulation and power envelope. The radio checks the profile against the granted frequency, power level
-and factory calibration before opening the transmit path. Field interoperability remains experimental.
+The Phase 2 release automatically uses `targets/dm32-p25-phase2-tx.json` when that file exists. Before measured
+profiles are added there, the published image supports only Phase 2 receive. A local RF test can substitute a
+measured profile with `--p25-phase2-calibration FILE`.
+
+The JSON contains a `dm32` list of entries with `low_hz`, `high_hz`, `power`, `gain_q12` and five `drive` values
+starting at zero. The gain and drive values come from measurements of uplink modulation and the power envelope.
+The radio checks the granted frequency, selected power level and factory calibration before opening the transmit
+path. Phase 2 trunked TX also requires the channel's Trunk TX setting, an authorized system and its assigned unit ID.
+Field interoperability remains experimental.
 
 During acquisition the receiver checks the cadence of synchronization headers across several burst pairs.
 It can lock when one S-ISCH per pair is lost. The following information-bearing header still identifies

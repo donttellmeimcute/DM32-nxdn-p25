@@ -478,7 +478,7 @@ def main():
 	ap.add_argument('--p25-phase2', action='store_true',
 	                help='enable experimental P25 Phase 2 trunked voice')
 	ap.add_argument('--p25-phase2-calibration', type=Path, metavar='FILE',
-	                help='measured per-board RF profiles for Phase 2 transmit')
+	                help='override the measured Phase 2 TX profiles in targets/dm32-p25-phase2-tx.json')
 	ap.add_argument('--bench-tx-1p25m', action='store_true',
 	                help='write the 220–230 MHz bench build with a separate name and output directory')
 	ap.add_argument('--monitor-cw-tests-only', action='store_true',
@@ -515,12 +515,16 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-rx-acquisition.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-follow-clock.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-sync-fade.patch', cwd=tree)
-		if args.p25_phase2_calibration:
+		calibration = args.p25_phase2_calibration
+		default_calibration = ROOT / 'targets' / 'dm32-p25-phase2-tx.json'
+		if calibration is None and default_calibration.is_file():
+			calibration = default_calibration
+		if calibration is not None:
 			from p25_phase2_profiles import write_profiles
 			try:
-				write_profiles(tree, 'dm32', args.p25_phase2_calibration)
+				write_profiles(tree, 'dm32', calibration)
 			except (KeyError, OSError, TypeError, ValueError) as error:
-				ap.error(str(error))
+				ap.error(f'P25 Phase 2 TX calibration {calibration}: {error}')
 	for patch in ('ui-bubble-palettes.patch', 'startup-cat.patch', 'ui-bubble-light-pink.patch'):
 		run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)

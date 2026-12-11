@@ -65,8 +65,8 @@ jobs:
       - name: Check signal tools in release profiles
         run: python3 tools/test_signal_tools_defaults.py
 
-      - name: Check Phase 2 release packaging
-        run: python3 -m unittest discover -s tests -p test_package_p25_phase2.py
+      - name: Check Phase 2 calibration and release packaging
+        run: python3 -m unittest discover -s tests -p 'test_*p25_phase2*.py'
 
       - name: Build firmware
         run: python3 tools/build_current.py --jobs 4
@@ -284,7 +284,11 @@ jobs:
             echo "en unos minutos: https://donttellmeimcute.github.io/dm32-web-cps-flasher/ (toma el códec de tu propia radio)."
             echo
             echo "Incluye la imagen P25 Phase 2 experimental (-p25p2), disponible por defecto en el flasher, junto a los perfiles anteriores."
-            echo "Phase 2 recibe llamadas de grupo sin cifrar desde canales P25T; su TX requiere una compilación con calibración RF medida."
+            if [[ -f targets/dm32-p25-phase2-tx.json ]]; then
+              echo "Phase 2 admite TX experimental en los rangos y potencias con calibración RF medida."
+            else
+              echo "Phase 2 recibe llamadas de grupo sin cifrar desde canales P25T. TX está pendiente de calibración RF medida."
+            fi
             echo "La imagen Phase 2 conserva M17 y omite la repetición de llamadas DMR. La interoperabilidad RF sigue siendo experimental."
             echo
             echo "El firmware incluye TX de banco de 220 a 230 MHz mediante PTT manual en FM estrecha."
