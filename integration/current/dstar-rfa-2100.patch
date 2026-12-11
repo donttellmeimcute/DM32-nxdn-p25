@@ -1,0 +1,173 @@
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index 32bc7e4..fbe72ca 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -263,15 +263,15 @@ static bool ref_trim(int16_t ppb)
+ // and back)
+ #if CONFIG_DSTAR_TX_GMSK
+ // Owned by the RF burst task until it restores receive.
+-static bool rfb_gmsk_fm;
++static bool raw_gmsk_fm;
+ #endif
+ 
+ static void burst_switch(void)
+ {
+ 	lna(tx_hz, false);
+ #if CONFIG_DSTAR_TX_GMSK
+-	if (modem.gmsk_rfb_active) {
+-		rfb_gmsk_fm = true;
++	if (modem.gmsk_raw_active) {
++		raw_gmsk_fm = true;
+ 		fd6818_set_freq(&fd, synth_hz(tx_hz));
+ 		fd6818_set_rx_tone(&fd, FD6818_TONE_NONE, 0);
+ 		fd6818_fm_tx_prepare(&fd);
+@@ -352,8 +352,8 @@ static void burst_off(void)
+ {
+ 	pa_off();
+ #if CONFIG_DSTAR_TX_GMSK
+-	if (rfb_gmsk_fm) {
+-		rfb_gmsk_fm = false;
++	if (raw_gmsk_fm) {
++		raw_gmsk_fm = false;
+ 		// Retune even on simplex to restore the RX band word, then restore the tone input.
+ 		fd6818_set_freq(&fd, synth_hz(rx_hz));
+ 		fd6818_set_bandwidth(&fd, fd.variant->bw_dmr);
+@@ -477,6 +477,7 @@ static void rf_detect(void)
+ 	rf_b = i == 1;
+ #if CONFIG_DSTAR_TX_GMSK
+ 	modem.gmsk_rfb_raw = rf_b;
++	modem.gmsk_rfa_raw = i == 0;
+ #endif
+ 	rf_unlocked = i == 2;
+ 	fd6818_set_state(&fd, FD6818_STATE_IDLE);
+diff --git a/drivers/modem/hrc7000/hrc7000.h b/drivers/modem/hrc7000/hrc7000.h
+index c40556e..2ce3b62 100644
+--- a/drivers/modem/hrc7000/hrc7000.h
++++ b/drivers/modem/hrc7000/hrc7000.h
+@@ -162,7 +162,8 @@ typedef struct {
+ 	uint8_t tx_pre_on;
+ #if CONFIG_DSTAR_TX_GMSK
+ 	bool gmsk_rfb_raw;	// use the calibrated raw Gaussian PCM path on RF-B
+-	volatile bool gmsk_rfb_active;	// read by the board RF burst task
++	bool gmsk_rfa_raw;	// use raw Gaussian PCM at RF-A drive
++	volatile bool gmsk_raw_active;	// read by the board RF burst task
+ #endif
+ 	// Interrupts off around the AUDIO_CONTROL shadow's read-modify-write (hrc7000_set_crit); NULL = none
+ 	uint32_t (*crit_enter)(void);
+diff --git a/drivers/modem/hrc7000/hrc7000_air.c b/drivers/modem/hrc7000/hrc7000_air.c
+index 68a85a6..03bef54 100644
+--- a/drivers/modem/hrc7000/hrc7000_air.c
++++ b/drivers/modem/hrc7000/hrc7000_air.c
+@@ -285,7 +285,7 @@ static __attribute__((noinline)) void gmsk_stop(hrc7000_air_t *a)
+ 	hrc7000_audio_bits(a->dev, a->gmsk.audio_source, FM_TX_RAM_SOURCE);
+ 	a->mod_saved = false;
+ 	a->gmsk.on = false;
+-	a->dev->gmsk_rfb_active = false;
++	a->dev->gmsk_raw_active = false;
+ }
+ #endif
+ 
+@@ -353,6 +353,11 @@ static inline volatile uint8_t *gmsk_ram(hrc7000_air_t *a, uint8_t half)
+ 	return &a->dev->buf[FM_TX_AUDIO + (half - 1u) * HALF * 2u];
+ }
+ 
++static bool gmsk_raw_enabled(const hrc7000_air_t *a)
++{
++	return a->dev->gmsk_rfb_raw || a->dev->gmsk_rfa_raw;
++}
++
+ static int8_t gmsk_next_symbol(hrc7000_air_t *a, uint32_t t)
+ {
+ 	if (txq_count(a) != 0) {
+@@ -372,7 +377,7 @@ static int8_t gmsk_next_symbol(hrc7000_air_t *a, uint32_t t)
+ 		return (dibit & 2u) ? -1 : 1;
+ 	}
+ 	if (a->end_req) {
+-		if (a->gmsk.zero_symbols < (a->dev->gmsk_rfb_raw ? RFB_GMSK_TAIL : 8u)) {
++		if (a->gmsk.zero_symbols < (gmsk_raw_enabled(a) ? RFB_GMSK_TAIL : 8u)) {
+ 			a->gmsk.zero_symbols++;
+ 		}
+ 		return 0;
+@@ -390,7 +395,7 @@ static int8_t gmsk_next_symbol(hrc7000_air_t *a, uint32_t t)
+ static void gmsk_fill(hrc7000_air_t *a, uint8_t half, uint32_t t)
+ {
+ 	const uint16_t (*pulse)[8] = a->p->shape_param == 45u ? gmsk_pulse_bt45 : gmsk_pulse_bt50;
+-	const bool raw = a->dev->gmsk_rfb_raw;
++	const bool raw = gmsk_raw_enabled(a);
+ 	const unsigned taps = raw ? RFB_GMSK_HISTORY : 8u;
+ 	volatile uint8_t *ram = gmsk_ram(a, half);
+ 	for (unsigned i = 0; i < HALF; i++) {
+@@ -406,6 +411,9 @@ static void gmsk_fill(hrc7000_air_t *a, uint8_t half, uint32_t t)
+ 			for (unsigned k = 0; k < RFB_GMSK_TAPS; k++)
+ 				sample += a->gmsk.history[RFB_GMSK_FIRST_TAP + k] * rfb_gmsk_pulse[phase][k];
+ 			sample = sample < 0 ? -((32768 - sample) / 65536) : (sample + 32768) / 65536;
++			// RF-A uses the same measured pulse and polarity with a ±2100-count drive.
++			if (a->dev->gmsk_rfa_raw)
++				sample = sample * 21 / 19;
+ 		} else {
+ 			for (unsigned k = 0; k < taps; k++)
+ 				sample += (int32_t)a->gmsk.history[k] * pulse[phase][k];
+@@ -481,10 +489,10 @@ static void gmsk_begin(hrc7000_air_t *a)
+ 	w(a, C7_LAYER2_CONTROL, L2_PASSIVE);
+ 	w(a, C7_FM_PTT, 0);
+ 	w(a, C7_WORK_MODE, C7_WORK_MODE_FM);
+-	const bool raw = a->dev->gmsk_rfb_raw;
++	const bool raw = gmsk_raw_enabled(a);
+ 	w(a, C7_FM_BANDWIDTH, BW_COPY);
+ 	w(a, C7_FM_DEV_COEF, raw ? hrc7000_fm_tx_dev_coef(a->dev, false) : 0xF0A25u);
+-	a->dev->gmsk_rfb_active = raw;
++	a->dev->gmsk_raw_active = raw;
+ 	w(a, C7_FM_MOD, a->gmsk.fm_mod & ~FM_TX_TONES);
+ 	hrc7000_audio_bits(a->dev, FM_TX_RAM_SOURCE, C7_AUDIO_FM_PLAY | C7_AUDIO_RING_PLAY | C7_AUDIO_SIDETONE);
+ 	volatile uint8_t *ram = gmsk_ram(a, 1);
+diff --git a/tests/host/hrc7000AirTest.c b/tests/host/hrc7000AirTest.c
+index d7a9a5e..e096473 100644
+--- a/tests/host/hrc7000AirTest.c
++++ b/tests/host/hrc7000AirTest.c
+@@ -983,10 +983,11 @@ static void test_gmsk_tx(uint8_t bt)
+ 	CHECK(!rf_state && dmr_set_up() && REG(C7_RF_MOD_BIAS) == DMR_MOD_BIAS);
+ }
+ 
+-static void test_gmsk_rfb_raw(void)
++static void test_gmsk_raw(bool rf_a)
+ {
+ 	setup();
+-	dev.gmsk_rfb_raw = true;
++	dev.gmsk_rfb_raw = !rf_a;
++	dev.gmsk_rfa_raw = rf_a;
+ 	dev.fm_tx_limit[0] = 5;
+ 	prof.levels = 2;
+ 	prof.shape = AIR_SHAPE_GAUSS;
+@@ -998,18 +999,18 @@ static void test_gmsk_rfb_raw(void)
+ 	CHECK(hrc7000_air_tx_queue(A, &chunk));
+ 	CHECK(hrc7000_air_tx_queue(A, &chunk));
+ 	CHECK(hrc7000_air_tx_begin(A));
+-	CHECK(dev.gmsk_rfb_active && REG(C7_FM_BANDWIDTH) == 0x00u);
++	CHECK(dev.gmsk_raw_active && REG(C7_FM_BANDWIDTH) == 0x00u);
+ 	CHECK(REG(C7_FM_DEV_COEF) == 0x50A25u);
+ 	fm_tx_half(2);
+ 	fm_tx_half(1);
+ 	const uint8_t *ram = &buf[C7_TX_RAM + 0x30u];
+ 	/* Raw bench PCM samples 600 and 601 after two silent 256-sample halves. */
+ 	const unsigned index = 600u - 2u * HALF;
+-	CHECK((int16_t)((uint16_t)ram[2u * index] << 8 | ram[2u * index + 1u]) == 950);
+-	CHECK((int16_t)((uint16_t)ram[2u * index + 2u] << 8 | ram[2u * index + 3u]) == -1607);
++	CHECK((int16_t)((uint16_t)ram[2u * index] << 8 | ram[2u * index + 1u]) == (rf_a ? 1050 : 950));
++	CHECK((int16_t)((uint16_t)ram[2u * index + 2u] << 8 | ram[2u * index + 3u]) == (rf_a ? -1776 : -1607));
+ 	hrc7000_air_tx_abort(A);
+ 	hrc7000_air_poll(A);
+-	CHECK(!rf_state && !dev.gmsk_rfb_active && copy_set_up());
++	CHECK(!rf_state && !dev.gmsk_raw_active && copy_set_up());
+ }
+ #endif
+ 
+@@ -1027,7 +1028,8 @@ int main(void)
+ #if CONFIG_DSTAR_TX_GMSK
+ 	test_gmsk_tx(45);
+ 	test_gmsk_tx(50);
+-	test_gmsk_rfb_raw();
++	test_gmsk_raw(false);
++	test_gmsk_raw(true);
+ #endif
+ 	printf("hrc7000AirTest: %d checks, %d failures\n", checks, failures);
+ 	return failures != 0;

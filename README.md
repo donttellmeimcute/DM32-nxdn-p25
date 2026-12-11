@@ -31,6 +31,15 @@ los cambios de esta rama en [`integration/current/base.patch`](integration/curre
 | YSF | System Fusion V/D-1, DN y VW |
 | D-STAR | DV simplex en el VFO y en memorias. Guardado verificado en software, con pruebas de RF pendientes |
 
+## Talk Around y acceso directo al VFO
+
+En **Ajustes → Teclas**, puedes asignar **Modo directo (Talk Around)** a la pulsación corta
+o larga de una tecla programable. En un canal convencional FM o DMR con desplazamiento,
+transmite en la frecuencia de recepción. Pulsa la tecla otra vez para recuperar el desplazamiento.
+
+Mantén pulsado **Back** para ir al VFO que ya tienes configurado en el radio.
+La pulsación corta sigue retrocediendo en los menús.
+
 ## Editor de codeplug DM-32UV y DM-36
 
 En el DM-36, abre el BIN del codeplug o su respaldo ZIP de firmware abierto. Comprueba el tipo de canal y el NAC antes de escribir. Para verificar el resultado, vuelve a leer el radio y revisa el canal de control si usas P25 troncal.
@@ -253,6 +262,9 @@ de la radio**, que usa la configuración general de privacidad. P25 y NXDN permi
 Si necesitas el archivo original, Baofeng ofrece el [firmware oficial DM-32UV v1.01.048 (ZIP)](https://baofeng.s3.amazonaws.com/Baofeng_DM-32UV_Firmware_v1.01.048.zip), enlazado desde su [página de descargas](https://www.baofengradio.com/pages/download). El flasher reconoce ese ZIP en el selector de firmware original. No hay una descarga independiente de AMBE alojada en este proyecto. La [licencia pública de DVSI, sección 2.3](https://www.dvsinc.com/papers/DVSI%20End%20User%20Product%20Liceanse%20Agreement.pdf), exige consentimiento escrito para distribuir su software a terceros; no contamos con ese permiso.
 
 ## D-STAR DV experimental
+
+El DM‑32UV RF‑A usa el nuevo perfil de transmisión GMSK de ±2100 cuentas del archivo de prueba.
+El perfil RF‑B conserva su nivel de ±1900 cuentas. Las dos revisiones se detectan al arrancar.
 
 Selecciona **D-STAR** en **Canales → Editar canal → Modo** y mantén **OK** para guardar.
 En el VFO se puede elegir en **Menú rápido → Modo**. En el [CPS web](https://donttellmeimcute.github.io/dm32-web-cps-flasher/codeplug/),
