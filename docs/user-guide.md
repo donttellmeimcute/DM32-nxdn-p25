@@ -58,6 +58,7 @@ handles voice. Data, status and short-message transactions use other NXDN servic
 On the listening radio, select an FM channel or set the VFO to FM in the band to search. Open **Tools → Frequency Copy**
 and transmit nearby in FM on the other radio. The copy tool searches 136–174 MHz or 400–480 MHz, according to the
 selected band. It displays the detected frequency and any standard CTCSS or DCS tone it finds.
+DCS capture checks both alignments of the FD6818 scan result against the standard code table, for normal and inverted codes.
 
 Choose **Save RX Only** to create a new FM memory with the detected receive frequency and tone. Add it to a zone
 from the channel editor. Leaving the tool restores the channel you were using.

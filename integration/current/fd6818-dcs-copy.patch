@@ -1,0 +1,202 @@
+diff --git a/drivers/rf/fd6818/fd6818.h b/drivers/rf/fd6818/fd6818.h
+--- a/drivers/rf/fd6818/fd6818.h
++++ b/drivers/rf/fd6818/fd6818.h
+@@ -214,6 +214,9 @@
+ // also turns the chip's sub-audio transmitter on, so a radio that makes its tones elsewhere sets NONE before TX
+ void fd6818_set_rx_tone(fd6818_t *dev, fd6818_tone_t type, uint16_t value);
+ bool fd6818_rx_tone_ok(fd6818_t *dev, fd6818_tone_t type);
++
++// Read the broadband DCS scan result. Check full Golay words against the caller's allowed codes.
++fd6818_tone_t fd6818_scan_dcs(fd6818_t *dev, const uint16_t *codes, unsigned count, uint16_t *value);
+ #if CONFIG_AM_RX
+ // The air band AM set-up (true) or back to FM (false), the radio's own sequence (hardware-dm32.md 8.7). On: 0x47 to
+ // the AM output, the variant's AM 0x48 if it has one, 0x13 to full gain, 0x4A to its AM word and the gain loop reset.
+diff --git a/drivers/rf/fd6818/fd6818.c b/drivers/rf/fd6818/fd6818.c
+--- a/drivers/rf/fd6818/fd6818.c
++++ b/drivers/rf/fd6818/fd6818.c
+@@ -369,6 +369,46 @@
+ 	return type == FD6818_TONE_NONE || fd6818_tone_found(fd6818_read(dev, FD6818_REG_CSS_STATUS), type);
+ }
+ 
++#define DCS_SCAN_HI 0x69u
++#define DCS_SCAN_LO 0x6Au
++#define DCS_SCAN_BUSY 0x8000u
++#define DCS_WORD_MASK 0x7FFFFFu
++
++static fd6818_tone_t scan_dcs_window(uint32_t word, const uint16_t *codes, unsigned count, uint16_t *value)
++{
++	for (unsigned polarity = 0; polarity < 2; polarity++, word ^= DCS_WORD_MASK) {
++		for (unsigned shift = 0; shift < 23; shift++, word = (word >> 1) | ((word & 1u) << 22)) {
++			uint16_t code = word & 0777u;
++			if ((word & 0xE00u) != 0x800u || subaudio_dcs_word(code) != word)
++				continue;
++			for (unsigned i = 0; i < count; i++) {
++				if (codes[i] == code) {
++					*value = code;
++					return polarity ? FD6818_TONE_DCS_INV : FD6818_TONE_DCS;
++				}
++			}
++		}
++	}
++	return FD6818_TONE_NONE;
++}
++
++fd6818_tone_t fd6818_scan_dcs(fd6818_t *dev, const uint16_t *codes, unsigned count, uint16_t *value)
++{
++	uint16_t high = fd6818_read(dev, DCS_SCAN_HI);
++	if (high & DCS_SCAN_BUSY)
++		return FD6818_TONE_NONE;
++	uint16_t low = fd6818_read(dev, DCS_SCAN_LO);
++	if ((fd6818_read(dev, DCS_SCAN_HI) ^ high) & 0xCFFFu)
++		return FD6818_TONE_NONE; // the chip refreshed its result between the two reads
++
++	// Keep all 24 capture bits. A 23-bit DCS word can occupy either window.
++	uint32_t captured = ((uint32_t)(high & 0xFFFu) << 12) | (low & 0xFFFu);
++	fd6818_tone_t type = scan_dcs_window(captured & DCS_WORD_MASK, codes, count, value);
++	if (type == FD6818_TONE_NONE)
++		type = scan_dcs_window(captured >> 1, codes, count, value);
++	return type;
++}
++
+ #if CONFIG_AM_RX
+ static bool last_in(const regval_t *t, uint16_t n, uint8_t reg, uint16_t *val)
+ {
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -20,7 +20,6 @@
+ #include "radio/pa_keyup.h"
+ #if CONFIG_MONITOR_SCAN && CONFIG_SUBTONE
+ #include "radio/tones.h"
+-#include "rf/subaudio/subaudio.h"
+ #endif
+ 
+ #define DAC_C_INIT		0x06E2u
+@@ -430,20 +429,10 @@
+ 		fd6818_set_state(&fd, FD6818_STATE_RX);
+ 		return (subtone_t){0};
+ 	}
+-	uint16_t high = fd6818_read(&fd, 0x69);
+-	if (!(high & 0x8000u)) {
+-		const uint32_t mask = 0x7FFFFFu;
+-		uint32_t word = (((uint32_t)(high & 0x0FFFu) << 12) | (fd6818_read(&fd, 0x6A) & 0x0FFFu)) & mask;
+-		for (unsigned polarity = 0; polarity < 2; polarity++, word ^= mask) {
+-			for (unsigned shift = 0; shift < 23; shift++, word = (word >> 1) | ((word & 1u) << 22)) {
+-				if ((word & 0xE00u) != 0x800u)
+-					continue;
+-				subtone_t tone = { polarity ? TONE_DCS_INV : TONE_DCS, word & 0777u };
+-				if (subaudio_dcs_word(tone.value) == word && tones_standard(&tone))
+-					return tone;
+-			}
+-		}
+-	}
++	uint16_t dcs_value;
++	fd6818_tone_t dcs = fd6818_scan_dcs(&fd, tones_dcs, TONES_DCS_COUNT, &dcs_value);
++	if (dcs != FD6818_TONE_NONE)
++		return (subtone_t){ dcs == FD6818_TONE_DCS ? TONE_DCS : TONE_DCS_INV, dcs_value };
+ 	uint16_t code = fd6818_read(&fd, 0x68);
+ 	if (!(code & 0x8000u)) {
+ 		int value = ((code & 0x1FFFu) * 125000u + 129055u) / 258111u;
+diff --git a/tests/host/fd6818Test.c b/tests/host/fd6818Test.c
+--- a/tests/host/fd6818Test.c
++++ b/tests/host/fd6818Test.c
+@@ -6,6 +6,7 @@
+ #include <string.h>
+ #include "rf/fd6818/fd6818.h"
+ #include "rf/subaudio/subaudio.h"
++#include "radio/tones.h"
+ 
+ 
+ static int failures;
+@@ -32,6 +33,7 @@
+ 	int protocol_errors;
+ 	uint16_t regs[256];
+ 	uint16_t (*css)(void);	// set: what 0x0C reads (the lock bit by set-up and time)
++	bool scan_changes;	// simulate a refreshed 0x69 after each read
+ } chip;
+ 
+ static void fake_cs(bool level)
+@@ -74,6 +76,8 @@
+ 			}
+ 			chip.reading = true;
+ 			chip.out = chip.regs[chip.shift & 0x7Fu];
++			if ((chip.shift & 0x7Fu) == 0x69u && chip.scan_changes)
++				chip.regs[0x69] ^= 1u;
+ 			if ((chip.shift & 0x7Fu) == FD6818_REG_CSS_STATUS && chip.css) {
+ 				chip.out = chip.css();
+ 			}
+@@ -818,8 +822,60 @@
+ 	CHECK(chip.protocol_errors == 0);
+ }
+ 
++static void test_scan_dcs(void)
++{
++	fd6818_t dev;
++	reset_chip();
++	fd6818_attach_variant(&dev, bus(), &fd6818_variant_b);
++	const uint32_t mask = 0x7FFFFFu;
++	uint16_t value;
++
++	// D225N and D226N have a set top bit. The former 23-bit mask lost
++	// that bit when the scanner returned the word in the upper window.
++	chip.regs[0x69] = 0x4EB5u;
++	chip.regs[0x6A] = 0x012Au;
++	CHECK(fd6818_scan_dcs(&dev, tones_dcs, TONES_DCS_COUNT, &value) == FD6818_TONE_DCS);
++	CHECK(value == 0225u);
++	for (unsigned i = 0; i < TONES_DCS_COUNT; i++) {
++		for (unsigned invert = 0; invert < 2; invert++) {
++			const fd6818_tone_t expected = invert ? FD6818_TONE_DCS_INV : FD6818_TONE_DCS;
++			uint32_t word = subaudio_dcs_word(tones_dcs[i]) ^ (invert ? mask : 0u);
++			for (unsigned phase = 0; phase < 23; phase++) {
++				const uint32_t captured[] = { word, word << 1, (word << 1) | 1u };
++				for (unsigned format = 0; format < sizeof captured / sizeof *captured; format++) {
++					chip.regs[0x69] = (captured[format] >> 12) | (format ? 0x4000u : 0u);
++					chip.regs[0x6A] = captured[format] & 0xFFFu;
++					value = 0;
++					fd6818_tone_t result = fd6818_scan_dcs(&dev, tones_dcs, TONES_DCS_COUNT, &value);
++					CHECK(result == FD6818_TONE_DCS || result == FD6818_TONE_DCS_INV);
++					if (!invert)
++						CHECK(result == expected && value == tones_dcs[i]);
++					// An inverted code can be a phase shift of another normal code.
++					uint32_t decoded = subaudio_dcs_word(value) ^ (result == FD6818_TONE_DCS_INV ? mask : 0u);
++					for (unsigned shift = 0; shift < 23 && decoded != word; shift++)
++						decoded = (decoded >> 1) | ((decoded & 1u) << 22);
++					CHECK(decoded == word);
++				}
++				word = (word >> 1) | ((word & 1u) << 22);
++			}
++		}
++	}
++
++	chip.regs[0x69] = 0xC763u; // busy, with a previous valid word still present
++	chip.regs[0x6A] = 0x0813u;
++	CHECK(fd6818_scan_dcs(&dev, tones_dcs, TONES_DCS_COUNT, &value) == FD6818_TONE_NONE);
++	chip.regs[0x69] = 0x0763u;
++	chip.scan_changes = true;
++	CHECK(fd6818_scan_dcs(&dev, tones_dcs, TONES_DCS_COUNT, &value) == FD6818_TONE_NONE);
++	chip.scan_changes = false;
++	chip.regs[0x69] = chip.regs[0x6A] = 0;
++	CHECK(fd6818_scan_dcs(&dev, tones_dcs, TONES_DCS_COUNT, &value) == FD6818_TONE_NONE);
++	CHECK(chip.protocol_errors == 0);
++}
++
+ int main(void)
+ {
++	test_scan_dcs();
+ 	test_fm_tx();
+ 	test_setup_b();
+ 	test_detect();
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -1414,8 +1414,8 @@
+ HRC7    := $(ROOT)/drivers/modem/hrc7000
+ TESTS   += fd6818Test st7567Test st7735Test st7789Test keymatrixTest sharedPttTest plugPttTest hrc7000DmrTest baofengCalTest chswitchTest
+ 
+-fd6818Test: fd6818Test.c $(ROOT)/drivers/rf/fd6818/fd6818.c $(RFBUS) $(ROOT)/drivers/rf/fd6818/fd6818_setup_b.c $(ROOT)/drivers/rf/fd6818/fd6818.h $(SUBAUDIO)
+-	$(CC) $(CFLAGS) -Wshadow -o $@ fd6818Test.c $(ROOT)/drivers/rf/fd6818/fd6818.c $(RFBUS) $(ROOT)/drivers/rf/fd6818/fd6818_setup_b.c $(SUBAUDIO)
++fd6818Test: fd6818Test.c $(ROOT)/drivers/rf/fd6818/fd6818.c $(RFBUS) $(ROOT)/drivers/rf/fd6818/fd6818_setup_b.c $(ROOT)/drivers/rf/fd6818/fd6818.h $(SUBAUDIO) $(CORE)/radio/tones.c
++	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -o $@ fd6818Test.c $(ROOT)/drivers/rf/fd6818/fd6818.c $(RFBUS) $(ROOT)/drivers/rf/fd6818/fd6818_setup_b.c $(SUBAUDIO) $(CORE)/radio/tones.c
+ 
+ st7567Test: st7567Test.c $(ROOT)/drivers/display/st7567/st7567.c $(ROOT)/drivers/display/st7567/st7567.h
+ 	$(CC) $(CFLAGS) -Wshadow -o $@ st7567Test.c $(ROOT)/drivers/display/st7567/st7567.c
