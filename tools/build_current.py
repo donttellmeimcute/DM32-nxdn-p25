@@ -435,6 +435,10 @@ def prepare(tree, dstar=False):
 	run('git', 'apply', '--binary', PATCH_DIR / 'ui-air-last-heard-scan-word-dpmr.patch', cwd=tree)
 	if dstar:
 		run('git', 'apply', '--binary', PATCH_DIR / 'dstar-tx-gmsk.patch', cwd=tree)
+	# Home: the top knob can step zones (Settings > Knob on Home), and P1/P2 can be Next/Prev channel
+	run('git', 'apply', '--binary', PATCH_DIR / 'knob-zone-channel-keys.patch', cwd=tree)
+	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
+	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'knob-zone-channel-keys-es.patch', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 

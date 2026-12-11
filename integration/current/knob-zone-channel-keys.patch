@@ -1,0 +1,343 @@
+diff --git a/core/input/keyassign.c b/core/input/keyassign.c
+index 4b76d18..bbcc2f3 100644
+--- a/core/input/keyassign.c
++++ b/core/input/keyassign.c
+@@ -23,2 +23,3 @@ static const uint8_t fn_action[KEYFN_COUNT] = {
+ 	[KEYFN_SCAN_SKIP] = ACT_SCAN_SKIP, [KEYFN_MONITOR_TOGGLE] = ACT_MONITOR_TOGGLE,
++	[KEYFN_CHANNEL_UP] = ACT_CHANNEL_UP, [KEYFN_CHANNEL_DOWN] = ACT_CHANNEL_DOWN,
+ #if CONFIG_DMR_REPLAY
+diff --git a/core/input/keyassign.h b/core/input/keyassign.h
+index 69b883e..07f6ac4 100644
+--- a/core/input/keyassign.h
++++ b/core/input/keyassign.h
+@@ -49,2 +49,4 @@ typedef enum {
+ 	KEYFN_DGID_DOWN,	// YSF: the previous DG-ID (CONFIG_YSF)
++	KEYFN_CHANNEL_UP,	// the next channel
++	KEYFN_CHANNEL_DOWN,	// the previous channel
+ 	KEYFN_COUNT
+diff --git a/core/settings/settings.h b/core/settings/settings.h
+index 927618a..f75c6c1 100644
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -409,3 +409,4 @@ static inline void settings_set_crash_contact(settings_t *s, uint16_t num)
+ 
+-// settings_t.sound_flags (bits 1..3 reserved, 0)
++// settings_t.sound_flags (bits 2..3 reserved, 0)
++#define SETTINGS_KNOB_ZONE		0x02u	// the channel knob steps the zone on Home, not the channel (0, as an older record reads: the channel)
+ #define SETTINGS_KNOB_LOCK		0x01u	// the volume knob does nothing while the keys are locked (Settings > Key lock > Knob when locked Off)
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 712171c..4fad037 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -1076,7 +1076,25 @@ static void zone_go(uint16_t zi, bool home)
+ 
+-static void zone_step(int dir)
++// The Next channel / Prev channel side keys: Home's Up and Down on a channel, or the VFO's step
++static void channel_step(int dir)
+ {
+ #if CONFIG_DUAL_WATCH
+-	if (ui_dual_zone_step(dir))	// dual watch: the selected channel's zone, and the watch goes on
++	if (ui_dual_channel_step(dir))
+ 		return;
++#endif
++	if (view->vfo)
++		radio_req_vfo_step((int8_t)dir);
++	else
++		radio_req_channel_step((int8_t)dir);
++}
++
++// count zones on: the knob's detents. The radio view only moves once the radio core has taken the request, so the
++// target is worked out from the view once, not one step at a time
++static void zone_step_by(int dir, int count)
++{
++#if CONFIG_DUAL_WATCH
++	if (ui_dual_zone_step(dir)) {	// dual watch: the selected channel's zone, and the watch goes on
++		for (int i = 1; i < count; i++)
++			ui_dual_zone_step(dir);
++		return;
++	}
+ #endif
+@@ -1087,3 +1105,8 @@ static void zone_step(int dir)
+ 	}
+-	zone_go((uint16_t)((view->zone_index + n + dir) % n), false);
++	zone_go((uint16_t)(((int)view->zone_index + (dir * count) % (int)n + (int)n) % (int)n), false);
++}
++
++static void zone_step(int dir)
++{
++	zone_step_by(dir, 1);
+ }
+@@ -1265,6 +1288,7 @@ bool ui_home_key(const input_event_t *ev)
+ 		// Settings > Keys > Up/Down on Home: the channel (default), the zone, or the talk target (DMR channels). The
+-		// arrow keys only: the channel knob always steps the channel, so the two can do different jobs (#25)
++		// arrow keys step the zone with Up/Down on Home; the channel knob follows Knob on Home (Channel by default), so the
++		// two can do different jobs (#25)
+ 		bool arrows = ev->action != ACT_ENC_STEP;
+-		if (arrows && !view->vfo && ui_st.updown == 1) {
+-			zone_step(nav_dir(ev));
++		if (((arrows && ui_st.updown == 1) || (!arrows && ui_st.knob_zone)) && !view->vfo) {
++			zone_step_by(nav_dir(ev), steps(ev));	// a fast turn is several detents, as for the channel
+ 			return true;
+@@ -2670,3 +2694,3 @@ void ui_app_init(void)
+ 					  UI_SET_ALIAS_SHOW, UI_SET_PTT_LOCKED, UI_SET_HEAR_ALL_DEFAULT, UI_SET_MESSAGE_TONE,
+-					  UI_SET_UPDOWN_HOME, UI_SET_LABEL_FIRST, UI_SET_LOW_BATTERY, UI_SET_AUTO_OFF_MIN, UI_SET_THEME, UI_SET_ACCENT,
++					  UI_SET_UPDOWN_HOME, UI_SET_KNOB_ZONE, UI_SET_LABEL_FIRST, UI_SET_LOW_BATTERY, UI_SET_AUTO_OFF_MIN, UI_SET_THEME, UI_SET_ACCENT,
+ 					  UI_SET_STRIP, UI_SET_VIBRATE, UI_SET_VOLUME, UI_SET_LANGUAGE,
+@@ -2817,2 +2841,3 @@ void ui_apply_setting(uint8_t id, int32_t v)
+ 	case UI_SET_UPDOWN_HOME: ui_st.updown = (uint8_t)(v >= 0 && v <= 2 ? v : 0); break;
++	case UI_SET_KNOB_ZONE: ui_st.knob_zone = v != 0; break;
+ 	case UI_SET_LABEL_FIRST: ui_st.label_first = v != 0; break;
+@@ -3024,2 +3049,6 @@ void ui_app_key(const input_event_t *ev)
+ 			return;
++		case ACT_CHANNEL_UP:
++		case ACT_CHANNEL_DOWN:
++			channel_step(ev->action == ACT_CHANNEL_UP ? 1 : -1);
++			return;
+ 		case ACT_SCAN:
+diff --git a/core/ui/ui_dual.c b/core/ui/ui_dual.c
+index dcfab9a..587e375 100644
+--- a/core/ui/ui_dual.c
++++ b/core/ui/ui_dual.c
+@@ -799,2 +799,10 @@ static void step_selected(int dir)
+ 
++bool ui_dual_channel_step(int dir)
++{
++	if (!dual()->on)
++		return false;
++	step_selected(dir);
++	return true;
++}
++
+ bool ui_dual_home_key(const input_event_t *ev)
+@@ -819,4 +827,8 @@ bool ui_dual_home_key(const input_event_t *ev)
+ 			return false;
+-		for (int n = ev->value < 0 ? -ev->value : ev->value; n > 0; n--)
+-			step_selected(ev->value > 0 ? 1 : -1);
++		for (int n = ev->value < 0 ? -ev->value : ev->value; n > 0; n--) {
++			if (ui_st.knob_zone)	// Settings > Keys > Knob on Home: Zone
++				ui_dual_zone_step(ev->value > 0 ? 1 : -1);
++			else
++				step_selected(ev->value > 0 ? 1 : -1);
++		}
+ 		return true;
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 6766038..401c8d9 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9168,2 +9168,3 @@ static const int16_t v_keyfn_press[] = { KEYFN_DEFAULT, KEYFN_NONE, KEYFN_MONITO
+ #endif
++					 KEYFN_CHANNEL_UP, KEYFN_CHANNEL_DOWN,
+ };
+@@ -9197,2 +9198,3 @@ static const tr_id_t n_keyfn_press[] = { TRN(VALUE_DEFAULT, "Default"), TRN(KEYF
+ #endif
++	TRN(KEYFN_VALUE_NEXT_CHANNEL, "Next channel"), TRN(KEYFN_VALUE_PREV_CHANNEL, "Prev channel"),
+ };
+@@ -9220,2 +9222,3 @@ static const int16_t v_keyfn_hold[] = { KEYFN_DEFAULT, KEYFN_NONE, KEYFN_TALK_TA
+ #endif
++					 KEYFN_CHANNEL_UP, KEYFN_CHANNEL_DOWN,
+ };
+@@ -9248,2 +9251,3 @@ static const tr_id_t n_keyfn_hold[] = { TRN(VALUE_DEFAULT, "Default"), TRN(KEYFN
+ #endif
++	TRN(KEYFN_VALUE_NEXT_CHANNEL, "Next channel"), TRN(KEYFN_VALUE_PREV_CHANNEL, "Prev channel"),
+ };
+@@ -9253,2 +9257,4 @@ static const tr_id_t n_updown[] = { TRN(SET_VALUE_UPDOWN_CHANNEL, "Channel"), TR
+ 	TRN(KEYFN_VALUE_TALK_TARGET, "Talk target") };
++static const int16_t v_knob[] = { 0, 1 };
++static const tr_id_t n_knob[] = { TRN(SET_VALUE_UPDOWN_CHANNEL, "Channel"), TRN(WORD_ZONE, "Zone") };
+ #if CONFIG_VFO
+@@ -9610,2 +9616,3 @@ static const set_item_t s_keys[] = {
+ 	LIST(TRN(SET_LABEL_UP_DOWN_ON_HOME, "Up/Down on Home"), NULL, UI_SET_UPDOWN_HOME, v_updown, n_updown),
++	LIST(TRN(SET_LABEL_KNOB_ON_HOME, "Knob on Home"), "channel knob zone", UI_SET_KNOB_ZONE, v_knob, n_knob),
+ #if CONFIG_KEY_ASSIGN
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index 5ba9858..8993b45 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -224,2 +224,3 @@ void ui_dual_ab_key(void);			// the A/B key: the other channel (a toast when the
+ bool ui_dual_zone_step(int dir);		// the zone keys: the selected channel's zone (false: the watch is off)
++bool ui_dual_channel_step(int dir);	// the channel keys: the selected pane's next / previous channel (same)
+ bool ui_dual_zone_home(void);			// the Home zone key: the selected channel to the first zone (same)
+diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
+index e0bbe7d..fce495f 100644
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -156,2 +156,3 @@ typedef struct {
+ 	bool vibrate;		// vibrate for messages, calls to us, emergencies (Settings > Sound, CONFIG_VIBRATE)
++	bool knob_zone;		// the channel knob steps the zone on Home (Settings > Keys, a side key)
+ 	uint8_t updown;		// what Up / Down change on Home: 0 channel, 1 zone, 2 talk target (Settings > Keys)
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 86047dc..a4509e3 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -521,2 +521,3 @@ typedef enum {
+ 	UI_SET_AIRBAND_STEP,
++	UI_SET_KNOB_ZONE,	// the channel knob steps the zone on Home, 1 on, 0 the channel (Settings > Keys; sound_flags SETTINGS_KNOB_ZONE)
+ 	UI_SET_COUNT
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 34818ed..1953c55 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -207,2 +207,5 @@ int32_t ui_svc_setting_get(uint8_t id)
+ 		return radio_volume_step(st.volume);
++	case UI_SET_KNOB_ZONE:
++		settings_read(&st);
++		return (st.sound_flags & SETTINGS_KNOB_ZONE) != 0;
+ 	case UI_SET_KNOB_WHEN_LOCKED:
+@@ -727,2 +730,8 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ 		return true;
++	case UI_SET_KNOB_ZONE:
++		st = settings_begin();
++		st->sound_flags = (uint8_t)(value != 0 ? st->sound_flags | SETTINGS_KNOB_ZONE :
++						 st->sound_flags & ~SETTINGS_KNOB_ZONE);
++		settings_end(hal_millis());
++		return true;
+ 	case UI_SET_KNOB_WHEN_LOCKED:
+diff --git a/docs/spec/ui.md b/docs/spec/ui.md
+index 80e8380..b35be06 100644
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -511,2 +511,3 @@ position in the list is its role. Each role has a press and a long press, and ea
+ | DG-ID up (23), DG-ID down (24) | DGID_UP, DGID_DOWN (`CONFIG_YSF`): the YSF channel's or VFO's DG-ID one step, 0 to 99 round, through the request the Quick code selector sends (`ui_svc_air_code`); a DG-ID the field holds above 99 goes to the end it steps toward. Other modes: a toast, nothing changes | yes | yes |
++| Next channel (25), Prev channel (26) | CHANNEL_UP, CHANNEL_DOWN: the next or previous channel, as Up/Down step it on Home (the VFO frequency on the VFO, the selected pane in dual watch) | yes | yes |
+ 
+diff --git a/docs/user/17-settings.md b/docs/user/17-settings.md
+index 2ef493f..452c96a 100644
+--- a/docs/user/17-settings.md
++++ b/docs/user/17-settings.md
+@@ -172,4 +172,5 @@ For a repeater that always needs the tone, turn on **Tone burst** in the channel
+ | Up/Down on Home | Channel, Zone, Talk target | Channel | What **Up** and **Down** change on Home. Talk target steps through the channel's contact and its listen list on DMR channels. On FM channels they change the channel | Works |
+-| One row per key, named as on the radio (SK1, SK2, ...) | Default, Nothing, Monitor, Talk target, Power level, Next zone, Prev zone, Scan, Key lock, Home zone, Tone burst, Copy to VFO, VFO/Channel, Call back, TG name / number, Scan skip, Monitor toggle, DG-ID up, DG-ID down | Default | What a press of the key does. Default is what the [key roles](23-radios.md#key-roles) say. Monitor opens the squelch while you hold the key on FM, and turns digital monitor on or off on DMR. Key lock locks and unlocks the keys. Call back talks to the last call heard. Home zone goes to the codeplug's first zone: put your home zone first in the CPS. Copy to VFO copies the channel to the VFO and opens it ([the VFO](07-channels-zones-vfo.md#copy-a-channel-to-the-vfo)); in the VFO it says "Already in VFO". VFO/Channel goes between the channel and the VFO, as a **VFO/MR** key does ([the VFO](07-channels-zones-vfo.md#the-vfo)). TG name / number switches Home's talk line between the talkgroup's name first and its number first (Settings > Display > Talkgroup name first). The list offers both on radios with a VFO | Works |
+-| The key's name and "hold" (SK1 hold, ...) | Default, Nothing, Talk target, Power level, Next zone, Prev zone, Scan, Emergency, Key lock, Home zone, Copy to VFO, VFO/Channel, Call back, TG name / number, Scan skip, Monitor toggle, DG-ID up, DG-ID down | Default | What holding the key does. Emergency needs a 1.5 s hold. With Monitor as the press, **Monitor toggle** and **Scan skip** also work on an FM hold. Monitor toggle leaves the squelch open after release; hold it again to close it. Other hold functions work on digital channels | Works |
++| Knob on Home | Channel, Zone | Channel | What the **channel knob** changes on Home (not the volume knob): the channel, or the zone. Only on Home, on a channel: the VFO, lists and menus are unchanged. With dual watch it changes the selected pane's zone. Up/Down on Home keeps its own setting | Works |
++| One row per key, named as on the radio (SK1, SK2, ...) | Default, Nothing, Monitor, Talk target, Power level, Next zone, Prev zone, Scan, Key lock, Home zone, Tone burst, Copy to VFO, VFO/Channel, Call back, TG name / number, Scan skip, Monitor toggle, DG-ID up, DG-ID down, Next channel, Prev channel | Default | What a press of the key does. Default is what the [key roles](23-radios.md#key-roles) say. Monitor opens the squelch while you hold the key on FM, and turns digital monitor on or off on DMR. Key lock locks and unlocks the keys. Call back talks to the last call heard. Home zone goes to the codeplug's first zone: put your home zone first in the CPS. Copy to VFO copies the channel to the VFO and opens it ([the VFO](07-channels-zones-vfo.md#copy-a-channel-to-the-vfo)); in the VFO it says "Already in VFO". VFO/Channel goes between the channel and the VFO, as a **VFO/MR** key does ([the VFO](07-channels-zones-vfo.md#the-vfo)). TG name / number switches Home's talk line between the talkgroup's name first and its number first (Settings > Display > Talkgroup name first). The list offers both on radios with a VFO | Works |
++| The key's name and "hold" (SK1 hold, ...) | Default, Nothing, Talk target, Power level, Next zone, Prev zone, Scan, Emergency, Key lock, Home zone, Copy to VFO, VFO/Channel, Call back, TG name / number, Scan skip, Monitor toggle, DG-ID up, DG-ID down, Next channel, Prev channel | Default | What holding the key does. Emergency needs a 1.5 s hold. With Monitor as the press, **Monitor toggle** and **Scan skip** also work on an FM hold. Monitor toggle leaves the squelch open after release; hold it again to close it. Other hold functions work on digital channels | Works |
+ 
+@@ -199,2 +200,5 @@ Monitor key is tapped; it is not saved across a restart. On digital channels it
+ assigned to SK1 or SK2, on a press or a hold, without changing the other slot. Existing defaults stay unchanged.
++**Next channel** and **Prev channel** step the channel as Up and Down do on Home: on the VFO the frequency, in dual watch the
++selected pane. Together with **Knob on Home** set to Zone they put the zones on the knob and the channels on a pair of keys,
++for example P1 and P2.
+ 
+diff --git a/hal/hal_input.h b/hal/hal_input.h
+index 7c026d9..ca1415e 100644
+--- a/hal/hal_input.h
++++ b/hal/hal_input.h
+@@ -37,2 +37,3 @@ typedef enum {
+ 	ACT_DGID_DOWN,		// YSF: the previous DG-ID
++	ACT_CHANNEL_UP, ACT_CHANNEL_DOWN,	// the next / previous channel (side key functions)
+ 	ACT_COUNT
+diff --git a/tests/host/keyassignTest.c b/tests/host/keyassignTest.c
+index 1f41ecb..5060575 100644
+--- a/tests/host/keyassignTest.c
++++ b/tests/host/keyassignTest.c
+@@ -159,2 +159,3 @@ static void test_toggles(void)
+ #endif
++		{ KEYFN_CHANNEL_UP, 25, ACT_CHANNEL_UP }, { KEYFN_CHANNEL_DOWN, 26, ACT_CHANNEL_DOWN },
+ 	};
+@@ -163,4 +164,5 @@ static void test_toggles(void)
+ 	      KEYFN_POWER == 4 && KEYFN_ZONE_UP == 5 && KEYFN_ZONE_DOWN == 6 && KEYFN_SCAN == 7 && KEYFN_EMERGENCY == 8);
+-	CHECK(KEYFN_HEAR_ALL == 9 && KEYFN_MONITOR_LATCH == 10 && KEYFN_DMR_REPLAY == 20 && KEYFN_COUNT == 25);
++	CHECK(KEYFN_HEAR_ALL == 9 && KEYFN_MONITOR_LATCH == 10 && KEYFN_DMR_REPLAY == 20 && KEYFN_COUNT == 27);
+ 	CHECK(KEYFN_SCAN_SKIP == 21 && KEYFN_MONITOR_TOGGLE == 22 && KEYFN_DGID_UP == 23 && KEYFN_DGID_DOWN == 24);
++	CHECK(KEYFN_CHANNEL_UP == 25 && KEYFN_CHANNEL_DOWN == 26);
+ 	for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) {
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index c711d55..d3b0b1a 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -5667,2 +5667,12 @@ static void test_ui_settings(void)
+ 	CHECK(ui_svc_setting_set(UI_SET_UPDOWN_HOME, 7) && ui_svc_setting_get(UI_SET_UPDOWN_HOME) == 2);
++	// Knob on Home: its own bit of sound_flags, so Knob when locked and the tone bits keep their values
++	CHECK(ui_svc_setting_get(UI_SET_KNOB_ZONE) == 0);
++	CHECK(ui_svc_setting_set(UI_SET_KNOB_WHEN_LOCKED, 0) && ui_svc_setting_set(UI_SET_KNOB_ZONE, 5));
++	CHECK(ui_svc_setting_get(UI_SET_KNOB_ZONE) == 1 && ui_svc_setting_get(UI_SET_KNOB_WHEN_LOCKED) == 0);
++	settings_read(&sv);
++	CHECK((sv.sound_flags & 0x03u) == (SETTINGS_KNOB_ZONE | SETTINGS_KNOB_LOCK));
++	CHECK(ui_svc_setting_set(UI_SET_KNOB_WHEN_LOCKED, 1) && ui_svc_setting_get(UI_SET_KNOB_ZONE) == 1);
++	CHECK(ui_svc_setting_set(UI_SET_KNOB_ZONE, 0) && ui_svc_setting_get(UI_SET_KNOB_ZONE) == 0);
++	settings_read(&sv);
++	CHECK((sv.sound_flags & 0x03u) == 0);
+ #if CONFIG_CRASH_REPORT
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index f6b193e..a195661 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -3224,2 +3224,3 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ 	ui_svc_setting_set(UI_SET_UPDOWN_HOME, 0);
++	ui_svc_setting_set(UI_SET_KNOB_ZONE, 0);
+ 	ui_svc_setting_set(UI_SET_VFO_STEP, 0);
+@@ -3280,2 +3281,3 @@ static const struct { const char *name; uint8_t action; } keys[] = {
+ 	{ "labelkey", ACT_TALK_LABEL },
++	{ "chupkey", ACT_CHANNEL_UP }, { "chdownkey", ACT_CHANNEL_DOWN },	// Next channel / Prev channel side keys
+ 	{ "skipkey", ACT_SCAN_SKIP }, { "monkey", ACT_MONITOR_TOGGLE },
+@@ -3293,3 +3295,4 @@ static bool on_map(uint8_t action, bool lng)
+ 	    action == ACT_AB || action == ACT_TALK_TARGET || action == ACT_TALK_LABEL || action == ACT_DMR_REPLAY ||
+-	    action == ACT_SCAN_SKIP || action == ACT_MONITOR_TOGGLE || action == ACT_DGID_UP || action == ACT_DGID_DOWN)
++	    action == ACT_SCAN_SKIP || action == ACT_MONITOR_TOGGLE || action == ACT_DGID_UP || action == ACT_DGID_DOWN ||
++	    action == ACT_CHANNEL_UP || action == ACT_CHANNEL_DOWN)
+ 		// any side key can be set to send these; the few-key map has none, but a radio with side keys and no QUICK key
+@@ -3308,3 +3311,4 @@ static bool press(const char *name, bool lng, char *err, size_t len)
+ {
+-	if (strcmp(name, "enc+") == 0 || strcmp(name, "enc-") == 0) {
++	if (strcmp(name, "enc+") == 0 || strcmp(name, "enc-") == 0 || strcmp(name, "enc2+") == 0 ||
++	    strcmp(name, "enc2-") == 0) {
+ 		if (!(board.caps & CAP_ENCODER)) {
+@@ -3313,3 +3317,4 @@ static bool press(const char *name, bool lng, char *err, size_t len)
+ 		}
+-		input_event_t ev = { ACT_ENC_STEP, GESTURE_DOWN, (int8_t)(name[3] == '+' ? 1 : -1), false };
++		int detents = name[3] == '2' ? 2 : 1;	// "enc2+": a fast turn, two detents in one event
++		input_event_t ev = { ACT_ENC_STEP, GESTURE_DOWN, (int8_t)(name[strlen(name) - 1] == '+' ? detents : -detents), false };
+ 		presses++;
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 068f937..2f34822 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1560,11 +1560,11 @@ static const flow_t flows_k[] = {
+ 	// Side keys (Settings > Keys rows 4-9, core/input/keyassign.h; set42 = side key 1 ... set47 = top key hold)
+-	{ "K side key 1: the next choice", "ok 7 8", "down down down ok", "set42=1 shows=Nothing", 4, false },
++	{ "K side key 1: the next choice", "ok 7 8", "down down down down ok", "set42=1 shows=Nothing", 5, false },
+ #if CONFIG_FM_TX_TONES
+-	{ "K side key 1: tone burst", "ok 7 8 down down down ok ok ok ok ok ok ok ok ok", "ok",
++	{ "K side key 1: tone burst", "ok 7 8 down down down down ok ok ok ok ok ok ok ok ok", "ok",
+ 	  "set42=18 shows=Tone_burst", 1, false },
+ #endif
+-	{ "K side key 1: monitor", "ok 7 8 down down down ok", "ok", "set42=2", 1, false },
+-	{ "K side key 1 hold while it monitors (DMR)", "ok 7 8", "down down down down ok", "set43=1", 5, false },
+-	{ "K side key 1 hold once it doesn't", "ok 7 8 down down down ok down", "ok", "set43=1", 1, false },
+-	{ "K side key 2 hold", "ok 7 8", "down down down down down down ok", "set45=1", 7, false },
++	{ "K side key 1: monitor", "ok 7 8 down down down down ok", "ok", "set42=2", 1, false },
++	{ "K side key 1 hold while it monitors (DMR)", "ok 7 8", "down down down down down ok", "set43=1", 6, false },
++	{ "K side key 1 hold once it doesn't", "ok 7 8 down down down down ok down", "ok", "set43=1", 1, false },
++	{ "K side key 2 hold", "ok 7 8", "down down down down down down down ok", "set45=1", 8, false },
+ 	{ "K top key hold: emergency after scan", "ok 7 8 up ok ok ok ok ok ok", "ok", "set47=8 shows=Emergency", 1,
+@@ -1577,3 +1577,3 @@ static const flow_t flows_k[] = {
+ 	  1, false },
+-	{ "K top key hold wraps to default", "ok 7 8 up ok ok ok ok ok ok ok ok ok ok ok ok ok ok ok ok ok"
++	{ "K top key hold wraps to default", "ok 7 8 up ok ok ok ok ok ok ok ok ok ok ok ok ok ok ok ok ok ok ok"
+ #if CONFIG_DMR_REPLAY
+@@ -1762,2 +1762,20 @@ static const flow_t flows_k[] = {
+ 	  "zone=0 pos=4 screen=home", 1, false },
++	// Settings > Keys > Knob on Home (the row after Up/Down on Home): the channel knob steps the zone
++	{ "N Knob on Home: zone", "ok 7 8 down down down ok long:back", "enc+", "zone=1 screen=home", 1, false },
++	{ "N Knob on Home: zone, and back a zone", "ok 7 8 down down down ok long:back", "enc+ enc-", "zone=0 screen=home", 2,
++	  false },
++	{ "N Knob on Home: zone, a fast turn steps two zones", "ok 7 8 down down down ok long:back", "enc2+", "zone=2 screen=home", 1,
++	  false },
++	{ "N Knob on Home: zone leaves Up/Down on the channel", "ok 7 8 down down down ok long:back", "up",
++	  "zone=0 pos=4 screen=home", 1, false },
++	{ "N Knob on Home: Channel again", "ok 7 8 down down down ok ok long:back", "enc+", "zone=0 pos=4 screen=home", 1, false },
++	// Next channel / Prev channel side keys (P1 and P2 on the DM-32UV): the channel moves, whatever the knob does
++	{ "N channel key: next channel", "", "chupkey", "zone=0 pos=4 screen=home", 1, false },
++	{ "N channel key: previous channel", "", "chdownkey", "zone=0 pos=2 screen=home", 1, false },
++	{ "N channel key with the knob on Zone: the channel, not the zone", "ok 7 8 down down down ok long:back", "chupkey",
++	  "zone=0 pos=4 screen=home", 1, false },
++	{ "N knob on Zone, channel key: zones on the knob, channels on the key", "ok 7 8 down down down ok long:back",
++	  "enc+ chupkey", "zone=1 pos=2 screen=home", 2, false },
++	{ "N knob on Zone: the first channel of the next zone", "ok 7 8 down down down ok long:back", "enc+", "zone=1 pos=1 screen=home", 1,
++	  false },
+ 	{ "N Up/Down on zone: Up steps the zone", "ok 7 8 down down ok long:back", "up", "zone=1 screen=home", 1, false },
+@@ -1801,3 +1819,3 @@ static const flow_t flows_f[] = {
+ 	// No programmable keys: the Keys group ends at its three general rows (ui.md 3.1)
+-	{ "F no key rows without keys", "ok up ok up up up up ok", "down down down", "focus=Long hides=Key_1", 3, false },
++	{ "F no key rows without keys", "ok up ok up up up up ok", "down down down down", "focus=Long hides=Key_1", 4, false },
+ #if CONFIG_ZONE_EDIT

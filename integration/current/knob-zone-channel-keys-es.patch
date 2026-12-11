@@ -1,0 +1,19 @@
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index f65d377..25e0aab 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -4602,3 +4602,3 @@ msgctxt "KEYFN_VALUE_NEXT_CHANNEL"
+ msgid "Next channel"
+-msgstr ""
++msgstr "Canal siguiente"
+ 
+@@ -4607,3 +4607,3 @@ msgctxt "KEYFN_VALUE_PREV_CHANNEL"
+ msgid "Prev channel"
+-msgstr ""
++msgstr "Canal anterior"
+ 
+@@ -5122,3 +5122,3 @@ msgctxt "SET_LABEL_KNOB_ON_HOME"
+ msgid "Knob on Home"
+-msgstr ""
++msgstr "Perilla en Inicio"
+ 
