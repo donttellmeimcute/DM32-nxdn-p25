@@ -21,7 +21,7 @@ index fef0a1f..96adba3 100644
  
  static int8_t volume(void)
 diff --git a/core/settings/settings.h b/core/settings/settings.h
-index a15bbc2..ddbaf17 100644
+index a15bbc2..8075d25 100644
 --- a/core/settings/settings.h
 +++ b/core/settings/settings.h
 @@ -251,7 +251,7 @@ typedef struct {
@@ -29,16 +29,16 @@ index a15bbc2..ddbaf17 100644
  	uint8_t vfo_nxdn_key[2];
  	uint8_t vfo_dmr_kid[2];
 -	uint8_t classic_style;	// 0: Pink, 1: RadioFoundry, 2: Centered Home, 3: Factory Classic
-+	uint8_t classic_style;	// 0: Pink, 1: RadioFoundry, 2: Centered Home, 3: Factory Classic, 4: Custom, 5: Custom Tan, 6: Custom Olive, 7: Custom Navy, 8: Custom Dark, 9-11: Purple, Blue, Gray, 12: Green, 13: Light Blue, 14: Red White Blue, 15: Oklahoma
++	uint8_t classic_style;	// 0: Pink, 1: RadioFoundry, 2: Centered Home, 3: Factory Classic, 4: Custom, 5: Custom Tan, 6: Custom Olive, 7: Custom Navy, 8: Custom Dark, 9-11: Purple, Blue, Gray, 12: Green, 13: Light Blue, 14: Red White Blue, 15: Oklahoma, 16: Matrix, 17: Redline
  	// 0: default; 1..20: legacy 25 ms units. The adaptive setting has its own stored value.
  	uint8_t zone_scan_dwell_25ms;	// was reserved_vfo
  	uint8_t home_name_first;	// 1: emphasize the memory channel name in Pink Home
 diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
 new file mode 100644
-index 0000000..e560e72
+index 0000000..869cfa0
 --- /dev/null
 +++ b/core/ui/custom_ui.inc
-@@ -0,0 +1,1119 @@
+@@ -0,0 +1,1166 @@
 +// SPDX-License-Identifier: MIT
 +// Copyright (c) 2026 The RadioFoundry Authors
 +// Copyright (c) 2026 Custom UI author (changes)
@@ -85,7 +85,7 @@ index 0000000..e560e72
 +	return ui_style >= UI_STYLE_CUSTOM && ui_style_available();
 +}
 +
-+static struct { color_t box, tan, ink, dim, line, sel, edit, heard, tag, tag_line, tag_ink, rx, rxink, tx, sel_line; } cu_p;
++static struct { color_t box, tan, ink, dim, line, sel, edit, heard, tag, tag_line, tag_ink, rx, rxink, tx, sel_line, box_line; } cu_p;
 +
 +static void cu_pal(void)
 +{
@@ -102,6 +102,7 @@ index 0000000..e560e72
 +	cu_p.rxink = CU_ONCOL;
 +	cu_p.tx = CU_RED;
 +	cu_p.sel_line = 0;	// 0: no border round the selected bubble
++	cu_p.box_line = 0;	// 0: no outline round the plain bubbles
 +	switch (ui_style) {
 +	case UI_STYLE_CUSTOM_TAN:	// the two swapped; the black screen keeps tan text
 +		cu_p.box = cu_p.heard = RGB565(201, 191, 159);
@@ -172,6 +173,22 @@ index 0000000..e560e72
 +		cu_p.dim = RGB565(217, 168, 160);
 +		cu_p.line = RGB565(176, 110, 104);
 +		goto text_colour;
++	case UI_STYLE_CUSTOM_MATRIX:	// black with green outlines and text; a call is white
++		cu_p.box = RGB565(0, 0, 8);	// black, a shade off the screen black so that it can be told apart
++		cu_p.tan = cu_p.sel = cu_p.box_line = cu_p.heard = cu_p.tag_line = cu_p.tag_ink = RGB565(31, 214, 58);
++		cu_p.ink = cu_p.rxink = RGB565(8, 8, 10);
++		cu_p.dim = RGB565(21, 122, 40);
++		cu_p.line = RGB565(14, 90, 28);
++		cu_p.rx = CU_WHITE;
++		break;
++	case UI_STYLE_CUSTOM_REDLINE:	// black with red outlines and text; a transmission is white
++		cu_p.box = RGB565(0, 0, 8);
++		cu_p.tan = cu_p.sel = cu_p.box_line = cu_p.heard = cu_p.tag_line = cu_p.tag_ink = RGB565(255, 42, 31);
++		cu_p.ink = RGB565(8, 8, 10);
++		cu_p.dim = RGB565(143, 26, 20);
++		cu_p.line = RGB565(100, 20, 16);
++		cu_p.tx = CU_WHITE;
++		break;
 +	case UI_STYLE_CUSTOM_GREEN:	// green bubbles, white text and selection; a call turns black, a transmission white
 +		cu_p.box = CU_GREEN;
 +		cu_p.tan = CU_WHITE;
@@ -223,7 +240,7 @@ index 0000000..e560e72
 +}
 +
 +// A filled rectangle with round corners of radius r: one fill per corner row
-+static void cu_bubble(int x, int y, int w, int h, int r, color_t c)
++static void cu_bubble_fill(int x, int y, int w, int h, int r, color_t c)
 +{
 +	if (w <= 0 || h <= 0)
 +		return;
@@ -243,8 +260,17 @@ index 0000000..e560e72
 +// An outlined bubble: t pixels of c around an inside of `inner`
 +static void cu_bubble_outline(int x, int y, int w, int h, int r, int t, color_t c, color_t inner)
 +{
-+	cu_bubble(x, y, w, h, r, c);
-+	cu_bubble(x + t, y + t, w - 2 * t, h - 2 * t, r > t ? r - t : 1, inner);
++	cu_bubble_fill(x, y, w, h, r, c);
++	cu_bubble_fill(x + t, y + t, w - 2 * t, h - 2 * t, r > t ? r - t : 1, inner);
++}
++
++// A bubble; in the outlined styles (Matrix, Redline) the plain bubble colour is drawn as an outline
++static void cu_bubble(int x, int y, int w, int h, int r, color_t c)
++{
++	if (c == cu_p.box && cu_p.box_line != 0)
++		cu_bubble_outline(x, y, w, h, r, 2, cu_p.box_line, c);
++	else
++		cu_bubble_fill(x, y, w, h, r, c);
 +}
 +
 +// A bubble: the selected one gets a border in styles that have one
@@ -381,6 +407,27 @@ index 0000000..e560e72
 +		x += g->adv;
 +	}
 +	return x;
++}
++
++// Saira for the pages that keep the stock layout: each character goes in the middle of the firmware cell it would
++// have filled, so the pages' fit and wrap math holds. Capitals sit on the cell's centre line
++static bool cu_cell(const font_t *f, int x, int y, uint8_t c, color_t fg)
++{
++	int i = cu_face(cu_slot_px(f));
++	while (i > 0 && cu_glyph(&cu_saira[i], 'W')->adv > f->w)	// no wider than the cell: a big font's cells are narrow
++		i--;
++	const cu_sface_t *fc = &cu_saira[i];
++	const cu_sglyph_t *g = cu_glyph(fc, c);
++	if (g == NULL || c == ' ')
++		return g != NULL;
++	char t[2] = { (char)c, 0 };
++	cu_draw(fc, x + (f->w - g->adv) / 2, y + f->h / 2 + fc->cap / 2, t, fg);
++	return true;
++}
++
++void ui_custom_cells(bool on)
++{
++	gfx_cell_hook = on && custom_ui_enabled() ? cu_cell : NULL;
 +}
 +
 +enum { CU_LEFT, CU_CENTER, CU_RIGHT };
@@ -2459,6 +2506,54 @@ index 0000000..5be8054
 +	{ 44, 31, 10, 0x5a, saira_44_g, saira_44_bits }, // cap height 31
 +};
 +#define CU_SAIRA_COUNT (int)(sizeof cu_saira / sizeof cu_saira[0])
+diff --git a/core/ui/gfx.c b/core/ui/gfx.c
+index 1362d34..526ea23 100644
+--- a/core/ui/gfx.c
++++ b/core/ui/gfx.c
+@@ -536,6 +536,10 @@ static int text_w(const font_t *f, const char *s)
+ }
+ #endif
+ 
++// A style's own lettering for the cells gfx_text draws: it gets the cell and returns true when it drew the glyph.
++// Cell widths stay the font's, so every fit and wrap calculation is unchanged
++bool (*gfx_cell_hook)(const font_t *f, int x, int y, uint8_t c, color_t fg);
++
+ static int text(const font_t *f, int x, int y, const char *s, color_t fg, bool opaque, color_t bg)
+ {
+ 	char first[ALT_TEXT_MAX];
+@@ -563,6 +567,11 @@ static int text(const font_t *f, int x, int y, const char *s, color_t fg, bool o
+ 		}
+ 		if (opaque)
+ 			gfx_fill(x, y, adv, f->h, bg);
++		if (cp <= 0xFF && gfx_cell_hook != NULL && gfx_cell_hook(f, x, y, (uint8_t)cp, fg)) {
++			s += seq;
++			x += adv;
++			continue;
++		}
+ 		const uint8_t *g;
+ 		int top = 0, rows = 0;
+ 		if (cp > 0xFF) {
+@@ -622,6 +631,8 @@ static int text(const font_t *f, int x, int y, const char *s, color_t fg, bool o
+ 			continue;
+ 		if (opaque)
+ 			gfx_fill(x, y, f->w, f->h, bg);
++		if (gfx_cell_hook != NULL && gfx_cell_hook(f, x, y, (uint8_t)*s, fg))
++			continue;
+ 		int top, rows;
+ 		const uint8_t *g = font_glyph(f, (uint8_t)*s, &top, &rows);
+ 		if (g == NULL) {
+diff --git a/core/ui/gfx.h b/core/ui/gfx.h
+index 57e995a..a4d7ad8 100644
+--- a/core/ui/gfx.h
++++ b/core/ui/gfx.h
+@@ -79,6 +79,7 @@ int gfx_text(const font_t *f, int x, int y, const char *s, color_t fg);
+ // The same with each glyph cell filled with bg first
+ int gfx_text_bg(const font_t *f, int x, int y, const char *s, color_t fg, color_t bg);
+ int gfx_text_width(const font_t *f, const char *s);
++extern bool (*gfx_cell_hook)(const font_t *f, int x, int y, uint8_t c, color_t fg);
+ // Text alternates (font.h): s with every group at its alternative number level (or its last one) into out; *more says
+ // whether a higher level would give something different. Returns the length
+ size_t gfx_text_alt(const char *s, int level, char *out, size_t cap, bool *more);
 diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
 index 54e80df..9823c9e 100644
 --- a/core/ui/lang/es.po
@@ -2760,7 +2855,7 @@ index 65b4dd2..22885b2 100644
  msgctxt "DMR_REPLAY_OFF"
  msgid "Enable Record calls first"
 diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
-index b74d90a..ca9c8d8 100644
+index b74d90a..9ee0b1b 100644
 --- a/core/ui/ui_app.c
 +++ b/core/ui/ui_app.c
 @@ -1331,6 +1331,8 @@ bool ui_home_key(const input_event_t *ev)
@@ -2919,6 +3014,20 @@ index b74d90a..ca9c8d8 100644
  			ui_dual_ab_key();
  			return;
  #endif
+@@ -3600,9 +3615,11 @@ static void draw_screen(void)
+ 	}
+ #endif
+ 	const ui_scr_def_t *d = ui_scr[stack[sp].scr];
+-	if (d->draw != NULL)
++	if (d->draw != NULL) {
++		ui_custom_cells(true);	// Custom styles: Saira on the pages that keep the stock layout
+ 		d->draw();
+-	else
++		ui_custom_cells(false);
++	} else
+ 		list_draw(d);
+ }
+ 
 diff --git a/core/ui/ui_dual.c b/core/ui/ui_dual.c
 index dcfab9a..7c74eec 100644
 --- a/core/ui/ui_dual.c
@@ -2933,16 +3042,17 @@ index dcfab9a..7c74eec 100644
          sb_str(&b, "T");
          if (ch.tx_tone.type == TONE_NONE) sb_chr(&b, '-'); else sb_tone(&b, &ch.tx_tone);
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index ecf36cc..9770052 100644
+index ecf36cc..2b25374 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
-@@ -9058,9 +9058,18 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
+@@ -9058,9 +9058,20 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
  };
  #if CONFIG_UI_COLOR
  #if CONFIG_UI_KAWAII
 -static const int16_t v_style[] = { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY };
 +static const int16_t v_style[] = { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY, UI_STYLE_CUSTOM, UI_STYLE_CUSTOM_TAN, UI_STYLE_CUSTOM_OLIVE, UI_STYLE_CUSTOM_NAVY, UI_STYLE_CUSTOM_DARK,
-+	UI_STYLE_CUSTOM_PURPLE, UI_STYLE_CUSTOM_BLUE, UI_STYLE_CUSTOM_GRAY, UI_STYLE_CUSTOM_GREEN, UI_STYLE_CUSTOM_SKY, UI_STYLE_CUSTOM_RWB, UI_STYLE_CUSTOM_OU };
++	UI_STYLE_CUSTOM_PURPLE, UI_STYLE_CUSTOM_BLUE, UI_STYLE_CUSTOM_GRAY, UI_STYLE_CUSTOM_GREEN, UI_STYLE_CUSTOM_SKY, UI_STYLE_CUSTOM_RWB, UI_STYLE_CUSTOM_OU,
++	UI_STYLE_CUSTOM_MATRIX, UI_STYLE_CUSTOM_REDLINE };
  static const tr_id_t n_style[] = { TRN(SET_VALUE_ACCENT_PINK, "Pink"), TRX(SET_VALUE_STYLE_CLASSIC, "RadioFoundry"),
 -	TRN(SET_VALUE_STYLE_CENTERED, "Centered Home"), TRX(SET_VALUE_STYLE_FACTORY, "Factory Classic") };
 +	TRN(SET_VALUE_STYLE_CENTERED, "Centered Home"), TRX(SET_VALUE_STYLE_FACTORY, "Factory Classic"),
@@ -2953,7 +3063,8 @@ index ecf36cc..9770052 100644
 +	TRX(SET_VALUE_STYLE_CUSTOM_GREEN, "Custom Green"),
 +	TRX(SET_VALUE_STYLE_CUSTOM_SKY, "Custom Light Blue"),
 +	TRX(SET_VALUE_STYLE_CUSTOM_RWB, "Custom Red White Blue"),
-+	TRX(SET_VALUE_STYLE_CUSTOM_OU, "Custom Oklahoma") };
++	TRX(SET_VALUE_STYLE_CUSTOM_OU, "Custom Oklahoma"),
++	TRX(SET_VALUE_STYLE_CUSTOM_MATRIX, "Matrix"), TRX(SET_VALUE_STYLE_CUSTOM_REDLINE, "Redline") };
  #endif
  static const int16_t v_theme[] = { UI_THEME_DARK, UI_THEME_LIGHT, UI_THEME_HIGH_CONTRAST, UI_THEME_NIGHT,
  	UI_THEME_BLACK_ORANGE };
@@ -3039,8 +3150,24 @@ index 9c0a4a1..ba3e651 100644
  #endif
 +
 +#include "custom_ui.inc"
+diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
+index e0bbe7d..4f6d2d4 100644
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -246,6 +246,11 @@ extern uint32_t ui_hint_draws;
+ int ui_draw_top(const radio_view_t *v, const ui_state_t *s, const char *prefix, const char *name);
+ void ui_draw_title(const font_t *f, int x, int y, int max_w, const char *prefix, const char *name, color_t c);
+ void ui_draw_hint(const char *text, bool toast);
++#if CONFIG_UI_KAWAII
++void ui_custom_cells(bool on);	// Custom styles: the stock-layout pages draw in the style's font
++#else
++#define ui_custom_cells(on) ((void)0)
++#endif
+ // The bottom row: the toast if there is one, else the hint (unless hints are off)
+ void ui_draw_bottom(const ui_state_t *s, const char *hint);
+ // The banner, if one is up, over the lower part of the screen
 diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
-index 297c362..f65a8ba 100644
+index 297c362..5cb4d6b 100644
 --- a/core/ui/ui_svc.h
 +++ b/core/ui/ui_svc.h
 @@ -517,7 +517,8 @@ typedef enum {
@@ -3048,7 +3175,7 @@ index 297c362..f65a8ba 100644
  
  // UI_SET_CLASSIC_STYLE values. Keep the stored values for Pink and RadioFoundry.
 -enum { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY, UI_STYLE_COUNT };
-+enum { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY, UI_STYLE_CUSTOM, UI_STYLE_CUSTOM_TAN, UI_STYLE_CUSTOM_OLIVE, UI_STYLE_CUSTOM_NAVY, UI_STYLE_CUSTOM_DARK, UI_STYLE_CUSTOM_PURPLE, UI_STYLE_CUSTOM_BLUE, UI_STYLE_CUSTOM_GRAY, UI_STYLE_CUSTOM_GREEN, UI_STYLE_CUSTOM_SKY, UI_STYLE_CUSTOM_RWB, UI_STYLE_CUSTOM_OU,
++enum { UI_STYLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_CENTERED, UI_STYLE_FACTORY, UI_STYLE_CUSTOM, UI_STYLE_CUSTOM_TAN, UI_STYLE_CUSTOM_OLIVE, UI_STYLE_CUSTOM_NAVY, UI_STYLE_CUSTOM_DARK, UI_STYLE_CUSTOM_PURPLE, UI_STYLE_CUSTOM_BLUE, UI_STYLE_CUSTOM_GRAY, UI_STYLE_CUSTOM_GREEN, UI_STYLE_CUSTOM_SKY, UI_STYLE_CUSTOM_RWB, UI_STYLE_CUSTOM_OU, UI_STYLE_CUSTOM_MATRIX, UI_STYLE_CUSTOM_REDLINE,
 +	UI_STYLE_COUNT };
  
  // UI_SET_ACCENT values: the theme's own highlight (blue), or one of seven. Color displays only
@@ -3117,7 +3244,7 @@ index 4954d71..863ea50 100644
  		printf("batteryTest: %d failures\n", failures);
  		return 1;
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 67d22f5..19c76c5 100644
+index 67d22f5..a33f17a 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
 @@ -11,6 +11,7 @@
@@ -3154,7 +3281,7 @@ index 67d22f5..19c76c5 100644
  #endif
  		// Changing themes restores the saved accent; the Night palette still uses red.
  		if (!sim_run("theme:night", err, sizeof err) || ui_col.fg != RGB565(255, 0, 0) ||
-@@ -3114,6 +3123,53 @@ static void hotspot_m17_style_checks(void)
+@@ -3114,6 +3123,80 @@ static void hotspot_m17_style_checks(void)
  }
  #endif
  
@@ -3165,8 +3292,8 @@ index 67d22f5..19c76c5 100644
 +{
 +    static const char *const sizes[] = { "240x320", "240x320i10x5" };
 +    const char *shots = getenv("CUSTOM_UI_SHOTS");
-+    static const char *const tags[] = { "", "tan-", "olive-", "navy-", "dark-", "purple-", "blue-", "gray-", "green-", "sky-", "rwb-", "ou-" };
-+    for (unsigned n = 0; n < 12 * (sizeof sizes / sizeof sizes[0]); n++) {
++    static const char *const tags[] = { "", "tan-", "olive-", "navy-", "dark-", "purple-", "blue-", "gray-", "green-", "sky-", "rwb-", "ou-", "matrix-", "redline-" };
++    for (unsigned n = 0; n < 14 * (sizeof sizes / sizeof sizes[0]); n++) {
 +        unsigned g = n % 2, sty = UI_STYLE_CUSTOM + n / 2;
 +        char err[240] = "", issues[1][160], cmd[256];
 +        sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
@@ -3205,14 +3332,42 @@ index 67d22f5..19c76c5 100644
 +}
 +#endif
 +
++#if CONFIG_UI_KAWAII && CONFIG_UI_COLOR
++// Every screen the Tools and My radio menus reach, drawn in a Custom style, for the shot directory
++static void custom_screens_checks(void)
++{
++    const char *shots = getenv("CUSTOM_UI_SHOTS");
++    unsigned sty = getenv("CUSTOM_STYLE") ? (unsigned)atoi(getenv("CUSTOM_STYLE")) : UI_STYLE_CUSTOM;
++    char err[240] = "", issues[1][160], cmd[256];
++    sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
++    ui_svc_setting_set(UI_SET_CLASSIC_STYLE, sty);
++    ui_apply_setting(UI_SET_CLASSIC_STYLE, sty);
++    if (shots) sim_set_shot_dir(shots, "scr");
++    for (int menu = 6; menu <= 7; menu++)
++        for (int i = (menu == 7 ? 0 : 1); i <= 12; i++) {
++            if (menu == 7)
++                snprintf(cmd, sizeof cmd, "back back back back wait:100 ok 7 0 %d wait:300%s", i, shots ? " shot:" : "");
++            else
++                snprintf(cmd, sizeof cmd, "back back back back wait:100 ok 6 %d wait:300%s", i, shots ? " shot:" : "");
++            char full[300];
++            snprintf(full, sizeof full, "%s%s%d-%d", cmd, "m", menu, i);
++            if (!sim_run(shots ? full : cmd, err, sizeof err))
++                printf("# skip %d-%d: %s\n", menu, i, err);
++            else if (sim_layout_issues(issues, 1))
++                printf("# layout %d-%d: %s\n", menu, i, issues[0]);
++        }
++}
++#endif
++
  int main(int argc, char **argv)
  {
      (void)argc; (void)argv;
-@@ -3121,6 +3177,7 @@ int main(int argc, char **argv)
+@@ -3121,6 +3204,8 @@ int main(int argc, char **argv)
      if (argc > 1 && !strcmp(argv[1], "--black-orange")) { black_orange_checks(); return fails != 0; }
  #endif
  #if CONFIG_UI_KAWAII && CONFIG_UI_COLOR
 +    if (argc > 1 && !strcmp(argv[1], "--custom")) { custom_ui_checks(); return fails != 0; }
++    if (argc > 1 && !strcmp(argv[1], "--custom-screens")) { custom_screens_checks(); return 0; }
      if (argc > 1 && !strcmp(argv[1], "--menu-icons")) { factory_menu_icon_checks(); return fails != 0; }
      if (argc > 1 && !strcmp(argv[1], "--classic")) {
  	black_orange_checks();
