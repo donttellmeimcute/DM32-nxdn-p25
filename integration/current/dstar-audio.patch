@@ -1,0 +1,110 @@
+diff --git a/core/dstar/tx_eq.h b/core/dstar/tx_eq.h
+--- a/core/dstar/tx_eq.h
++++ b/core/dstar/tx_eq.h
+@@ -24,24 +24,20 @@
+ 	eq->mode = dstar_tx_eq_mode(mode);
+ }
+ 
+-// A first-order low shelf at 578 Hz on 8 kHz PCM: DC gain 1/2 or 1/4, high-band gain 1.
+-// Normal copies exactly. Other modes reserve a factor of two of headroom here; the caller
+-// restores it in the requested gain BEFORE peak limiting, never by clipping filtered PCM.
++// First-order high-pass on 8 kHz PCM. Low Cut is about 300 Hz and Bright
++// about 450 Hz (-3 dB relative to the passband). The output is halved
++// for headroom and the caller restores gain before peak limiting.
+ static inline void dstar_tx_eq_process(dstar_tx_eq_t *eq, const int16_t *in, int16_t *out, unsigned count)
+ {
+-	unsigned cut = eq->mode == DSTAR_TX_EQ_BRIGHT ? 3u : 2u;
++	int32_t alpha = eq->mode == DSTAR_TX_EQ_BRIGHT ? 19 : 13;
+ 	for (unsigned i = 0; i < count; i++) {
+ 		if (eq->mode == DSTAR_TX_EQ_NORMAL) {
+ 			out[i] = in[i];
+ 			continue;
+ 		}
+ 		int32_t x = (int32_t)in[i] * 256;
+-		int32_t delta = (x - eq->low_q8) * 3 / 16;
+-		int32_t low = eq->low_q8 + delta;
+-		eq->low_q8 = low + delta;
+-		// The state is a convex average of input samples. The numerator is bounded by
+-		// 7 * 32768 * 256, so both int32 arithmetic and the halved int16 output are safe.
+-		out[i] = (int16_t)((4 * x - (int32_t)cut * low) / 2048);
++		eq->low_q8 += (x - eq->low_q8) * alpha / 64;
++		out[i] = (int16_t)((x - eq->low_q8) / 512);
+ 	}
+ }
+ 
+diff --git a/core/dstar/radio_dstar.c b/core/dstar/radio_dstar.c
+--- a/core/dstar/radio_dstar.c
++++ b/core/dstar/radio_dstar.c
+@@ -26,6 +26,7 @@
+ #endif
+ 
+ #define QUEUE 16u // retain mic frames during simplex acquisition and the protected header
++#define RX_PREROLL 2u // cushion PCM playback against modem delivery jitter
+ #define SIMPLEX_ACQUIRE_MS 120u
+ #define PCM_PERIOD_US (AUDIO_BLOCK_MS * 1000u)
+ #define MAX_CODEC_DEBT_US (2u * PCM_PERIOD_US)
+@@ -49,7 +50,7 @@
+ 	uint8_t call, ended, tx_gen, codec_gen;
+ 	uint8_t lead;
+ 	bool speaker, tx_slow, keyed;
+-	bool streaming, sending, rx_recovering;
++	bool streaming, sending, rx_recovering, rx_buffering;
+ 	uint8_t source[8];
+ 	uint32_t message_version;
+ 	char message[DSTAR_MESSAGE_CHARS + 1];
+@@ -144,6 +145,17 @@
+ 		}
+ 	}
+ 	STORE(q->tail, t);
++	return false;
++}
++
++static bool rx_preroll_ready(const voice_queue_t *q, uint8_t gen)
++{
++	uint8_t t = LOAD(q->tail), h = LOAD(q->head);
++	unsigned ready = 0;
++	while (t != h) {
++		if (q->generation[t++ % QUEUE] == gen && ++ready == RX_PREROLL)
++			return true;
++	}
+ 	return false;
+ }
+ 
+@@ -278,6 +290,7 @@
+ 		r->codec_gen = gen;
+ 		r->codec_debt_us = 0;
+ 		r->rx_recovering = false;
++		r->rx_buffering = !sending;
+ 		dstar_ambe_reset(&r->codec);
+ #if CONFIG_DSTAR_TX_EQ
+ 		dstar_tx_eq_reset(&r->tx_eq, sending ? LOAD(r->tx_eq_mode) : DSTAR_TX_EQ_NORMAL);
+@@ -301,8 +314,14 @@
+ 		dstar_ambe_wire_encode(raw, frame);
+ 		put(&r->tx, gen, frame);
+ 	} else {
+-		if (LOAD(r->rx.head) == LOAD(r->rx.tail) && LOAD(r->ended) == gen)
++		bool ended = LOAD(r->ended) == gen;
++		if (ended && LOAD(r->rx.head) == LOAD(r->rx.tail))
+ 			return;
++		if (r->rx_buffering) {
++			if (!ended && !rx_preroll_ready(&r->rx, gen))
++				return;
++			r->rx_buffering = false;
++		}
+ 		if (!r->rx_recovering)
+ 			speaker(r, true);
+ 		if (r->lead != 0) {
+diff --git a/tests/host/dstarTxEqTest.c b/tests/host/dstarTxEqTest.c
+--- a/tests/host/dstarTxEqTest.c
++++ b/tests/host/dstarTxEqTest.c
+@@ -70,8 +70,8 @@
+ 	// Independent transfer-function values, calculated at 8 kHz with Python's complex arithmetic.
+ 	static const unsigned hz[] = { 100, 300, 600, 1500, 3000 };
+ 	static const double expected[2][5] = {
+-		{ .520700, .637338, .799889, .959204, .996599 },
+-		{ .298178, .507690, .741471, .948731, .995747 },
++		{ 0.291189, 0.641407, 0.802451, 0.874529, 0.885986 },
++		{ 0.181556, 0.463825, 0.668149, 0.798949, 0.823544 },
+ 	};
+ 	for (unsigned mode = DSTAR_TX_EQ_LOW_CUT; mode < DSTAR_TX_EQ_COUNT; mode++)
+ 		for (unsigned f = 0; f < sizeof hz / sizeof hz[0]; f++) {
