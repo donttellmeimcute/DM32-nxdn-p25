@@ -558,6 +558,8 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'fm-rx-continuity.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'broadcast-key-dpmr446.patch', cwd=tree)
 	run('git', 'apply', '-C1', '--directory=site', ROOT / 'integration/cps/dpmr446.patch', cwd=tree)
+	# dPMR: Mode 1 voice transmit on dPMR channels with RX only cleared (ETSI TS 102 658)
+	run('git', 'apply', '--binary', PATCH_DIR / 'dpmr-tx.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'night-shift-green.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'ui-bubble-channels.patch', cwd=tree)
 	# WIRES-X acquisition and reply handling on YSF channels and the VFO
