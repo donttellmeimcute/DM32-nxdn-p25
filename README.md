@@ -36,6 +36,13 @@ los cambios de esta rama en [`integration/current/base.patch`](integration/curre
 | YSF | System Fusion V/D-1, DN y VW |
 | D-STAR | DV simplex en el VFO y en memorias. Guardado verificado en software, con pruebas de RF pendientes |
 
+## Continuidad de audio FM
+
+El DM-32UV confirma la pérdida de señal durante dos lecturas antes de cerrar el audio FM, incluso en el cierre
+rápido. Esto evita que un pico aislado de ruido interrumpa la voz. La doble escucha también conserva una respuesta
+FM que empieza justo antes de comprobar el otro canal. Las regresiones se reproducen y verifican en software;
+la confirmación en el radio sigue pendiente. [Detalles y prueba de recepción](docs/fm-rx-continuity.md).
+
 ## Talk Around y acceso directo al VFO
 
 En **Ajustes → Teclas**, puedes asignar **Modo directo (Talk Around)** a la pulsación corta
