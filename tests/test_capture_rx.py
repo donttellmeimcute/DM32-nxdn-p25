@@ -29,6 +29,29 @@ class CaptureTest(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(delays, [1])
 
+    def test_tx_timing_and_p25_do_not_publish_station_identity(self):
+        class TimingLink(Link):
+            def diag(self):
+                return 1, ["b16/16 rx48 R L2/4", "up w10 u15..20 g8/2 f0", "b123/11 rx1 R L0/1 private"]
+
+            def view(self, sections):
+                if "p25" in sections:
+                    assert "air" in sections and "p25_trunk" in sections
+                    return {"p25.begin_fails": 1, "p25t.tdma_clock": 0, "p25t.src": "private"}
+                return {"call.tx_underruns": 5, "voice.tx_mic_peak": 12, "dmr.tx_alias": "private"}
+
+        for mode in ("p25", "dmr"):
+            data = io.StringIO()
+            record(TimingLink(), mode, 1, data)
+            self.assertNotIn("private", data.getvalue())
+            item = json.loads(data.getvalue().splitlines()[1])
+            if mode == "dmr":
+                self.assertEqual(item["modem"]["bursts"], 16)
+                self.assertEqual(item["modem"]["regridded"], 2)
+                self.assertEqual(item["call.tx_underruns"], 5)
+            else:
+                self.assertEqual(item, {"p25.begin_fails": 1, "p25t.tdma_clock": 0})
+
     def test_tier3_filters_station_identity_and_payloads(self):
         class Tier3Link(Link):
             def view(self, sections):

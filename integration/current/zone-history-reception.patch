@@ -497,7 +497,7 @@ index 9939ef2..60a2eba 100644
  	CHECK(!sm.view.ch.rx_only && hw.fm_bw == RADIO_BW_25K);
  	req(RREQ_VFO_SET, 118100000);
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 4a1694b..1b13a5b 100644
+index 4a1694b..be58026 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
 @@ -1694,8 +1694,11 @@ static const flow_t flows_k[] = {
@@ -514,3 +514,28 @@ index 4a1694b..1b13a5b 100644
  	// NXDN Home: the last call after it ends, as DMR's and P25's (#363)
  	{ "K NXDN home: before any call", "nxdn dlmode:nxdn", "", "screen=home shows=No_calls_heard_yet hides=No_activity_yet",
  	  0, false },
+@@ -3236,12 +3239,18 @@ static void bubble_checks(void)
+ 		}
+ 	}
+ 	sim_set_shot_dir(shots, "classic-");
+-	sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
+-	ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_FACTORY);
+-	ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_FACTORY);
+-	if (!sim_run(shots ? "wait:300 shot:pink" : "wait:300", err, sizeof err) || ui_col.bg != RGB565(255, 240, 245)) {
+-		printf("FAIL Classic pink palette: %s\n", err);
+-		fails++;
++	const unsigned classic_styles[] = { UI_STYLE_FACTORY, UI_STYLE_RADIOFOUNDRY, UI_STYLE_PINK };
++	for (unsigned i = 0; i < sizeof classic_styles / sizeof classic_styles[0]; i++) {
++		unsigned style = classic_styles[i];
++		sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
++		ui_svc_setting_set(UI_SET_CLASSIC_STYLE, style);
++		ui_apply_setting(UI_SET_CLASSIC_STYLE, style);
++		color_t expected = style == UI_STYLE_PINK ? RGB565(255, 240, 245) : RGB565(0, 0, 0);
++		if (!sim_run(shots && style == UI_STYLE_PINK ? "wait:300 shot:pink" : "wait:300", err, sizeof err) ||
++		    ui_col.bg != expected) {
++			printf("FAIL Classic palette style %u: %s\n", style, err);
++			fails++;
++		}
+ 	}
+ 	const unsigned startup_styles[] = { UI_STYLE_BUBBLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_FACTORY, UI_STYLE_BUBBLE_BLUE };
+ 	for (unsigned g = 0; g < sizeof sizes / sizeof sizes[0]; g++) {

@@ -1,0 +1,89 @@
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index c27fc5a..c258827 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -38,8 +38,8 @@
+ #include "dmr/call/dmr_lc.h"
+ #endif
+ #include "radio/tx_limit.h"	// the test TX limit (radio-features.md 3.1)
+-#if CONFIG_MONITOR_SCAN
+ #include "hal_time.h"
++#if CONFIG_MONITOR_SCAN
+ #if CONFIG_DMR
+ #include "codeplug/codeplug_records.h"
+ #include "dmr/trunk/t3_pdu.h"
+@@ -7771,7 +7771,9 @@ static void air_begin(radio_sm_t *sm)
+ #endif
+ #if CONFIG_P25
+ 	radio_p25_monitor(hear_all);
+-	radio_p25_begin(&sm->view.ch, air_number(sm), p25_own_id(sm));
++	bool started = radio_p25_begin(&sm->view.ch, air_number(sm), p25_own_id(sm));
++	sm->p25_open_tries = started ? 0 : 3;
++	sm->p25_open_ms = hal_millis();
+ 	radio_p25_poll(&sm->view.p25);
+ #endif
+ }
+@@ -7782,6 +7784,7 @@ static void air_stop(radio_sm_t *sm)
+ {
+ 	sm->air_permit_ms = 0;
+ #if CONFIG_P25
++	sm->p25_open_tries = 0;
+ 	radio_p25_end();
+ #endif
+ #if CONFIG_NXDN
+@@ -13186,6 +13189,19 @@ void radio_sm_tick(radio_sm_t *sm, uint32_t now_ms)
+ #endif
+ #endif
+ #if CONFIG_AIR
++#if CONFIG_P25
++	// The provider or vocoder can still be busy as a channel opens. Retry
++	// only within the same RX session. air_stop cancels the pending tries.
++	if (sm->p25_open_tries && sm->view.ch.mode == RADIO_MODE_P25 && now_ms - sm->p25_open_ms >= 50u &&
++	    sm->view.state == RS_IDLE && !sm->hotspot && !sm->ptt && !sm->standby && !BENCH_HELD(sm) && !air_running()) {
++		sm->p25_open_ms = now_ms;
++		sm->p25_open_tries--;
++		if (radio_p25_begin(&sm->view.ch, air_number(sm), p25_own_id(sm))) {
++			sm->p25_open_tries = 0;
++			changed(sm);
++		}
++	}
++#endif
+ 	if (air_running()) {
+ 		air_permit_poll(sm, now_ms);
+ 		air_tick(sm, now_ms);
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index c18da4f..64ffd51 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -442,6 +442,10 @@ typedef struct {
+ #if CONFIG_AIR
+ 	// An air-framed mode (P25, NXDN; radio_air.h)
+ 	bool air_tx;			// a transmission runs in the engine (from prepare until it is done and cleared)
++#if CONFIG_P25
++	uint8_t p25_open_tries;
++	uint32_t p25_open_ms;
++#endif
+ 	bool air_keyed;			// board.radio->tx() keyed for it (until tx_off)
+ 	uint32_t air_permit_ms;		// the talk permit before keying started (PTT held, not keyed yet), 0: none
+ #endif
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 0a0932c..f2804b3 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -7795,6 +7795,16 @@ static void test_p25_denied(void)
+ 	CHECK(sm.view.state == RS_TX_DENIED && sm.view.tx_deny == TXDENY_REFUSED && !hw.keyed);
+ 	req(RREQ_PTT, 0);
+ 	air_nofit = false;
++	run(160);
++	CHECK(radio_p25_running() && fair[0].open && !hw.keyed);
++	air_nofit = true;
++	req(RREQ_ZONE_POS, 0);
++	req(RREQ_ZONE_POS, 2);
++	CHECK(!radio_p25_running());
++	req(RREQ_ZONE_POS, 0);
++	air_nofit = false;
++	run(160);
++	CHECK(!radio_p25_running() && !fair[0].open);
+ #ifdef HAL_VOCODER_LEND_BYTES
+ 	// ... or the vocoder lends nothing
+ 	lend_refuse = true;
