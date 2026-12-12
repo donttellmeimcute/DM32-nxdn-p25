@@ -35,10 +35,10 @@ index a15bbc2..8075d25 100644
  	uint8_t home_name_first;	// 1: emphasize the memory channel name in Pink Home
 diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
 new file mode 100644
-index 0000000..869cfa0
+index 0000000..03abb1d
 --- /dev/null
 +++ b/core/ui/custom_ui.inc
-@@ -0,0 +1,1166 @@
+@@ -0,0 +1,1168 @@
 +// SPDX-License-Identifier: MIT
 +// Copyright (c) 2026 The RadioFoundry Authors
 +// Copyright (c) 2026 Custom UI author (changes)
@@ -873,7 +873,7 @@ index 0000000..869cfa0
 +// room for (a denied TX with its reason, trunk following, a hotspot, an emergency, a withheld encrypted call ...)
 +static bool cu_single_ok(const radio_view_t *v, const ui_state_t *s)
 +{
-+	if (v->hotspot || v->am_unavailable || v->bcast || v->state == RS_TX_DENIED || s->dmr_off)
++	if (v->hotspot || v->am_unavailable || v->state == RS_TX_DENIED || s->dmr_off)
 +		return false;
 +#if CONFIG_DMR
 +	if (v->ch.mode == RADIO_MODE_DMR &&
@@ -967,7 +967,9 @@ index 0000000..869cfa0
 +#endif
 +	if (analog) {
 +		sb_init(&b, l1, sizeof l1);
-+		if (v->am)
++		if (v->bcast)	// the receiver is fixed: no width or tones
++			sb_str(&b, TR(HOME_CHIP_BROADCAST_FM, "Broadcast FM"));
++		else if (v->am)
 +			sb_str(&b, "AM");
 +		else {
 +			sb_str(&b, v->ch.bw == RADIO_BW_25K ? "25K" : "12.5K");
@@ -3069,7 +3071,7 @@ index ecf36cc..2b25374 100644
  static const int16_t v_theme[] = { UI_THEME_DARK, UI_THEME_LIGHT, UI_THEME_HIGH_CONTRAST, UI_THEME_NIGHT,
  	UI_THEME_BLACK_ORANGE };
 diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
-index 9c0a4a1..ba3e651 100644
+index 9c0a4a1..ffb62df 100644
 --- a/core/ui/ui_screens.c
 +++ b/core/ui/ui_screens.c
 @@ -57,6 +57,16 @@ bool ui_style_available(void)
@@ -3100,18 +3102,33 @@ index 9c0a4a1..ba3e651 100644
  }
  
  uint8_t ui_theme_get(void) { return ui_theme; }
-@@ -4302,6 +4316,10 @@ static void draw_home(const radio_view_t *v, const ui_state_t *s)
+@@ -4300,7 +4314,25 @@ static void draw_home(const radio_view_t *v, const ui_state_t *s)
+ 	ui_draw_bottom(s, home_hint(v, s));
+ }
  
++static void ui_draw_home_stock(const radio_view_t *v, const ui_state_t *s);
++
  void ui_draw_home(const radio_view_t *v, const ui_state_t *s)
- {
++{
 +#if CONFIG_UI_KAWAII
-+	if (custom_ui_enabled() && cu_home(v, s))
++	if (custom_ui_enabled()) {
++		if (cu_home(v, s))
++			return;
++		// Broadcast FM, a denied TX, scan and the other stock pages keep their layout in the style's font
++		ui_custom_cells(true);
++		ui_draw_home_stock(v, s);
++		ui_custom_cells(false);
 +		return;
++	}
 +#endif
++	ui_draw_home_stock(v, s);
++}
++
++static void ui_draw_home_stock(const radio_view_t *v, const ui_state_t *s)
+ {
  	uint8_t a = s->home_text_color;
  	if (!CONFIG_UI_COLOR || gfx_bpp() == 1 || ui_theme == UI_THEME_NIGHT || ui_theme == UI_THEME_BLACK_ORANGE ||
- 	    a == UI_ACCENT_DEFAULT || a >= UI_ACCENT_COUNT) {
-@@ -4984,6 +5002,10 @@ void ui_draw_home_dual(const radio_view_t *v, const ui_state_t *s)
+@@ -4984,6 +5016,10 @@ void ui_draw_home_dual(const radio_view_t *v, const ui_state_t *s)
  {
  	const ui_layout_t *L = &ui_layout;
  	int w = gfx_width();
@@ -3122,7 +3139,7 @@ index 9c0a4a1..ba3e651 100644
  	gfx_clear(ui_col.bg);
  	ui_draw_top(v, s, NULL, NULL);
  	#if CONFIG_UI_KAWAII
-@@ -5497,6 +5519,10 @@ void ui_draw_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l
+@@ -5497,6 +5533,10 @@ void ui_draw_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l
  	const ui_layout_t *L = &ui_layout;
  	const font_t *f = L->small;
  	int w = gfx_width();
@@ -3133,7 +3150,7 @@ index 9c0a4a1..ba3e651 100644
  	gfx_clear(ui_col.bg);
  	int y = list_top(v, s, l, true);
  	int y_end = list_bottom(s);
-@@ -6364,6 +6390,10 @@ static void __attribute__((noinline)) draw_quick_tiles(const radio_view_t *v, co
+@@ -6364,6 +6404,10 @@ static void __attribute__((noinline)) draw_quick_tiles(const radio_view_t *v, co
  
  void ui_draw_quick(const radio_view_t *v, const ui_state_t *s)
  {
@@ -3144,7 +3161,7 @@ index 9c0a4a1..ba3e651 100644
  	if (gfx_width() < 150)
  		draw_quick_list(v, s);
  	else
-@@ -6436,3 +6466,5 @@ void ui_draw_diag(const radio_view_t *v, uint32_t keys, int32_t enc_total, uint8
+@@ -6436,3 +6480,5 @@ void ui_draw_diag(const radio_view_t *v, uint32_t keys, int32_t enc_total, uint8
  		ui_col.idle);
  }
  #endif
@@ -3244,7 +3261,7 @@ index 4954d71..863ea50 100644
  		printf("batteryTest: %d failures\n", failures);
  		return 1;
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 67d22f5..a33f17a 100644
+index 67d22f5..51eec7b 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
 @@ -11,6 +11,7 @@
@@ -3281,7 +3298,7 @@ index 67d22f5..a33f17a 100644
  #endif
  		// Changing themes restores the saved accent; the Night palette still uses red.
  		if (!sim_run("theme:night", err, sizeof err) || ui_col.fg != RGB565(255, 0, 0) ||
-@@ -3114,6 +3123,80 @@ static void hotspot_m17_style_checks(void)
+@@ -3114,6 +3123,88 @@ static void hotspot_m17_style_checks(void)
  }
  #endif
  
@@ -3356,13 +3373,21 @@ index 67d22f5..a33f17a 100644
 +            else if (sim_layout_issues(issues, 1))
 +                printf("# layout %d-%d: %s\n", menu, i, issues[0]);
 +        }
++    sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
++    ui_svc_setting_set(UI_SET_CLASSIC_STYLE, sty);
++    ui_apply_setting(UI_SET_CLASSIC_STYLE, sty);
++    if (shots) sim_set_shot_dir(shots, "scr");
++    if (!sim_run(shots ? "bcast ok 4 up ok 0 8 8 1 ok wait:400 shot:bcast" : "bcast ok 4 up ok 0 8 8 1 ok wait:400", err, sizeof err))
++        printf("# skip bcast: %s\n", err);
++    else if (sim_layout_issues(issues, 1))
++        printf("# layout bcast: %s\n", issues[0]);
 +}
 +#endif
 +
  int main(int argc, char **argv)
  {
      (void)argc; (void)argv;
-@@ -3121,6 +3204,8 @@ int main(int argc, char **argv)
+@@ -3121,6 +3212,8 @@ int main(int argc, char **argv)
      if (argc > 1 && !strcmp(argv[1], "--black-orange")) { black_orange_checks(); return fails != 0; }
  #endif
  #if CONFIG_UI_KAWAII && CONFIG_UI_COLOR
