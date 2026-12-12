@@ -1,0 +1,173 @@
+diff --git a/core/p25/p25Voice.c b/core/p25/p25Voice.c
+index 79f8dcb..47f75a3 100644
+--- a/core/p25/p25Voice.c
++++ b/core/p25/p25Voice.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // P25 voice: engine frames <-> full-rate decoder <-> PCM blocks (p25Voice.h)
+ #include "config.h"
+ #include "radio/digital_rx_trim.h"
+@@ -37,6 +38,8 @@ static uint8_t rx_seq, rx_end_seq;
+ // Transmit. The radio task counts transmissions (odd while one is on); the queue's producer is the audio callback
+ // (head), its consumer the provider's task (tail). Frames of an earlier transmission are dropped by their count
+ static uint8_t tx_gen;
++static bool vw_start;		// published before the new TX generation
++static uint8_t cb_vw_lead;	// only the audio callback advances the lead-in
+ static uint8_t tx_head, tx_tail;
+ static uint16_t mic_gain_q8 = 256;	// p25VoiceSetMicGain: the mic samples times this / 256 before encoding
+ #define P25_TX_PREAMP	4u		// 12 dB PCM calibration into the software IMBE encoder, with the limiter below
+@@ -234,11 +237,20 @@ static void tx_block(uint8_t g, const int16_t *mic)
+ 		else if (v < -P25_TX_KNEE)
+ 			v = -P25_TX_KNEE + (v + P25_TX_KNEE) / 4;
+ 		v = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
++		// VW switches the PCM input on after the RF provider starts. Keep
++		// the first 20 ms out of the IMBE predictor, then fade in over
++		// the next block. Still enqueue one valid frame per callback.
++		if (cb_vw_lead == 2)
++			v = 0;
++		else if (cb_vw_lead == 1)
++			v = v * i / (AUDIO_BLOCK_SAMPLES - 1);
+ 		scaled[i] = (int16_t)v;
+ 		if ((uint32_t)(v < 0 ? -v : v) > peak) {
+ 			peak = (uint32_t)(v < 0 ? -v : v);
+ 		}
+ 	}
++	if (cb_vw_lead)
++		cb_vw_lead--;
+ 	if (peak > stats.tx_mic_peak) {
+ 		stats.tx_mic_peak = peak;
+ 	}
+@@ -273,6 +285,7 @@ void p25VoiceAudioBlock(const int16_t *mic, int16_t *spk, void *ctx)
+ 	if ((g & 1u) != 0) {
+ 		if (g != cb_tx_gen) {
+ 			cb_tx_gen = g;
++			cb_vw_lead = LOAD(vw_start) ? 2 : 0;
+ 			stats.tx_mic_peak = 0;
+ 			speaker(false);
+ 			imbe_enc_init(&enc);
+@@ -338,17 +351,29 @@ void p25VoicePoll(void)
+ 	}
+ }
+ 
+-void p25VoiceTx(bool on)
++static void voice_tx(bool on, bool vw)
+ {
+ 	if (LOAD(mem) == NULL || on == ((tx_gen & 1u) != 0)) {
+ 		return;
+ 	}
++	if (on)
++		STORE(vw_start, vw);
+ 	STORE(tx_gen, (uint8_t)(tx_gen + 1));
+ 	if (on && !streaming && aud != NULL) {
+ 		streaming = aud->start(p25VoiceAudioBlock, NULL);
+ 	}
+ }
+ 
++void p25VoiceTx(bool on)
++{
++	voice_tx(on, false);
++}
++
++void p25VoiceTxVw(bool on)
++{
++	voice_tx(on, true);
++}
++
+ void p25VoiceSetMicGain(uint8_t step)
+ {
+ 	// 2 dB a step around unity at 5, as the DMR voice path's
+diff --git a/core/p25/p25Voice.h b/core/p25/p25Voice.h
+index 50c3739..b5320d2 100644
+--- a/core/p25/p25Voice.h
++++ b/core/p25/p25Voice.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ /*
+  * P25 voice between the engine (p25_engine.h, 88-bit full-rate voice frames) and the board's PCM audio
+  * (hal_audio_t). docs/spec/p25.md 5.
+@@ -89,6 +90,7 @@ void p25VoicePause(void);	// stop PCM before the RF provider switches clocks, ke
+ // A transmission starts (the stream starts if it was not running; from the next block the mic is encoded) or ends.
+ // Radio task, around the engine's transmit calls
+ void p25VoiceTx(bool on);
++void p25VoiceTxVw(bool on);	// YSF VW only: suppress the microphone startup transient
+ // The mic samples' gain step, as ambeVoiceSetMicGain (radio/mic_gain.h). Any task
+ void p25VoiceSetMicGain(uint8_t step);
+ // Stop (radio task, after p25_engine_end): the stream stops and mem is free again
+diff --git a/core/radio/radio_ysf.c b/core/radio/radio_ysf.c
+index 1096715..225073e 100644
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -313,7 +313,7 @@ static void voice_tx(bool on)
+ {
+ #if CONFIG_P25 && CONFIG_IMBE
+ 	if (eng->cfg.dt == YSF_DT_VOICE_FR) {
+-		p25VoiceTx(on);
++		p25VoiceTxVw(on);
+ 		return;
+ 	}
+ #endif
+diff --git a/tests/host/p25VoiceTest.c b/tests/host/p25VoiceTest.c
+index d8fe553..a54a34f 100644
+--- a/tests/host/p25VoiceTest.c
++++ b/tests/host/p25VoiceTest.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // The P25 voice path (core/p25/p25Voice.c) on a made-up PCM stream: the engine's hooks feed frames a LDU at a time,
+ // the audio callback is driven block by block. Playback waits for a whole LDU and its lead-in, plays every frame in
+ // order, conceals a late LDU through the decoder and mutes; bad frames, overflow, a call that ends early, the speaker
+@@ -411,6 +412,41 @@ static void testCallSequenceWrap(void)
+ 	CHECK(heard, "the call at sequence wrap reaches the PCM output");
+ }
+ 
++static void testVwKeyUp(void)
++{
++	int16_t mic[AUDIO_BLOCK_SAMPLES] = { 0 }, speaker[AUDIO_BLOCK_SAMPLES];
++	uint8_t f[P25_IMBE_BYTES];
++	p25_voice_stats_t s;
++	begin();
++	p25VoiceSetMicGain(5);
++	for (int pass = 0; pass < 2; pass++) {
++		p25VoiceTxVw(true);
++		for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++)
++			mic[i] = i & 1 ? 32767 : -32768;
++		p25VoiceAudioBlock(mic, speaker, NULL);
++		p25VoiceGetStats(&s);
++		CHECK(s.tx_mic_peak == 0, "VW key-up transient reached encoder");
++		CHECK(hk->tx_voice(f, NULL) && !memcmp(f, imbe_silence, sizeof f), "VW first frame is valid silence");
++		memset(mic, 0, sizeof mic);
++		mic[AUDIO_BLOCK_SAMPLES / 2] = -1000;
++		p25VoiceAudioBlock(mic, speaker, NULL);
++		p25VoiceGetStats(&s);
++		CHECK(s.tx_mic_peak >= 1900 && s.tx_mic_peak < 2100, "VW fade-in peak %u", (unsigned)s.tx_mic_peak);
++		CHECK(hk->tx_voice(f, NULL), "VW missing second frame");
++		p25VoiceAudioBlock(mic, speaker, NULL);
++		p25VoiceGetStats(&s);
++		CHECK(s.tx_mic_peak == 4000, "VW restored full gain");
++		CHECK(hk->tx_voice(f, NULL) && !hk->tx_voice(f, NULL), "VW frame timing");
++		p25VoiceTxVw(false);
++	}
++	p25VoiceTx(true);
++	p25VoiceAudioBlock(mic, speaker, NULL);
++	p25VoiceGetStats(&s);
++	CHECK(s.tx_mic_peak == 4000, "P25 first block changed");
++	p25VoiceTx(false);
++	p25VoiceEnd();
++}
++
+ int main(void)
+ {
+ 	p25VoiceInit(&audio);
+@@ -424,6 +460,7 @@ int main(void)
+ 	testShortCallAndNewCall();
+ 	testMixerAndTx();
+ 	testTransmit();
++	testVwKeyUp();
+ 	printf("p25VoiceTest: %d checks, %d failed\n", checks, failures);
+ 	return failures ? 1 : 0;
+ }
