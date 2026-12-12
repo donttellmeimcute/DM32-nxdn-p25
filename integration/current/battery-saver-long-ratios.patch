@@ -1,0 +1,222 @@
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -8,6 +8,8 @@
+ 
+ #include <stdint.h>
+ #include <stdbool.h>
++
++#define RADIO_RX_SAVE_MAX 6u
+ #include "codeplug/codeplug.h"
+ #include "config.h"
+ #if CONFIG_SATELLITE_TLE
+@@ -127,7 +129,7 @@
+ 	uint8_t vox_level;	// sensitivity 1 (needs a loud voice) .. 10
+ 	uint16_t vox_tail_ms;	// stays keyed this long after the voice stops
+ 	// Power
+-	uint8_t rx_save;	// receiver battery saving (CONFIG_BATTERY_SAVE): 0 off, 1..3 = sleep 200, 400, 800 ms
++	uint8_t rx_save;	// receiver battery saving (CONFIG_BATTERY_SAVE): 0 off, 1..RADIO_RX_SAVE_MAX
+ 	uint16_t rx_save_idle_s;	// starts after this long without activity
+ 	uint16_t battery_off_s;	// switch off after this long with the battery critical, 0 = never
+ 	uint16_t backlight_dim_s;	// for batt_backlight_pct (radio/battery.h): dim after, 0 = never
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -138,11 +138,9 @@
+ #define RADIO_VOX_TX_GUARD_MS	250
+ #define RADIO_VOX_RX_GUARD_MS	500
+ 
+-// Receiver battery saving: awake RADIO_SAVE_WAKE_MS (the first RADIO_SAVE_SETTLE_MS of it ignored), asleep
+-// RADIO_SAVE_SLEEP_MS x 1, 2 or 4
++// Receiver battery saving: awake RADIO_SAVE_WAKE_MS (the first RADIO_SAVE_SETTLE_MS of it ignored).
+ #define RADIO_SAVE_WAKE_MS	100
+ #define RADIO_SAVE_SETTLE_MS	50
+-#define RADIO_SAVE_SLEEP_MS	200
+ 
+ typedef enum {
+ 	RREQ_CH_STEP,		// arg: direction
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -8942,8 +8942,8 @@
+ 	if (s->vox_level > 10) {
+ 		s->vox_level = 10;
+ 	}
+-	if (s->rx_save > 3) {
+-		s->rx_save = 3;
++	if (s->rx_save > RADIO_RX_SAVE_MAX) {
++		s->rx_save = RADIO_RX_SAVE_MAX;
+ 	}
+ 	if (s->reply_s > 30 && s->reply_s != RADIO_REPLY_CODEPLUG) {
+ 		s->reply_s = 30;
+@@ -11668,9 +11668,10 @@
+ 		sm->save_asleep = false;
+ 		sm->save_ms = now_ms;
+ 	}
++	static const uint16_t sleep_by_level[RADIO_RX_SAVE_MAX + 1] = { 0, 200, 400, 800, 1600, 2400, 3200 };
+ 	uint32_t t = now_ms - sm->save_ms;
+ 	if (sm->save_asleep) {
+-		uint32_t sleep_ms = (uint32_t)RADIO_SAVE_SLEEP_MS << (sm->set.rx_save - 1u);	// x1, x2, x4
++		uint32_t sleep_ms = sleep_by_level[sm->set.rx_save];
+ 		if (t >= sleep_ms) {
+ 			board.radio->rx_sleep(false);
+ 			sm->save_asleep = false;
+--- a/core/debuglink/debuglink_view_radio.c
++++ b/core/debuglink/debuglink_view_radio.c
+@@ -262,7 +262,7 @@
+ 	case 13: if (v > RADIO_VOX_ALL) return false; s->vox = (uint8_t)v; break;
+ 	case 14: if (v > 10) return false; s->vox_level = (uint8_t)v; break;
+ 	case 15: s->vox_tail_ms = v; break;
+-	case 16: if (v > 3) return false; s->rx_save = (uint8_t)v; break;
++	case 16: if (v > RADIO_RX_SAVE_MAX) return false; s->rx_save = (uint8_t)v; break;
+ 	case 17: s->rx_save_idle_s = v; break;
+ 	case 18: s->battery_off_s = v; break;
+ 	case 19: s->scan_beep = v != 0; break;
+--- a/core/ui/ui_svc_radio.c
++++ b/core/ui/ui_svc_radio.c
+@@ -772,7 +772,7 @@
+ 		rs.backlight_off_s = (uint16_t)(v16 > 0x3FFF ? 0xFFFF : v16 * 4u);
+ 		break;
+ 	case UI_SET_BATTERY_SAVER:
+-		rs.rx_save = (uint8_t)(v16 > 3 ? 3 : v16);
++		rs.rx_save = (uint8_t)(v16 > RADIO_RX_SAVE_MAX ? RADIO_RX_SAVE_MAX : v16);
+ 		break;
+ 	case UI_SET_REPLY_S:		// 0..30 s. The value shown for "the codeplug's" (at start-up) keeps it so
+ 		if (value != ui_svc_reply_shown(&rs)) {
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -8925,10 +8925,11 @@
+ static const tr_id_t n_dual_wait[] = { TRX(VALUE_0_5_S, "0.5 s"), TRX(VALUE_1_S, "1 s"), TRX(VALUE_1_5_S, "1.5 s"),
+ 	TRX(VALUE_2_S, "2 s"), TRX(VALUE_3_S, "3 s"), TRX(VALUE_5_S, "5 s") };
+ #endif
+-static const int16_t v_battery_saver[] = { 0, 1, 2, 3 };
++static const int16_t v_battery_saver[] = { 0, 1, 2, 3, 4, 5, 6 };
+ static const tr_id_t n_battery_saver[] = {
+ 	TRN(VALUE_OFF, "Off"), TRX(VALUE_SAVE_1_2, "1:2 (200 ms)"),
+ 	TRX(VALUE_SAVE_1_4, "1:4 (400 ms)"), TRX(VALUE_SAVE_1_8, "1:8 (800 ms)"),
++	TRX(VALUE_SAVE_1_16, "1:16 (1.6 s)"), TRX(VALUE_SAVE_1_24, "1:24 (2.4 s)"), TRX(VALUE_SAVE_1_32, "1:32 (3.2 s)"),
+ };
+ static const int16_t v_autooff[] = { 0, 30, 60, 120 };
+ static const tr_id_t n_autooff[] = { TRN(VALUE_OFF, "Off"), TRN(VALUE_30_MIN, "30 min"), TRX(VALUE_1_H, "1 h"),
+--- a/docs/spec/debuglink.md
++++ b/docs/spec/debuglink.md
+@@ -418,7 +418,7 @@
+ | 21 | lo u32, hi u32 | `radio_req_scan_vfo`: VFO scan from lo to hi Hz in the VFO step |
+ | 22 | beep u8 [, delay u8] | `radio_req_beep`: 1 key (only with `set.key_beep`), 2 error, 3 TX permit, 4 TX deny, 5 call end, 6 time-out warning, 7 battery low, 8 battery critical, 9 scan hold, 10 emergency, 11 message, 12 TX permit before keying, 13 the speaker test's sweep (`radio-features.md` 4; CONFIG_BEEP builds). A delay of 1-255 s plays it that much later (`radio_req_beep_after`), so a radio that mutes its speaker with the cable in can be unplugged first; a later request replaces one still waiting |
+ | 23 | on u8, max_ms u16 (optional) | `radio_req_tone_burst`: the 1750 Hz burst, keys up while on (FM channels, CONFIG_FM_TX_TONES builds). It ends by itself `max_ms` after it started (0 or missing: `inject_max_ms`, also the cap), as PTT does, so a host that goes away, or a link the radio's own transmission jams, can't leave the radio keyed; `tone_burst_max_ms` in the version reply is the cap, and its presence says the burst has the limit |
+-| 24 | id u8, value u16 | one radio setting (`radio_set_settings`: in effect at once and saved by the settings store, as from the settings screen; the ids marked "not stored" below are RAM only): 1 tot_s, 2 tot_warn_s, 3 bcl (0 off, 1 carrier, 2 wrong tone), 4 roger_beep, 5 tx_inhibit, 6 scan_resume (0 time, 1 carrier, 2 stop), 7 scan_hold_s, 8 scan_delay_ms, 9 scan_dwell_ms, 10 scan_priority, 11 beep_level (0-100), 12 key_beep, 13 vox (0 off, 1 channel, 2 all), 14 vox_level (0-10), 15 vox_tail_ms, 16 rx_save (0-3), 17 rx_save_idle_s, 18 battery_off_s, 19 scan_beep, 20 reply_s (0-30, 255 = the codeplug's hang times), 21 roam_rssi_dbm (-125..-60, two's complement), 22 roam_hyst_db (1-30), 23 roam_probe (0 passive, 1 wake), 24 roam_check_s (0 or 30-3600), 25 roam_beacon_s (0 or 10-600), 26 roam_beacon_len_s (1-10), 27 roam_survey (0 off, 1 synced, 2 per site), 28 rpt_beacon (0/1), 29 mic_gain (0-10, `radio_set_mic_gain`: the UI's stored setting is not changed, so a restart brings it back; unavailable when the setting does nothing in this build), 30 dual_delay_ms (0-10000), 31 enc_options (0-7, the vocoder's encode options `VOCODER_OPT_*` for the next frames, `ambeVoiceSetEncodeOptions`: not stored, so a restart or a change of Mic noise reduction or Mic AGC brings the settings' back; 0 gives the AMBE+2 hosts' plain 0x800 word; unavailable when the vocoder has no options, a bad argument in builds without DMR; `dmr-voice.md` 6), 32 zs_offers (0 off, 1 ask; `zone_share_set_offers`, not stored: a restart brings back the stored setting; unavailable without `CONFIG_ZONE_SHARE`; `zone-share.md` 5.1), 33 sfr_cwid (the SFR repeater's CW ID interval, `sfr.md` 4: 0 off, 1 5 min, 2 10 min, 3 15 min, 4 30 min; refused without `CONFIG_SFR_CWID`), 34 sfr_rx (an SFR user's receive mode, `sfr.md` 4: 0 repeater only, 1 first copy, 2 dual-path RX; 2 is refused without `CONFIG_SFR_DUALPATH_RX`), 35 ref_trim (the reference trim, ppb -10000..+10000 as two's complement, rounded to 100 ppb (0.1 ppm); `radio_set_ref_trim`: not stored, so a restart brings back the stored setting; unavailable on a radio without `hal_radio_t.ref_trim`; `radio-features.md` 6.1), 36 tones_off (the Settings > Sound tones that are off, bits as `beep.tones_off`; stored as the menu stores them, `codeplug_keys_store`: each tone's key is written to the codeplug's settings area when it can be, `codeplug-settings.md` 5.2; busy when the codeplug holds a key that couldn't be updated; a bit past the tones is a bad argument), 37 gps (Settings > Location > GPS, 0 off, 1 on; stored and applied as the menu does: `board_t.gps` switches the module's power once it has been heard, [position.md](position.md) 2; unavailable without `CONFIG_GPS` or on a radio without a module), 38 zone_scan_dwell_ms (zone scan only, adaptive 20 ms or 25-500 in 25 ms steps; applied and stored like Tools > Zone scan speed; DMR minimum 50 ms with a 75 ms fallback, `radio-features.md` 2). Out of range: bad argument |
++| 24 | id u8, value u16 | one radio setting (`radio_set_settings`: in effect at once and saved by the settings store, as from the settings screen; the ids marked "not stored" below are RAM only): 1 tot_s, 2 tot_warn_s, 3 bcl (0 off, 1 carrier, 2 wrong tone), 4 roger_beep, 5 tx_inhibit, 6 scan_resume (0 time, 1 carrier, 2 stop), 7 scan_hold_s, 8 scan_delay_ms, 9 scan_dwell_ms, 10 scan_priority, 11 beep_level (0-100), 12 key_beep, 13 vox (0 off, 1 channel, 2 all), 14 vox_level (0-10), 15 vox_tail_ms, 16 rx_save (0 off, 1–6 for 200, 400, 800, 1600, 2400, 3200 ms asleep), 17 rx_save_idle_s, 18 battery_off_s, 19 scan_beep, 20 reply_s (0-30, 255 = the codeplug's hang times), 21 roam_rssi_dbm (-125..-60, two's complement), 22 roam_hyst_db (1-30), 23 roam_probe (0 passive, 1 wake), 24 roam_check_s (0 or 30-3600), 25 roam_beacon_s (0 or 10-600), 26 roam_beacon_len_s (1-10), 27 roam_survey (0 off, 1 synced, 2 per site), 28 rpt_beacon (0/1), 29 mic_gain (0-10, `radio_set_mic_gain`: the UI's stored setting is not changed, so a restart brings it back; unavailable when the setting does nothing in this build), 30 dual_delay_ms (0-10000), 31 enc_options (0-7, the vocoder's encode options `VOCODER_OPT_*` for the next frames, `ambeVoiceSetEncodeOptions`: not stored, so a restart or a change of Mic noise reduction or Mic AGC brings the settings' back; 0 gives the AMBE+2 hosts' plain 0x800 word; unavailable when the vocoder has no options, a bad argument in builds without DMR; `dmr-voice.md` 6), 32 zs_offers (0 off, 1 ask; `zone_share_set_offers`, not stored: a restart brings back the stored setting; unavailable without `CONFIG_ZONE_SHARE`; `zone-share.md` 5.1), 33 sfr_cwid (the SFR repeater's CW ID interval, `sfr.md` 4: 0 off, 1 5 min, 2 10 min, 3 15 min, 4 30 min; refused without `CONFIG_SFR_CWID`), 34 sfr_rx (an SFR user's receive mode, `sfr.md` 4: 0 repeater only, 1 first copy, 2 dual-path RX; 2 is refused without `CONFIG_SFR_DUALPATH_RX`), 35 ref_trim (the reference trim, ppb -10000..+10000 as two's complement, rounded to 100 ppb (0.1 ppm); `radio_set_ref_trim`: not stored, so a restart brings back the stored setting; unavailable on a radio without `hal_radio_t.ref_trim`; `radio-features.md` 6.1), 36 tones_off (the Settings > Sound tones that are off, bits as `beep.tones_off`; stored as the menu stores them, `codeplug_keys_store`: each tone's key is written to the codeplug's settings area when it can be, `codeplug-settings.md` 5.2; busy when the codeplug holds a key that couldn't be updated; a bit past the tones is a bad argument), 37 gps (Settings > Location > GPS, 0 off, 1 on; stored and applied as the menu does: `board_t.gps` switches the module's power once it has been heard, [position.md](position.md) 2; unavailable without `CONFIG_GPS` or on a radio without a module), 38 zone_scan_dwell_ms (zone scan only, adaptive 20 ms or 25-500 in 25 ms steps; applied and stored like Tools > Zone scan speed; DMR minimum 50 ms with a 75 ms fallback, `radio-features.md` 2). Out of range: bad argument |
+ | 25 | on u8: 1 network, 0 serial | switch the USB personality once the reply has gone out (`CONFIG_USB_NETWORK`; status 4 without it). The radio re-enumerates; in network mode this link answers over UDP to the radio's address, port 3334 (`docs/spec/usb-network.md`) |
+ | 26 | cmd u8 | `radio_req_roam` (CONFIG_DMR_ROAMING builds; status 4 without): 0 zone off, 1 zone on, 2 zone toggle (the current zone's roaming flag, stored), 3 roam now, 4 lock to this site, 5 unlock, 6 lock toggle ([dmr-roaming.md](dmr-roaming.md) 6.1) |
+ | 27 | flags u8, link IP u32 | the USB network settings, stored and applied at once (`docs/spec/usb-network.md` 5.4): bit 0 the network personality at power-on, bit 1 control station passthrough, bit 2 the fixed link pair; the radio's link address (0 = 192.168.10.1). Bits 1 and 2 need `CONFIG_DMR_CONTROL_STATION` (ignored without); UNAVAILABLE without `CONFIG_USB_NETWORK`. `rfoundry_debug.py radio usb-settings [boot] [passthrough] [fixed[=IP]]` |
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -42,7 +42,7 @@
+ | `vox` | off | off, on channels whose codeplug entry allows it, on every FM channel (CONFIG_VOX) |
+ | `vox_level` | 5 | sensitivity 1 (loud voice needed) to 10 |
+ | `vox_tail_ms` | 1500 | stays keyed this long after the voice stops |
+-| `rx_save` | 0 (off) | receiver battery saving: sleep 200, 400 or 800 ms per 100 ms awake (1-3) |
++| `rx_save` | 0 (off) | receiver battery saving: sleep 200, 400, 800, 1600, 2400 or 3200 ms per 100 ms awake (1–6) |
+ | `rx_save_idle_s` | 10 | battery saving starts after this long without activity |
+ | `battery_off_s` | 0 (never) | switch off after this long with the battery critical |
+ | `backlight_dim_s`, `backlight_off_s` | 30, 120 | for the UI's backlight policy (`radio_backlight_pct`, 5.3) |
+@@ -710,7 +710,7 @@
+ ### 5.4 Receiver battery save (CONFIG_BATTERY_SAVE, `rx_save` off by default)
+ 
+ On an idle FM channel after `rx_save_idle_s` without activity (keys, requests, receptions, PTT), the receiver sleeps
+-200 / 400 / 800 ms and listens 100 ms (`rx_sleeping` in the view). Any signal in the listen window keeps it awake;
++200 / 400 / 800 / 1600 / 2400 / 3200 ms and wakes for 100 ms (the first 50 ms let the receiver settle) (`rx_sleeping` in the view). Any signal in the listen window keeps it awake;
+ anything else (a key, a request, MONITOR, scan, VOX, DMR channel, hotspot, a channel with the codeplug "no eco" flag,
+ APRS receive listening on the APRS frequency, `aprs.md` 5.3) stops it. The board's `rx_sleep` hook turns the receiver off and back on. A board that sets `rx_sleep_dmr` also lets a
+ trunked system's power save use it on a DMR channel (`dmr-trunking.md` 7.13). On air
+--- a/docs/user/16-battery-and-power.md
++++ b/docs/user/16-battery-and-power.md
+@@ -69,7 +69,8 @@
+ ## Battery saver
+ 
+ **Settings > Power saving > Battery saver** puts the receiver to sleep on an idle FM channel. After 10 s without activity the
+-receiver sleeps for 200, 400, or 800 ms with **1:2 (200 ms)**, **1:4 (400 ms)**, or **1:8 (800 ms)**, respectively.
++receiver sleeps for the time shown. Choose **1:2 (200 ms)**, **1:4 (400 ms)**, **1:8 (800 ms)**, **1:16 (1.6 s)**,
++**1:24 (2.4 s)**, or **1:32 (3.2 s)**. Longer sleep intervals can delay reception or miss short calls.
+ The receiver wakes for 100 ms at a time to listen. Any signal in a listening window wakes it fully. **Off** is the default.
+ An earlier **On** setting keeps its stored sleep level, which is **1:2 (200 ms)** if On was selected from Off.
+ 
+--- a/docs/user/17-settings.md
++++ b/docs/user/17-settings.md
+@@ -146,7 +146,7 @@
+ 
+ | Setting | Values | Default | What it does | Status |
+ |---|---|---|---|---|
+-| Battery saver | Off, 1:2 (200 ms), 1:4 (400 ms), 1:8 (800 ms) | Off | On an idle FM channel the receiver sleeps between short listening windows ([Battery and power](16-battery-and-power.md)) | Works |
++| Battery saver | Off, 1:2 (200 ms), 1:4 (400 ms), 1:8 (800 ms), 1:16 (1.6 s), 1:24 (2.4 s), 1:32 (3.2 s) | Off | On an idle FM channel the receiver sleeps between short listening windows ([Battery and power](16-battery-and-power.md)) | Works |
+ | Auto power off | Off, 30 min, 1 h, 2 h | Off | Switch off after this time without use ([Battery and power](16-battery-and-power.md#auto-power-off)) | Works |
+ | Low battery warning | 5 to 30 %, steps of 5 | 15 % | Warn when the battery falls to this level ([Battery and power](16-battery-and-power.md)) | Works |
+ 
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -5380,7 +5380,7 @@
+ 	CHECK(ui_svc_setting_get(UI_SET_KEY_TONES) == 1 && ui_svc_setting_get(UI_SET_TONE_VOLUME) == 7);
+ 	CHECK(ui_svc_setting_get(UI_SET_TOT_S) == 90 && ui_svc_setting_get(UI_SET_BACKLIGHT_S) == 20);
+ 	CHECK(ui_svc_setting_get(UI_SET_BATTERY_SAVER) == 2);
+-	for (int32_t level = 0; level <= 3; level++) {
++	for (int32_t level = 0; level <= (int32_t)RADIO_RX_SAVE_MAX; level++) {
+ 		ui_svc_apply(UI_SET_BATTERY_SAVER, level);
+ 		settings_read(&sv);
+ 		CHECK(sv.rs_stored == 1 && sv.rs_rx_save == level && sv.rs_rx_save_idle_s == rs.rx_save_idle_s);
+--- a/tests/host/radioFeaturesTest.c
++++ b/tests/host/radioFeaturesTest.c
+@@ -4102,6 +4102,26 @@
+ 	req(RREQ_ZONE_POS, 5);
+ 	run(10000);
+ 	CHECK(hw.sleeps == s2);
++
++	static const uint16_t sleep_ms[] = { 200, 400, 800, 1600, 2400, 3200 };
++	for (uint8_t level = 1; level <= RADIO_RX_SAVE_MAX; level++) {
++		start();
++		radio_settings_t rs = sm.set;
++		rs.rx_save = level;
++		rs.rx_save_idle_s = 0;
++		radio_sm_set_settings(&sm, &rs, now);
++		for (int i = 0; i < 100 && !sm.view.rx_sleeping; i++)
++			run(5);
++		CHECK(sm.view.rx_sleeping);
++		run(sleep_ms[level - 1] - 5);
++		CHECK(sm.view.rx_sleeping);
++		run(5);
++		CHECK(!sm.view.rx_sleeping);
++		run(95);
++		CHECK(!sm.view.rx_sleeping);
++		run(5);
++		CHECK(sm.view.rx_sleeping);
++	}
+ }
+ 
+ static void test_dmr_roger(void)
+@@ -5138,7 +5158,7 @@
+ 	r.roam_beacon_len_s = 0;
+ 	r.roam_survey = 9;
+ 	radio_sm_set_settings(&sm, &r, now);
+-	CHECK(sm.set.beep_level == 100 && sm.set.vox_level == 10 && sm.set.rx_save == 3 && sm.set.reply_s == 30);
++	CHECK(sm.set.beep_level == 100 && sm.set.vox_level == 10 && sm.set.rx_save == RADIO_RX_SAVE_MAX && sm.set.reply_s == 30);
+ 	CHECK(sm.set.roam_rssi_dbm == -125 && sm.set.roam_hyst_db == 1 && sm.set.roam_probe == 1);
+ 	CHECK(sm.set.roam_check_s == 30 && sm.set.roam_beacon_s == 10 && sm.set.roam_beacon_len_s == 1 &&
+ 	      sm.set.roam_survey == 1);
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -2251,15 +2251,16 @@
+ 
+ static void battery_saver_choices(void)
+ {
+-	static const char *const label[] = { "Off", "1:2_(200_ms)", "1:4_(400_ms)", "1:8_(800_ms)" };
++	static const char *const label[] = { "Off", "1:2_(200_ms)", "1:4_(400_ms)", "1:8_(800_ms)",
++		"1:16_(1.6_s)", "1:24_(2.4_s)", "1:32_(3.2_s)" };
+ 	char err[256] = "", script[128];
+ 	sim_reset(sim_geom_find("240x320i10x5"), SIM_MAP_K);
+ 	if (ui_svc_setting_get(UI_SET_BATTERY_SAVER) != 0) {
+ 		puts("FAIL battery saver default");
+ 		fails++;
+ 	}
+-	for (int level = 1; level <= 4; level++) {
+-		int expected = level % 4;
++	for (int level = 1; level <= (int)RADIO_RX_SAVE_MAX + 1; level++) {
++		int expected = level % (RADIO_RX_SAVE_MAX + 1);
+ 		snprintf(script, sizeof script, "ok 7 7 ok expect:shows=%s long:back reboot", label[expected]);
+ 		if (!sim_run(script, err, sizeof err) || ui_svc_setting_get(UI_SET_BATTERY_SAVER) != expected) {
+ 			printf("FAIL battery saver level %d: %s\n", expected, err);

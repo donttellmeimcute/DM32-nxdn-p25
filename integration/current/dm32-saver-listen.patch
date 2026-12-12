@@ -1,0 +1,67 @@
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -139,7 +139,7 @@
+ #define RADIO_VOX_RX_GUARD_MS	500
+ 
+ // Receiver battery saving: awake RADIO_SAVE_WAKE_MS (the first RADIO_SAVE_SETTLE_MS of it ignored).
+-#define RADIO_SAVE_WAKE_MS	100
++#define RADIO_SAVE_WAKE_MS	250
+ #define RADIO_SAVE_SETTLE_MS	50
+ 
+ typedef enum {
+--- a/tests/host/radioFeaturesTest.c
++++ b/tests/host/radioFeaturesTest.c
+@@ -4147,10 +4147,10 @@
+ 	CHECK(hw.sleeps == 0);			// the settings change counts as activity
+-	run(1200);
++	run(1000 + RADIO_SAVE_WAKE_MS);
+ 	CHECK(hw.sleeps >= 1);
+-	// Cycles: awake 100 ms, asleep 400 ms
++	// Cycles: awake 250 ms, asleep 400 ms
+ 	int s0 = hw.sleeps;
+ 	run(5000);
+-	CHECK(hw.sleeps - s0 >= 9 && hw.sleeps - s0 <= 11 && hw.status_asleep == 0);
++	CHECK(hw.sleeps - s0 >= 7 && hw.sleeps - s0 <= 9 && hw.status_asleep == 0);
+ 	// A signal is found at the next wake and stops the saving
+ 	signal_on(0, 146520000, 30, no_tone);
+ 	run(600);
+@@ -4193,7 +4193,7 @@
+ 		CHECK(sm.view.rx_sleeping);
+ 		run(5);
+ 		CHECK(!sm.view.rx_sleeping);
+-		run(95);
++		run(RADIO_SAVE_WAKE_MS - 5);
+ 		CHECK(!sm.view.rx_sleeping);
+ 		run(5);
+ 		CHECK(sm.view.rx_sleeping);
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -43,7 +43,7 @@
+ | `vox` | off | off, on channels whose codeplug entry allows it, on every FM channel (CONFIG_VOX) |
+ | `vox_level` | 5 | sensitivity 1 (loud voice needed) to 10 |
+ | `vox_tail_ms` | 1500 | stays keyed this long after the voice stops |
+-| `rx_save` | 0 (off) | receiver battery saving: sleep 200, 400, 800, 1600, 2400 or 3200 ms per 100 ms awake (1–6) |
++| `rx_save` | 0 (off) | receiver battery saving: sleep 200, 400, 800, 1600, 2400 or 3200 ms per 250 ms awake (1–6) |
+ | `rx_save_idle_s` | 10 | battery saving starts after this long without activity |
+ | `battery_off_s` | 0 (never) | switch off after this long with the battery critical |
+ | `backlight_dim_s`, `backlight_off_s` | 30, 120 | for the UI's backlight policy (`radio_backlight_pct`, 5.3) |
+@@ -785,7 +785,7 @@
+ ### 5.4 Receiver battery save (CONFIG_BATTERY_SAVE, `rx_save` off by default)
+ 
+ On an idle FM channel after `rx_save_idle_s` without activity (keys, requests, receptions, PTT), the receiver sleeps
+-200 / 400 / 800 / 1600 / 2400 / 3200 ms and wakes for 100 ms (the first 50 ms let the receiver settle) (`rx_sleeping` in the view). Any signal in the listen window keeps it awake;
++200 / 400 / 800 / 1600 / 2400 / 3200 ms and wakes for 250 ms (the first 50 ms let the receiver settle) (`rx_sleeping` in the view). Any signal in the listen window keeps it awake;
+ anything else (a key, a request, MONITOR, scan, VOX, DMR channel, hotspot, a channel with the codeplug "no eco" flag,
+ APRS receive listening on the APRS frequency, `aprs.md` 5.3) stops it. The board's `rx_sleep` hook turns the receiver off and back on. A board that sets `rx_sleep_dmr` also lets a
+ trunked system's power save use it on a DMR channel (`dmr-trunking.md` 7.13). On air
+--- a/docs/user/16-battery-and-power.md
++++ b/docs/user/16-battery-and-power.md
+@@ -71,7 +71,7 @@
+ **Settings > Power saving > Battery saver** puts the receiver to sleep on an idle FM channel. After 10 s without activity the
+ receiver sleeps for the time shown. Choose **1:2 (200 ms)**, **1:4 (400 ms)**, **1:8 (800 ms)**, **1:16 (1.6 s)**,
+ **1:24 (2.4 s)**, or **1:32 (3.2 s)**. Longer sleep intervals can delay reception or miss short calls.
+-The receiver wakes for 100 ms at a time to listen. Any signal in a listening window wakes it fully. **Off** is the default.
++The receiver wakes for 250 ms at a time, including 50 ms for it to settle. The ratio labels identify the sleep presets. Any signal in a listening window wakes it fully. **Off** is the default.
+ An earlier **On** setting keeps its stored sleep level, which is **1:2 (200 ms)** if On was selected from Off.
+ 
+ These stop the battery saver:
