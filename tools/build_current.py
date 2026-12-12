@@ -480,6 +480,8 @@ def main():
 	                help='use the experimental Gaussian D-STAR transmitter through the modem FM sample RAM')
 	ap.add_argument('--no-m17', action='store_true', help='build with CONFIG_M17=n (M17 voice; Codec 2 real time on the MCU unverified)')
 	ap.add_argument('--no-mdc1200', action='store_true', help='build with CONFIG_MDC1200=n (MDC-1200 ID on FM channels)')
+	ap.add_argument('--weak-uhf-rx', action=argparse.BooleanOptionalAction, default=True,
+	                help='experimental adaptive receive gain on 600-900 MHz (default on)')
 	ap.add_argument('--p25-phase2', action='store_true',
 	                help='enable experimental P25 Phase 2 trunked voice')
 	ap.add_argument('--p25-phase2-calibration', type=Path, metavar='FILE',
@@ -534,6 +536,8 @@ def main():
 				write_profiles(tree, 'dm32', calibration)
 			except (KeyError, OSError, TypeError, ValueError) as error:
 				ap.error(f'P25 Phase 2 TX calibration {calibration}: {error}')
+	if args.weak_uhf_rx:
+		run('git', 'apply', '--binary', PATCH_DIR / 'weak-uhf-rx.patch', cwd=tree)
 	for patch in ('ui-bubble-palettes.patch', 'startup-cat.patch', 'ui-bubble-light-pink.patch'):
 		run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)

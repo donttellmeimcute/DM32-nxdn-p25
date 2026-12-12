@@ -29,6 +29,11 @@ receive-only tuning above those bands. At 800 MHz, the synthesizer lock and usef
 have not been confirmed. Tune the actual output frequency and compare with an independent receiver before
 diagnosing a trunking or channel-plan problem.
 
+From **600 to 900 MHz**, [experimental adaptive receive gain](weak-uhf-rx.md)
+is active by default on weak signals with a locked synthesizer. The receiver
+returns to normal gain on strong signals. Sensitivity has not been measured
+in this range. Check successful decodes and dropouts when comparing builds.
+
 ### NXDN 15-bit scrambler
 
 1. In the web CPS, open **Radio → Keyring** and add an **NXDN scrambler** key. Enter the key as a decimal number from 1 to 32767. Assign a key ID from 0 to 63.
