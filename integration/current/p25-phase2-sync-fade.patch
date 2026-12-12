@@ -1,0 +1,71 @@
+diff --git a/core/p25p2/p2_pcm.h b/core/p25p2/p2_pcm.h
+--- a/core/p25p2/p2_pcm.h
++++ b/core/p25p2/p2_pcm.h
+@@ -9,7 +9,8 @@
+     uint16_t last;
+     uint16_t score;
+     uint8_t matches;
+-    bool inverted;
++    bool inverted : 1;
++    bool next_short : 1;
+ } p2_pcm_phase;
+ 
+ typedef struct {
+diff --git a/core/p25p2/p2_pcm.c b/core/p25p2/p2_pcm.c
+--- a/core/p25p2/p2_pcm.c
++++ b/core/p25p2/p2_pcm.c
+@@ -178,13 +178,19 @@
+         sync_fit(phase, p->head, P2_S_ISCH, &bias, &gain, &score);
+         if (!score) continue;
+         uint16_t span = (uint16_t)(p->symbols - phase->last);
+-        if (phase->matches && phase->inverted == (gain < 0) &&
+-            ((span == 180u && (phase->matches & 1u)) || (span == 540u && !(phase->matches & 1u)))) {
++        // S-ISCH comes in pairs. A gap of four bursts means one header was
++        // lost and the new match is at the same position in the next pair.
++        bool contiguous = span == (phase->next_short ? P2_BURST_DIBITS : 3u * P2_BURST_DIBITS);
++        bool missed_one = span == 4u * P2_BURST_DIBITS;
++        if (phase->matches && phase->inverted == (gain < 0) && (contiguous || missed_one)) {
+             phase->matches++;
+             phase->score += score;
++            if (contiguous)
++                phase->next_short = !phase->next_short;
+         } else {
+             phase->matches = 1;
+             phase->score = score;
++            phase->next_short = true;
+         }
+         phase->last = p->symbols;
+         phase->inverted = gain < 0;
+diff --git a/tests/host/test_tdma_receive.inc b/tests/host/test_tdma_receive.inc
+--- a/tests/host/test_tdma_receive.inc
++++ b/tests/host/test_tdma_receive.inc
+@@ -9,7 +9,7 @@
+ 
+ static uint32_t p2_test_start_ms, p2_test_pos;
+ static uint32_t p2_test_offset_ms, p2_test_delay_ms;
+-static bool p2_test_receiving, p2_test_silent;
++static bool p2_test_receiving, p2_test_silent, p2_test_sync_fade;
+ static bool p2_test_tick_during_read;
+ static uint32_t p2_test_last_read_ms;
+ 
+@@ -39,6 +39,10 @@
+ 	while (p2_test_receiving && p2_test_pos < available && n < max) {
+ 		unsigned pos = p2_test_pos++;
+ 		int8_t sample = pos < P2_END_AT_MS * 8u ? p2_fixture[pos] : p2_end_tail[pos - P2_END_AT_MS * 8u];
++		// The 8 kHz fixture starts at S-ISCH. Fade the first header of each
++		// 120 ms pair, leaving the second header and the voice payload intact.
++		if (p2_test_sync_fade && pos < P2_END_AT_MS * 8u && pos % 960u < 30u)
++			sample = 0;
+ 		pcm[n++] = (int16_t)sample * 256;
+ 	}
+ 	if (n)
+@@ -125,6 +129,9 @@
+ 	// Join an active call after its PTT headers, allowing for receiver capture startup.
+ 	// Its checked group metadata must keep the grant while encryption sync is collected.
+ 	test_p25_tdma_receive_case(479, 120, 5);
++	p2_test_sync_fade = true;
++	test_p25_tdma_receive_case(0, 0, 70);
++	p2_test_sync_fade = false;
+ 	p2_test_offset_ms = p2_test_delay_ms = 0;
+ }
+ 

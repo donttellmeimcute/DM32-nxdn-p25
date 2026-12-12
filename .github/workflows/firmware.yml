@@ -65,8 +65,8 @@ jobs:
       - name: Check signal tools in release profiles
         run: python3 tools/test_signal_tools_defaults.py
 
-      - name: Check Phase 2 release packaging
-        run: python3 -m unittest discover -s tests -p test_package_p25_phase2.py
+      - name: Check Phase 2 calibration and release packaging
+        run: python3 -m unittest discover -s tests -p 'test_*p25_phase2*.py'
 
       - name: Build firmware
         run: python3 tools/build_current.py --jobs 4
@@ -82,6 +82,22 @@ jobs:
           python3 "$GITHUB_WORKSPACE/tools/package_p25_phase2.py" --source dist --out dist \
             --board dm32 --git "$GITHUB_SHA"
           (cd dist && sha256sum --check SHA256SUMS)
+
+      - name: Test P25 Phase 2 grants and receive timing
+        working-directory: build/p25-phase2/tests/host
+        run: |
+          make -j4 p25TrunkTest radioCoreTestP25T hrc7000AirTest phase2ReceiveGateTest
+          ./p25TrunkTest
+          ./radioCoreTestP25T
+          ./hrc7000AirTest
+          ./phase2ReceiveGateTest
+
+      - name: Test P25 Phase 2 factory transmit selection
+        run: |
+          TREE=build/p25-phase2
+          cc -std=c99 -Wall -Wextra -Werror -I"$TREE/boards/dm32" -I"$TREE/platform/hrc7000" \
+            tests/p25Phase2FactoryTxTest.c -o "$TREE/p25Phase2FactoryTxTest"
+          "$TREE/p25Phase2FactoryTxTest"
 
       - name: Keep experimental P25 Phase 2 artifact
         uses: actions/upload-artifact@v4
@@ -105,7 +121,7 @@ jobs:
             radioCoreTest t3CodeplugTest t3PduTest t3MsTest t3AccessTest t3ViewTest
             nxdnTest nxdnCodeplugTest nxdnScrambleTest nxdnEngineTest nxdnEngineTestAes nxdnEngineTestScramble radioCoreTestNxdnScrambler ambeVoiceReplayTest radioFeaturesReplayTest
             aesTest ysfTest ysfEngineTest radioCoreTestYsf
-            cpsFastTest radioCoreTestP25T radioCoreTestP25Nxdn radioCoreTestAirInterop fd6818Test m17Test m17VoiceTest radioCoreTestM17 radioCoreTestDstar dstarTxEqTest
+            cpsFastTest radioCoreTestP25T radioCoreTestP25Nxdn radioCoreTestAirInterop fd6818Test m17Test m17VoiceTest radioCoreTestM17 radioCoreTestDstar dstarTxEqTest dstarLateHeaderTest
             ambeVoiceRxTrimTest p25CodeplugTest satelliteStoreTest satelliteChannelsTest satelliteOrbitTest satelliteServiceTest
             mmdvmTest codeplugEditTest codeplugEditTestDstar codeplugTagTest settingsTest uiFlowTest uiFlowTestReplay uiFlowTestDstar uiFlowTestNxdnScrambler"
           make -C "$T" -j4 $tests
@@ -275,7 +291,11 @@ jobs:
             echo "en unos minutos: https://donttellmeimcute.github.io/dm32-web-cps-flasher/ (toma el códec de tu propia radio)."
             echo
             echo "Incluye la imagen P25 Phase 2 experimental (-p25p2), disponible por defecto en el flasher, junto a los perfiles anteriores."
-            echo "Phase 2 recibe llamadas de grupo sin cifrar desde canales P25T; su TX requiere una compilación con calibración RF medida."
+            if [[ -f targets/dm32-p25-phase2-tx.json ]]; then
+              echo "Phase 2 admite TX experimental en los rangos y potencias con calibración RF medida."
+            else
+              echo "Phase 2 admite TX experimental en DM-32UV RF-B con calibración de fábrica y potencia L- o L."
+            fi
             echo "La imagen Phase 2 conserva M17 y omite la repetición de llamadas DMR. La interoperabilidad RF sigue siendo experimental."
             echo
             echo "El firmware incluye TX de banco de 220 a 230 MHz mediante PTT manual en FM estrecha."

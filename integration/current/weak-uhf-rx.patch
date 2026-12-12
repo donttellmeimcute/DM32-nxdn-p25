@@ -1,0 +1,209 @@
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index 92dd390..25f1bc5 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -931,6 +931,8 @@ static void status(radio_status_t *st)
+ 	last_rssi_raw = fd6818_rssi_raw(r67);
+ 	last_noise_raw = r65 & 0xFFu;
+ 	st->rssi_dbm = fd6818_rssi_dbm(r67);
++	if (have_rx && !asleep && !transmitting && !dmr_keyed && !rf_unlocked)
++		fd6818_weak_rx(&fd, rx_hz, st->rssi_dbm);
+ 	st->noise = fd6818_noise(r65);	// the chip's floor lifted above the core's squelch levels (fd6818.h)
+ #if CONFIG_AM_RX
+ 	(void)fd6818_am_status(&fd, r65, r67, &st->rssi_dbm, &st->noise);	// AM: its own level and squelch value
+diff --git a/drivers/rf/fd6818/fd6818.c b/drivers/rf/fd6818/fd6818.c
+index e673815..9fb7d71 100644
+--- a/drivers/rf/fd6818/fd6818.c
++++ b/drivers/rf/fd6818/fd6818.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // FD6818 transceiver driver (docs/spec/hardware-dm32.md 8)
+ #include <stddef.h>
+ #include "fd6818.h"
+@@ -129,6 +130,7 @@ void fd6818_attach_variant(fd6818_t *dev, rfbus_t *bus, const fd6818_variant_t *
+ 	dev->freq_10hz = 0;
+ 	dev->bw_reg = 0;
+ 	dev->state = 0;
++	dev->weak_rx_saved = 0;
+ 	dev->r24 = 0;
+ 	dev->r24_held = false;
+ #if CONFIG_AM_RX
+@@ -141,8 +143,19 @@ void fd6818_attach_variant(fd6818_t *dev, rfbus_t *bus, const fd6818_variant_t *
+ #endif
+ }
+ 
++static void restore_rx_gain(fd6818_t *dev)
++{
++	if (dev->weak_rx_saved != 0) {
++		rfbus_write(dev->bus, FD6818_REG_GAIN, dev->weak_rx_saved);
++		dev->weak_rx_saved = 0;
++	}
++}
++
+ void fd6818_write(fd6818_t *dev, uint8_t reg, uint16_t val)
+ {
++	// A retune or sleep passes through idle. A direct burst can go straight to TX.
++	if (reg == FD6818_REG_STATE && val != FD6818_STATE_RX)
++		restore_rx_gain(dev);
+ 	rfbus_write(dev->bus, reg, val);
+ 	if (reg == FD6818_REG_STATE) {
+ 		dev->state = val;
+@@ -156,6 +169,27 @@ uint16_t fd6818_read(fd6818_t *dev, uint8_t reg)
+ 	return rfbus_read(dev->bus, reg);
+ }
+ 
++// Experimental thresholds. Leave room for the gain change between switching points.
++// Only change the known FM/digital gain words. Leave the other AGC entries, RSSI calibration
++// and the demodulator alone. The gain table is not a sensitivity measurement in this band.
++void fd6818_weak_rx(fd6818_t *dev, uint32_t hz, int16_t dbm)
++{
++	if (hz < 600000000u || hz > 900000000u || dbm <= -160 || dbm >= -80 ||
++	    dev->state != FD6818_STATE_RX || fd6818_am_on(dev)) {
++		restore_rx_gain(dev);
++		return;
++	}
++	if (dev->weak_rx_saved != 0 || dbm > -100)
++		return;
++	if (!(fd6818_read(dev, FD6818_REG_CSS_STATUS) & FD6818_CSS_PLL_LOCK))
++		return;
++	uint16_t normal = fd6818_read(dev, FD6818_REG_GAIN);
++	if (normal != 0x037Eu && normal != 0x03DFu)
++		return;
++	dev->weak_rx_saved = normal;
++	fd6818_write(dev, FD6818_REG_GAIN, normal == 0x037Eu ? 0x03BFu : 0x03FFu);
++}
++
+ static void write_table(fd6818_t *dev, const regval_t *t, size_t n)
+ {
+ 	for (size_t i = 0; i < n; i++) {
+@@ -175,6 +209,7 @@ void fd6818_init(fd6818_t *dev)
+ 
+ void fd6818_set_mode(fd6818_t *dev, fd6818_mode_t mode)
+ {
++	restore_rx_gain(dev);
+ 	const fd6818_variant_t *v = dev->variant;
+ #if CONFIG_AM_RX
+ 	fd6818_set_am(dev, false);	// 0x4A: the mode tables don't write it
+@@ -431,6 +466,7 @@ static bool fm_value(const fd6818_variant_t *v, uint8_t reg, uint16_t *val)
+ void fd6818_set_am(fd6818_t *dev, bool am)
+ {
+ 	if (am) {
++		restore_rx_gain(dev);
+ 		if (!dev->am) {
+ 			// FM's 0x13, 0x48 and 0x4A differ by board: the last value the variant's tables write, or the chip's own
+ 			if (!fm_value(dev->variant, FD6818_REG_GAIN, &dev->r13)) {
+diff --git a/drivers/rf/fd6818/fd6818.h b/drivers/rf/fd6818/fd6818.h
+index c78fffe..a83e19f 100644
+--- a/drivers/rf/fd6818/fd6818.h
++++ b/drivers/rf/fd6818/fd6818.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // FD6818 single-chip VHF/UHF transceiver: chip driver, independent of the board
+ // (docs/spec/hardware-dm32.md 8). No datasheet exists; register values are the ones the working firmware uses.
+ //
+@@ -73,6 +74,7 @@ typedef struct {
+ 	uint32_t freq_10hz;	// last frequency written, 10 Hz units (0 = none)
+ 	uint16_t bw_reg;	// last 0x43 value
+ 	uint16_t state;		// last 0x30 value
++	uint16_t weak_rx_saved;	// original 0x13 during the high-band receive trial, zero otherwise
+ 	uint16_t r24;		// 0x24 as it was before FM transmit cleared it, written back at the next RX state
+ 	bool r24_held;		// 0x24 is cleared and r24 holds the receive word
+ #if CONFIG_AM_RX
+@@ -187,6 +189,8 @@ void fd6818_init(fd6818_t *dev);
+ void fd6818_set_mode(fd6818_t *dev, fd6818_mode_t mode);
+ // Mute (0x30 = idle), band select, frequency (8.3 order). The state stays idle: set_state next
+ void fd6818_set_freq(fd6818_t *dev, uint32_t hz);
++// Called on ordinary RX polls with the channel frequency before reference trim and the unmodified RSSI.
++void fd6818_weak_rx(fd6818_t *dev, uint32_t hz, int16_t dbm);
+ void fd6818_set_bandwidth(fd6818_t *dev, uint16_t bw_reg);
+ void fd6818_set_state(fd6818_t *dev, uint16_t state);
+ // Polls 0x0C bit 9 for up to timeout_ms after a tune; true once the synthesizer is locked (FD6818_LOCK_READS reads
+diff --git a/tests/host/fd6818Test.c b/tests/host/fd6818Test.c
+index 9ac26f0..9524ede 100644
+--- a/tests/host/fd6818Test.c
++++ b/tests/host/fd6818Test.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // FD6818 driver: band words, CTCSS word, and the bit-banged frames against a fake chip that samples the data line on
+ // rising clock edges while CS is low (docs/spec/hardware-dm32.md 8.1-8.4)
+ #include <stdio.h>
+@@ -873,8 +874,73 @@ static void test_scan_dcs(void)
+ 	CHECK(chip.protocol_errors == 0);
+ }
+ 
++static void check_weak_rx(const fd6818_variant_t *v, uint16_t normal, uint16_t raised)
++{
++	fd6818_t dev;
++	reset_chip();
++	fd6818_attach_variant(&dev, bus(), v);
++	fd6818_init(&dev);
++	fd6818_set_mode(&dev, FD6818_MODE_DMR);
++	fd6818_set_freq(&dev, 850000000u);
++	fd6818_set_state(&dev, FD6818_STATE_RX);
++	CHECK(chip.regs[FD6818_REG_GAIN] == normal);
++	chip.regs[FD6818_REG_CSS_STATUS] = 0;
++	int before = chip.n;
++	fd6818_weak_rx(&dev, 850000000u, -120);
++	chip.regs[FD6818_REG_CSS_STATUS] = FD6818_CSS_PLL_LOCK;
++	fd6818_weak_rx(&dev, 599999990u, -115);
++	fd6818_weak_rx(&dev, 900000010u, -115);
++	fd6818_weak_rx(&dev, 850000000u, -160);
++	fd6818_weak_rx(&dev, 850000000u, -99);
++	CHECK(chip.n == before);
++	fd6818_weak_rx(&dev, 850000000u, -100);
++	CHECK(chip.n == before + 1 && chip.regs[FD6818_REG_GAIN] == raised);
++	fd6818_weak_rx(&dev, 850000000u, -120);
++	fd6818_weak_rx(&dev, 850000000u, -81);
++	CHECK(chip.n == before + 1);
++	fd6818_weak_rx(&dev, 850000000u, -80);
++	CHECK(chip.n == before + 2 && chip.regs[FD6818_REG_GAIN] == normal);
++	fd6818_weak_rx(&dev, 900000000u, -110);
++	CHECK(chip.regs[FD6818_REG_GAIN] == raised);
++	fd6818_set_freq(&dev, 445000000u);
++	CHECK(chip.regs[FD6818_REG_GAIN] == normal);
++	fd6818_set_mode(&dev, FD6818_MODE_FM);
++	fd6818_set_freq(&dev, 600000000u);
++	fd6818_set_state(&dev, FD6818_STATE_RX);
++	fd6818_weak_rx(&dev, 600000000u, -115);
++	CHECK(chip.regs[FD6818_REG_GAIN] == raised);
++	fd6818_rx_sleep(&dev, true, FD6818_MODE_FM);
++	CHECK(chip.regs[FD6818_REG_GAIN] == normal);
++	fd6818_rx_sleep(&dev, false, FD6818_MODE_FM);
++	fd6818_set_state(&dev, FD6818_STATE_RX);
++	fd6818_weak_rx(&dev, 600000000u, -115);
++	fd6818_set_am(&dev, true);
++	before = chip.n;
++	fd6818_weak_rx(&dev, 600000000u, -60);
++	CHECK(chip.n == before && chip.regs[FD6818_REG_GAIN] == FD6818_GAIN_AM_FULL);
++	fd6818_set_am(&dev, false);
++	CHECK(chip.regs[FD6818_REG_GAIN] == normal);
++	fd6818_weak_rx(&dev, 600000000u, -110);
++	fd6818_set_mode(&dev, FD6818_MODE_DMR);
++	CHECK(chip.regs[FD6818_REG_GAIN] == normal);
++	fd6818_set_state(&dev, FD6818_STATE_RX);
++	fd6818_write(&dev, FD6818_REG_GAIN, 0x035Eu);
++	fd6818_weak_rx(&dev, 600000000u, -115);
++	CHECK(chip.regs[FD6818_REG_GAIN] == 0x035Eu);
++	fd6818_write(&dev, FD6818_REG_GAIN, normal);
++	fd6818_weak_rx(&dev, 600000000u, -115);
++	CHECK(chip.regs[FD6818_REG_GAIN] == raised);
++	fd6818_dmr_burst(&dev, true, v->bw_dmr);
++	before = chip.n;
++	fd6818_weak_rx(&dev, 600000000u, -115);
++	CHECK(chip.n == before && chip.regs[FD6818_REG_GAIN] == normal);
++	CHECK(chip.n < 256 && !chip.protocol_errors);
++}
++
+ int main(void)
+ {
++	check_weak_rx(&fd6818_variant_default, 0x037E, 0x03BF);
++	check_weak_rx(&fd6818_variant_b_dmr6943, 0x03DF, 0x03FF);
+ 	test_scan_dcs();
+ 	test_fm_tx();
+ 	test_setup_b();

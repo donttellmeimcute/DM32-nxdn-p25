@@ -1,0 +1,575 @@
+diff --git a/config/features.mk b/config/features.mk
+index 1114f63..c23bea7 100644
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -341,6 +341,7 @@ CONFIG_M17 ?= n
+ CONFIG_DSTAR ?= n
+ # Selectable transmit microphone tone shaping before the D-STAR encoder; Normal bypasses it.
+ CONFIG_DSTAR_TX_EQ ?= $(CONFIG_DSTAR)
++CONFIG_DSTAR_TX_GMSK ?= $(CONFIG_DSTAR)
+ # Derived, never set by hand (a command line or a board's config.mk that sets one stops the build): AIR the air
+ # interface, on with an air-framed mode (P25, NXDN, YSF); IMBE is the P25 voice decoder and MBE also provides M17 DSP.
+ $(foreach f,AIR IMBE MBE,$(if $(filter-out undefined,$(origin CONFIG_$(f))),$(error CONFIG_$(f) is derived from CONFIG_P25, \
+@@ -386,7 +387,7 @@ FEATURES += SIG_TONES TALKAROUND
+ # tables copied to RAM), within the arena M17 already reserves. Needs M17; on with it
+ CONFIG_M17_HIFI_DEC ?= $(CONFIG_M17)
+ FEATURES += M17_HIFI_DEC
+-FEATURES += DSTAR_TX_EQ
++FEATURES += DSTAR_TX_EQ DSTAR_TX_GMSK
+ 
+ # The 9x18 font is drawn only in the 220 px and wider display class (core/ui/ui_screens.c), so a narrower panel can't
+ # use FONT_BIG: ci's maximal configuration leaves it off and the feature matrix shows it unsupported, with no line in
+@@ -499,6 +500,7 @@ $(if $(and $(call feature_on,YSF),$(if $(call feature_on,DMR),,x)),$(error CONFI
+ $(if $(and $(call feature_on,M17),$(if $(call feature_on,AIR),,x)),$(error CONFIG_M17=y needs CONFIG_P25=y, CONFIG_NXDN=y or CONFIG_YSF=y (the air interface it runs on)))
+ $(if $(and $(call feature_on,DSTAR),$(if $(call feature_on,IMBE),,x)),$(error CONFIG_DSTAR=y needs CONFIG_IMBE=y))
+ $(if $(and $(call feature_on,DSTAR_TX_EQ),$(if $(call feature_on,DSTAR),,x)),$(error CONFIG_DSTAR_TX_EQ=y needs CONFIG_DSTAR=y))
++$(if $(and $(call feature_on,DSTAR_TX_GMSK),$(if $(call feature_on,DSTAR),,x)),$(error CONFIG_DSTAR_TX_GMSK=y needs CONFIG_DSTAR=y))
+ $(if $(and $(call feature_on,AIR_RAW),$(if $(call feature_on,DEBUGLINK),,x)),$(error CONFIG_AIR_RAW=y needs CONFIG_DEBUGLINK=y))
+ ifneq ($(call feature_on,DEBUGLINK),)
+   ifeq ($(call feature_on,HOSTLINK),)
+diff --git a/core/config.h b/core/config.h
+index e709cc6..c563352 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -376,6 +376,9 @@
+ #ifndef CONFIG_DSTAR_TX_EQ
+ #define CONFIG_DSTAR_TX_EQ		CONFIG_DSTAR
+ #endif
++#ifndef CONFIG_DSTAR_TX_GMSK
++#define CONFIG_DSTAR_TX_GMSK		0
++#endif
+ #ifndef CONFIG_AIR
+ #define CONFIG_AIR			(CONFIG_P25 || CONFIG_NXDN || CONFIG_YSF)
+ #endif
+@@ -634,6 +637,9 @@
+ #if CONFIG_DSTAR_TX_EQ && !CONFIG_DSTAR
+ #error "CONFIG_DSTAR_TX_EQ needs CONFIG_DSTAR"
+ #endif
++#if CONFIG_DSTAR_TX_GMSK && !CONFIG_DSTAR
++#error "CONFIG_DSTAR_TX_GMSK needs CONFIG_DSTAR"
++#endif
+ #if CONFIG_M17 && !CONFIG_AIR
+ #error "CONFIG_M17 needs CONFIG_P25, CONFIG_NXDN or CONFIG_YSF (the air interface it runs on)"
+ #endif
+diff --git a/drivers/modem/hrc7000/hrc7000_air.c b/drivers/modem/hrc7000/hrc7000_air.c
+index 136dd85..0484ec1 100644
+--- a/drivers/modem/hrc7000/hrc7000_air.c
++++ b/drivers/modem/hrc7000/hrc7000_air.c
+@@ -29,6 +29,14 @@
+ #define NO_KEY_US		200000u	// transmitting this long without an RF TX interrupt: dropped
+ #define COPY_STALL_US		200000u	// receiving this long without a copy half (one every 32 ms): set up again
+ 
++#if CONFIG_DSTAR_TX_GMSK
++#define FM_TX_IRQ		(1u << 15)
++#define FM_TX_AUDIO		(C7_TX_RAM + 0x30u)
++#define FM_TX_RAM_SOURCE	(1u << 0)
++#define FM_TX_TONES		((1u << 3) | (1u << 2) | (1u << 1)) // CTCSS, DCS, DTMF
++#define FM_TX_STALL_US		(3u * HALF * SAMPLE_US / 2u)
++#endif
++
+ _Static_assert((HRC7000_AIR_RING % HALF) == 0 && HRC7000_AIR_RING / HALF == 2, "the ring is two copy halves");
+ 
+ // The interrupt path runs from RAM on the SoC: flash busy time would add jitter to the 5 ms a slot boundary leaves for
+@@ -48,11 +56,24 @@ static AIR_ISR void notify(hrc7000_air_t *a) { if (a->ops->notify != NULL) a->op
+ 
+ // --- Pure ---
+ 
++#if CONFIG_DSTAR_TX_GMSK
++static bool gmsk_profile(const air_profile_t *p)
++{
++	return p->sym_rate == 4800u && p->levels == 2 && p->shape == AIR_SHAPE_GAUSS &&
++	       (p->shape_param == 45u || p->shape_param == 50u) && p->dev_outer_hz == 1200u;
++}
++#endif
++
+ uint32_t hrc7000_air_tx_fit(const air_profile_t *p)
+ {
+ 	if (p->timing != AIR_TIMING_CONTINUOUS || (p->levels != 2 && p->levels != 4)) {
+ 		return 0;	// the chip keys slot by slot only as the DMR engine; its own slot clock is not the profile's
+ 	}
++#if CONFIG_DSTAR_TX_GMSK
++	if (gmsk_profile(p)) {
++		return AIR_FIT_TX | AIR_FIT_DEV_APPROX | AIR_FIT_UNTESTED;
++	}
++#endif
+ 	uint32_t f = AIR_FIT_TX;
+ 	if (p->sym_rate == 2400u) {
+ 		f |= AIR_FIT_RATE_DOUBLED | AIR_FIT_SHAPE_APPROX;	// the pulse filter is the 4800 one
+@@ -130,4 +150,5 @@
+ // The chip from DMR to the copy set-up: the FM receive path on the RF chip's DMR output, band-pass and playback off
+-static AIR_ISR void copy_on(hrc7000_air_t *a)
++// This runs after unkeying. Keeping it in flash leaves SRAM for the time-critical slot handlers.
++static __attribute__((noinline)) void copy_on(hrc7000_air_t *a)
+ {
+ 	if (!a->chip_saved) {
+@@ -250,6 +271,22 @@ static AIR_ISR void write_half(hrc7000_air_t *a, const air_tx_chunk_t *c)
+ 	a->st.tx_slots++;
+ }
+ 
++#if CONFIG_DSTAR_TX_GMSK
++static __attribute__((noinline)) void gmsk_stop(hrc7000_air_t *a)
++{
++	w(a, C7_FM_PTT, 0);
++	w(a, C7_SYS_INTERP_MASK, a->gmsk.mask);
++	w(a, C7_SYS_INTERP_CLEAR, FM_TX_IRQ);
++	w(a, C7_FM_BANDWIDTH, a->gmsk.bandwidth);
++	w(a, C7_FM_DEV_COEF, a->gmsk.coefficient);
++	w(a, C7_FM_MOD, a->gmsk.fm_mod);
++	w(a, C7_RF_MOD_BIAS, a->mod_bias);
++	hrc7000_audio_bits(a->dev, a->gmsk.audio_source, FM_TX_RAM_SOURCE);
++	a->mod_saved = false;
++	a->gmsk.on = false;
++}
++#endif
++
+ // The transmission ends now: PA off, the queue dropped, the modulation bytes back, receiving (chip: the registers may
+ // be written)
+ static AIR_ISR void tx_stop(hrc7000_air_t *a, uint32_t t, bool chip)
+@@ -261,6 +298,11 @@ static AIR_ISR void tx_stop(hrc7000_air_t *a, uint32_t t, bool chip)
+ 		a->ops->rf(a->ops->ctx, false);
+ 		a->pa = false;
+ 	}
++#if CONFIG_DSTAR_TX_GMSK
++	if (a->gmsk.on) {
++		gmsk_stop(a);
++	}
++#endif
+ 	a->txq_tail = a->txq_head;
+ 	a->end_req = false;
+ 	a->last_due = false;
+@@ -281,6 +323,170 @@ static AIR_ISR void tx_stop(hrc7000_air_t *a, uint32_t t, bool chip)
+ 	ev_push(a, AIR_EV_TX_DONE, t);
+ }
+ 
++#if CONFIG_DSTAR_TX_GMSK
++// Each row advances 3/5 of a symbol per 8 kHz sample. The BT 0.45 path folds in a
++// symmetric output FIR fitted to off-air DM32 captures to reduce transition overshoot.
++// Q14 FIR taps: 819, 2458, 9667, 2458, 819. The combined rows retain near-unity DC gain.
++static const uint16_t gmsk_pulse_bt45[5][8] = {
++	{    0,     0,   460,  5012,  9358,  1373,    17,     0 },
++	{    0,     3,   831,  7277,  7277,   831,     3,     0 },
++	{    0,    17,  1373,  9358,  5012,   460,     0,     0 },
++	{    0,    72,  2160, 10482,  3295,   212,     0,     0 },
++	{    0,   212,  3295, 10482,  2160,    72,     0,     0 },
++};
++static const uint16_t gmsk_pulse_bt50[5][8] = {
++	{ 0,    1,  8191, 8191, 1 },
++	{ 0,   21, 12673, 3690, 0 },
++	{ 0,  193, 15116, 1075, 0 },
++	{ 0, 1075, 15116,  193, 0 },
++	{ 0, 3690, 12673,   21, 0 },
++};
++
++static inline volatile uint8_t *gmsk_ram(hrc7000_air_t *a, uint8_t half)
++{
++	return &a->dev->buf[FM_TX_AUDIO + (half - 1u) * HALF * 2u];
++}
++
++static int8_t gmsk_next_symbol(hrc7000_air_t *a, uint32_t t)
++{
++	if (txq_count(a) != 0) {
++		const air_tx_chunk_t *c = &a->buf->txq[a->txq_tail % HRC7000_AIR_TXQ];
++		unsigned i = a->gmsk.symbol++;
++		unsigned dibit = c->syms[i / 4u] >> (6u - 2u * (i % 4u));
++		if (a->gmsk.symbol == c->nsyms) {
++			if (c->flags & AIR_TX_LAST) {
++				a->end_req = true;
++			}
++			a->gmsk.symbol = 0;
++			__atomic_thread_fence(__ATOMIC_RELEASE);
++			a->txq_tail++;
++			ev_push(a, AIR_EV_TX_SPACE, t);
++		}
++		a->underrun = false;
++		return (dibit & 2u) ? -1 : 1;
++	}
++	if (a->end_req) {
++		if (a->gmsk.zero_symbols < sizeof a->gmsk.history) {
++			a->gmsk.zero_symbols++;
++		}
++		return 0;
++	}
++	if (!a->underrun) {
++		a->st.tx_underruns++;
++		a->underrun = true;
++		ev_push(a, AIR_EV_TX_UNDERRUN, t);
++	}
++	unsigned dibit = a->p->idle >> (6u - 2u * a->gmsk.idle_symbol);
++	a->gmsk.idle_symbol = (a->gmsk.idle_symbol + 1u) % 4u;
++	return (dibit & 2u) ? -1 : 1;
++}
++
++static void gmsk_fill(hrc7000_air_t *a, uint8_t half, uint32_t t)
++{
++	const uint16_t (*pulse)[8] = a->p->shape_param == 45u ? gmsk_pulse_bt45 : gmsk_pulse_bt50;
++	volatile uint8_t *ram = gmsk_ram(a, half);
++	for (unsigned i = 0; i < HALF; i++) {
++		unsigned phase = a->gmsk.phase;
++		if (phase < 3u) {
++			for (unsigned k = sizeof a->gmsk.history - 1u; k > 0; k--) {
++				a->gmsk.history[k] = a->gmsk.history[k - 1u];
++			}
++			a->gmsk.history[0] = gmsk_next_symbol(a, t);
++		}
++		int32_t sample = 0;
++		for (unsigned k = 0; k < sizeof a->gmsk.history; k++) {
++			sample += (int32_t)a->gmsk.history[k] * pulse[phase][k];
++		}
++		uint16_t pcm = (uint16_t)sample;
++		ram[2u * i] = (uint8_t)(pcm >> 8);
++		ram[2u * i + 1u] = (uint8_t)pcm;
++		a->gmsk.phase = phase < 2u ? phase + 3u : phase - 2u;
++	}
++	a->st.tx_slots++;
++	if (a->gmsk.zero_symbols == sizeof a->gmsk.history) {
++		a->gmsk.end_half = half;
++	}
++}
++
++static __attribute__((noinline)) void gmsk_boundary(hrc7000_air_t *a, uint32_t t)
++{
++	// FM_ADDR_SW selects the half the CPU may write (HR_C7000 guide 11.2.2.28).
++	uint8_t writable = r(a, C7_FM_ADDR_SW) & 3u;
++	if (writable != 1 && writable != 2) {
++		return;
++	}
++	if (a->tick_any && t - a->t_tick > FM_TX_STALL_US) {
++		a->st.stalls++;
++		tx_stop(a, t, true);
++		return;
++	}
++	if (writable == a->gmsk.writable_half) {
++		return;
++	}
++	a->gmsk.writable_half = writable;
++	a->tick_any = true;
++	a->t_tick = t;
++	uint8_t playing = 3u - writable;
++	if (a->lead != 0) {
++		a->lead--;
++		return;
++	}
++	if (playing == a->gmsk.start_half) {
++		a->tx = HRC7000_AIR_RUN;
++		ev_push(a, AIR_EV_TX_STARTED, t + 5u * HALF_SYM_US);
++		a->gmsk.start_half = 0;
++	}
++	if (writable == a->gmsk.end_half) {
++		tx_stop(a, t, true);
++		return;
++	}
++	if (a->tx == HRC7000_AIR_START) {
++		a->gmsk.start_half = writable;
++	}
++	if (a->gmsk.end_half == 0) {
++		gmsk_fill(a, writable, t);
++	} else {
++		// The last half plays now. Keep the next half quiet until the interrupt unkeys the PA.
++		volatile uint8_t *ram = gmsk_ram(a, writable);
++		for (unsigned i = 0; i < 2u * HALF; i++) {
++			ram[i] = 0;
++		}
++	}
++}
++
++static void gmsk_begin(hrc7000_air_t *a)
++{
++	memset(&a->gmsk, 0, sizeof(a->gmsk));
++	a->gmsk.on = true;
++	a->gmsk.mask = r(a, C7_SYS_INTERP_MASK);
++	a->gmsk.bandwidth = r(a, C7_FM_BANDWIDTH);
++	a->gmsk.coefficient = r(a, C7_FM_DEV_COEF);
++	a->gmsk.fm_mod = r(a, C7_FM_MOD);
++	a->gmsk.audio_source = a->dev->audio_ctl & FM_TX_RAM_SOURCE;
++	w(a, C7_LAYER2_TXRX_CTRL, TXRX_NONE);
++	w(a, C7_LAYER2_SLOTON, 0);
++	w(a, C7_LAYER2_CONTROL, L2_PASSIVE);
++	w(a, C7_FM_PTT, 0);
++	w(a, C7_WORK_MODE, C7_WORK_MODE_FM);
++	w(a, C7_FM_BANDWIDTH, BW_COPY); // no pre-emphasis or voice band-pass
++	w(a, C7_FM_DEV_COEF, 0xF0A25u); // narrow FM coefficient, full limiter headroom for the PCM
++	w(a, C7_FM_MOD, a->gmsk.fm_mod & ~FM_TX_TONES);
++	hrc7000_audio_bits(a->dev, FM_TX_RAM_SOURCE, C7_AUDIO_FM_PLAY | C7_AUDIO_RING_PLAY | C7_AUDIO_SIDETONE);
++	volatile uint8_t *ram = gmsk_ram(a, 1);
++	for (unsigned i = 0; i < 4u * HALF; i++) {
++		ram[i] = 0; // two silent halves while the RF chain settles
++	}
++	w(a, C7_SYS_INTERP_CLEAR, FM_TX_IRQ | C7_SYS_FM_RX | SYS_PHY_RDY);
++	w(a, C7_SYS_INTERP_MASK, FM_TX_IRQ);
++	a->lead = 1; // a half-change may interrupt as soon as FM_PTT is set
++	a->t_tick = a->t_begin;
++	a->ops->rf(a->ops->ctx, true);
++	a->ops->pa_arm(a->ops->ctx);
++	a->pa = true;
++	w(a, C7_FM_PTT, 1);
++}
++#endif
++
+ // A slot boundary: set up the slot that goes on air about 5 ms from now
+ static AIR_ISR void boundary(hrc7000_air_t *a, uint32_t t)
+ {
+@@ -351,6 +555,15 @@ AIR_ISR void hrc7000_air_isr_sys(hrc7000_air_t *a)
+ 		// is the same event, read before its clear took
+ 		uint32_t fresh = list & ~seen;
+ 		seen |= list;
++#if CONFIG_DSTAR_TX_GMSK
++		if (a->gmsk.on) {
++			if (fresh & FM_TX_IRQ) {
++				gmsk_boundary(a, t);
++				any = true;
++			}
++			continue;
++		}
++#endif
+ 		if ((fresh & C7_SYS_FM_RX) != 0 && a->copy) {
+ 			take_half(a, t);
+ 			any = true;
+@@ -368,6 +581,11 @@ AIR_ISR void hrc7000_air_isr_sys(hrc7000_air_t *a)
+ AIR_ISR void hrc7000_air_isr_timeslot(hrc7000_air_t *a)
+ {
+ 	w(a, C7_INTERP_CLEAR, C7_INT_TS_TX | C7_INT_TS_RX);
++#if CONFIG_DSTAR_TX_GMSK
++	if (a->gmsk.on) {
++		return;
++	}
++#endif
+ 	if (a->tx != HRC7000_AIR_RX) {
+ 		boundary(a, now(a));
+ 		notify(a);
+@@ -501,6 +719,9 @@ void hrc7000_air_close(hrc7000_air_t *a, bool chip)
+ 	if (a->open) {
+ 		if (a->tx != HRC7000_AIR_RX) {
+ 			bool mod = a->mod_saved;
++#if CONFIG_DSTAR_TX_GMSK
++			mod = mod && !a->gmsk.on;
++#endif
+ 			tx_stop(a, now(a), false);	// its TX_DONE goes nowhere: the session ends
+ 			if (chip) {
+ 				w(a, C7_LAYER2_TXRX_CTRL, TXRX_NONE);
+@@ -586,7 +807,13 @@ void hrc7000_air_poll(hrc7000_air_t *a)
+ 	if (a->open && a->tx != HRC7000_AIR_RX) {
+ 		uint32_t t = now(a);
+ 		uint32_t last = a->tick_any ? a->t_tick : a->t_begin;
+-		if ((uint32_t)(t - last) > STALL_US || (!a->pa && (uint32_t)(t - a->t_begin) > NO_KEY_US)) {
++		uint32_t stall = STALL_US;
++#if CONFIG_DSTAR_TX_GMSK
++		if (a->gmsk.on) {
++			stall = FM_TX_STALL_US;
++		}
++#endif
++		if ((uint32_t)(t - last) > stall || (!a->pa && (uint32_t)(t - a->t_begin) > NO_KEY_US)) {
+ 			a->st.stalls++;		// no slot clock or no RF TX interrupt: never leave the PA up without them
+ 			tx_stop(a, t, true);
+ 		}
+@@ -627,6 +854,18 @@ bool hrc7000_air_tx_begin(hrc7000_air_t *a)
+ 		a->mod_bias = r(a, C7_RF_MOD_BIAS);
+ 		a->mod_saved = true;
+ 		w(a, C7_RF_MOD_BIAS, hrc7000_air_mod_bias(a->p, a->mod_bias));
++		a->t_begin = now(a);
++		a->tick_any = false;
++		a->underrun = false;
++		a->pa = false;
++		a->tx = HRC7000_AIR_START;
++#if CONFIG_DSTAR_TX_GMSK
++		if (gmsk_profile(a->p)) {
++			gmsk_begin(a);
++			unlock(a);
++			return true;
++		}
++#endif
+ 		w(a, C7_LAYER2_TXRX_CTRL, TXRX_NONE);
+ 		w(a, C7_LAYER2_SLOTON, 0);
+ 		w(a, C7_WORK_MODE, C7_WORK_MODE_FM);	// through FM: resets the state machine
+@@ -639,11 +878,6 @@ bool hrc7000_air_tx_begin(hrc7000_air_t *a)
+ 		a->lead = HRC7000_AIR_TX_LEAD_SLOTS;
+ 		w(a, C7_LAYER2_CONTROL, L2_PHY_TX_MASTER);	// own timing: the first boundary comes within a slot
+ 		w(a, C7_AUDIO_BUFFER_CLR, 0x03);
+-		a->t_begin = now(a);
+-		a->tick_any = false;
+-		a->underrun = false;
+-		a->pa = false;
+-		a->tx = HRC7000_AIR_START;
+ 	}
+ 	unlock(a);
+ 	return ok;
+diff --git a/drivers/modem/hrc7000/hrc7000_air.h b/drivers/modem/hrc7000/hrc7000_air.h
+index e0f889f..54f2d1d 100644
+--- a/drivers/modem/hrc7000/hrc7000_air.h
++++ b/drivers/modem/hrc7000/hrc7000_air.h
+@@ -123,6 +123,16 @@ typedef struct hrc7000_air {
+ 	bool mod_saved;
+ 	uint32_t mod_bias;	// RF_MOD_BIAS before tx_begin
+ 
++#if CONFIG_DSTAR_TX_GMSK
++	struct {
++		uint32_t mask, bandwidth, coefficient, fm_mod, audio_source;
++		uint16_t symbol;
++		int8_t history[8];
++		uint8_t phase, idle_symbol, writable_half, start_half, end_half, zero_symbols;
++		bool on;
++	} gmsk;
++#endif
++
+ 	hrc7000_air_stats_t st;
+ } __attribute__((may_alias)) hrc7000_air_t;
+ 
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index b514bcb..220c600 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -1433,8 +1433,8 @@ hrc7000DmrTest: hrc7000DmrTest.c $(HRC7)/hrc7000_dmr.c $(HRC7)/hrc7000_cach.c $(
+ # chip (the soft modem is the test's own stand-in: airSoftmodemTest covers the real one)
+ TESTS   += hrc7000AirTest
+ hrc7000AirTest: hrc7000AirTest.c fuzz.h $(HRC7)/hrc7000_air.c $(HRC7)/hrc7000_air.h $(HRC7)/hrc7000_dmr.c $(HRC7)/hrc7000.c $(ROOT)/hal/hal_air.h $(CORE)/dmr/call/dmr_lc.c
+-	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_P25=1 -o $@ hrc7000AirTest.c $(HRC7)/hrc7000_air.c $(HRC7)/hrc7000_dmr.c $(HRC7)/hrc7000.c \
+-		$(CORE)/dmr/fec/dmrFec.c $(CORE)/dmr/call/dmr_lc.c
++	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_P25=1 -DCONFIG_DSTAR=1 -DCONFIG_DSTAR_TX_GMSK=1 -o $@ hrc7000AirTest.c $(HRC7)/hrc7000_air.c $(HRC7)/hrc7000_dmr.c $(HRC7)/hrc7000.c \
++		$(CORE)/dmr/fec/dmrFec.c $(CORE)/dmr/call/dmr_lc.c -lm
+ 
+ # The HR_C7000 BS outbound (drivers/modem/hrc7000/hrc7000_bs.c, split duplex TX half), and the slot engine's suite again
+ # with its hooks built in
+diff --git a/tests/host/hrc7000AirTest.c b/tests/host/hrc7000AirTest.c
+index 8b53de1..211da46 100644
+--- a/tests/host/hrc7000AirTest.c
++++ b/tests/host/hrc7000AirTest.c
+@@ -8,6 +8,7 @@
+ // back, abort, the watchdog, suspend / resume, open / close / open, the DMR engine on the same memory after close, and
+ // a seeded fuzz of interrupt and task order.
+ #include <stdio.h>
++#include <math.h>
+ #include <string.h>
+ #include "modem/hrc7000/hrc7000_air.h"
+ #include "fuzz.h"
+@@ -868,6 +869,121 @@ static void test_fuzz(void)
+ 	CHECK(rf_ok && locks_ok);
+ }
+ 
++#if CONFIG_DSTAR_TX_GMSK
++#define FM_TX_IRQ (1u << 15)
++#define GMSK_SYMBOLS (2u * HRC7000_AIR_SYMS + 29u)
++
++static void fm_tx_half(uint8_t writable)
++{
++	// The modem reads the opposite half while software services the interrupt.
++	const uint8_t *playing = &buf[C7_TX_RAM + 0x30u + (2u - writable) * HALF * 2u];
++	uint8_t before[HALF * 2u];
++	memcpy(before, playing, sizeof before);
++	now += HALF * 125u;
++	REG(C7_FM_ADDR_SW) = writable;
++	REG(C7_SYS_INTERP_LIST) = FM_TX_IRQ;
++	hrc7000_air_isr_sys(A);
++	CHECK(memcmp(before, playing, sizeof before) == 0);
++	REG(C7_SYS_INTERP_LIST) = 0;
++	hrc7000_air_poll(A);
++}
++
++static int gmsk_sign(int symbol)
++{
++	if (symbol < 0 || symbol >= (int)GMSK_SYMBOLS) {
++		return 0;
++	}
++	return symbol < 12 || symbol % 11 > 5 ? 1 : -1;
++}
++
++static double gmsk_expected(double t, double scale)
++{
++	double value = 0;
++	for (int j = 0; j < (int)GMSK_SYMBOLS; j++) {
++		value += gmsk_sign(j) * (erf((t - j) * scale) - erf((t - j - 1) * scale));
++	}
++	return value;
++}
++
++static void check_gmsk_samples(unsigned half, unsigned start)
++{
++	const uint8_t *ram = &buf[C7_TX_RAM + 0x30u + (half - 1u) * HALF * 2u];
++	const double scale = 6.283185307179586 * (prof.shape_param / 100.0) / sqrt(2.0 * log(2.0));
++	const unsigned eq[] = { 819, 2458, 9667, 2458, 819 };
++	for (unsigned i = 0; i < HALF; i++) {
++		const double t = (start + i) * 3.0 / 5.0 - 2.0;
++		double expected = 0;
++		if (prof.shape_param == 45u) {
++			for (unsigned k = 0; k < sizeof eq / sizeof *eq; k++) {
++				expected += eq[k] * gmsk_expected(t - k * 3.0 / 5.0, scale) / 16384.0;
++			}
++		} else {
++			expected = gmsk_expected(t, scale);
++		}
++		int16_t sample = (int16_t)((uint16_t)ram[i * 2u] << 8 | ram[i * 2u + 1u]);
++		CHECK(fabs(sample - expected * 8192.0) <= 3.0);
++	}
++}
++
++static void test_gmsk_tx(uint8_t bt)
++{
++	setup();
++	prof.levels = 2;
++	prof.shape = AIR_SHAPE_GAUSS;
++	prof.shape_param = bt;
++	prof.dev_outer_hz = 1200;
++	CHECK(hrc7000_air_tx_fit(&prof) == (AIR_FIT_TX | AIR_FIT_DEV_APPROX | AIR_FIT_UNTESTED));
++	CHECK(hrc7000_air_open(A, &prof, AIR_FIT_RX | AIR_FIT_TX, on_event, NULL));
++	hrc7000_audio_bits(&dev, C7_AUDIO_PCM_MIC | C7_AUDIO_RING_PLAY, 1u);
++	REG(C7_FM_MOD) = 0x20Eu;
++	for (unsigned pos = 0; pos < GMSK_SYMBOLS;) {
++		air_tx_chunk_t c = {0};
++		while (c.nsyms < HRC7000_AIR_SYMS && pos < GMSK_SYMBOLS) {
++			unsigned i = c.nsyms++;
++			unsigned dibit = gmsk_sign(pos++) > 0 ? 1u : 3u;
++			c.syms[i / 4u] |= dibit << (6u - 2u * (i % 4u));
++		}
++		c.flags = pos == GMSK_SYMBOLS ? AIR_TX_LAST : 0;
++		CHECK(hrc7000_air_tx_queue(A, &c));
++	}
++	CHECK(hrc7000_air_tx_begin(A));
++	CHECK(rf_state && REG(C7_FM_PTT) == 1 && REG(C7_SYS_INTERP_MASK) == FM_TX_IRQ);
++	CHECK(REG(C7_WORK_MODE) == C7_WORK_MODE_FM && REG(C7_FM_BANDWIDTH) == 0 && REG(C7_FM_MOD) == 0x200u);
++	CHECK((REG(C7_AUDIO_CONTROL) & (C7_AUDIO_PCM_MIC | C7_AUDIO_RING_PLAY | 1u)) == (C7_AUDIO_PCM_MIC | 1u));
++	phy_rdy(); // an old DMR interrupt must not write symbol RAM or advance the PCM stream
++	CHECK(A->st.tx_slots == 0 && A->txq_tail == 0);
++	fm_tx_half(2);
++	CHECK(rf_on == 1 && A->st.tx_slots == 0 && count_ev(AIR_EV_TX_STARTED) == 0);
++	fm_tx_half(1);
++	check_gmsk_samples(1, 0);
++	CHECK(count_ev(AIR_EV_TX_STARTED) == 0);
++	fm_tx_half(2);
++	check_gmsk_samples(2, HALF);
++	CHECK(count_ev(AIR_EV_TX_STARTED) == 1 && count_ev(AIR_EV_TX_DONE) == 0);
++	fm_tx_half(1);
++	check_gmsk_samples(1, 2u * HALF);
++	fm_tx_half(2);
++	CHECK(rf_state && count_ev(AIR_EV_TX_DONE) == 0);
++	fm_tx_half(1);
++	CHECK(!rf_state && rf_off == 1 && count_ev(AIR_EV_TX_DONE) == 1 && count_ev(AIR_EV_TX_UNDERRUN) == 0);
++	CHECK(copy_set_up() && (REG(C7_AUDIO_CONTROL) & 1u) == 0 && REG(C7_FM_MOD) == 0x20Eu);
++	CHECK(REG(C7_RF_MOD_BIAS) == DMR_MOD_BIAS);
++
++	air_tx_chunk_t c = { .nsyms = 5, .syms = { 0x55u, 0x40u } };
++	CHECK(hrc7000_air_tx_queue(A, &c) && hrc7000_air_tx_begin(A));
++	now += 50000u; // a dead PCM interrupt must unkey and restore receive
++	hrc7000_air_poll(A);
++	CHECK(!rf_state && A->st.stalls == 1 && count_ev(AIR_EV_TX_DONE) == 2 && copy_set_up());
++	CHECK(hrc7000_air_tx_queue(A, &c) && hrc7000_air_tx_begin(A));
++	hrc7000_air_tx_abort(A);
++	hrc7000_air_poll(A);
++	CHECK(!rf_state && count_ev(AIR_EV_TX_DONE) == 3 && copy_set_up());
++	CHECK(hrc7000_air_tx_queue(A, &c) && hrc7000_air_tx_begin(A));
++	hrc7000_air_close(A, true);
++	CHECK(!rf_state && dmr_set_up() && REG(C7_RF_MOD_BIAS) == DMR_MOD_BIAS);
++}
++#endif
++
+ int main(void)
+ {
+ 	test_pure();
+@@ -879,6 +976,10 @@ int main(void)
+ 	test_copy_watchdog();
+ 	test_open_close_dmr();
+ 	test_fuzz();
++#if CONFIG_DSTAR_TX_GMSK
++	test_gmsk_tx(45);
++	test_gmsk_tx(50);
++#endif
+ 	printf("hrc7000AirTest: %d checks, %d failures\n", checks, failures);
+ 	return failures != 0;
+ }

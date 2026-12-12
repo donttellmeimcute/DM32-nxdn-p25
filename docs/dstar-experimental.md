@@ -19,7 +19,43 @@ profile. Do not substitute an unverified FD6818 register value or change
 deviation to imitate a narrower receive filter. Occupied bandwidth and actual
 filter response still require measurements on hardware.
 
-The incoming source appears on the home screen after a valid header. The VFO
+### Gaussian transmit waveform
+
+With D-STAR enabled, the DM32 sends the 4800-symbol/s stream through the
+HR_C7000 FM sample RAM. The 8 kHz polyphase BT 0.45 shaper includes a five-tap
+FIR with near-unity DC gain to reduce transition overshoot. The firmware folds
+the FIR into the pulse table so it does not need a second sample history in the
+interrupt. The nominal ±1.2 kHz setting uses the existing two-point modulation
+calibration. The FM voice filter and pre-emphasis are bypassed.
+
+On DM32 units with the RF-B section, D-STAR uses the raw FM RAM profile
+with a BT 0.49 waveform at 8 kHz and the board's narrow-FM calibration.
+When the burst ends, the board restores the receive tuning and tone input.
+9V1BF helped improve D-STAR with RF captures and IC-705 interoperability testing.
+
+The classic RF section retains the existing equalized profile. The FIR was
+selected using two off-air DM32 transmissions and tested against a third
+transmission held out of the fit. A separate IC-705 recording
+had a 5.00 kHz occupied bandwidth at 99%. The held-out DM32 waveform narrowed
+from about 10.1 to 5.0 kHz in a linear replay model. The model applies the
+predistortion by convolution through the measured response and remodulates
+the discriminator waveform. This predicts the effect of linear distortion.
+It cannot establish the transmitter's new occupied bandwidth or correct
+nonlinear or receiver-overload effects. The model carries the D-STAR header
+and periodic frame syncs. Confirm RF bandwidth and voice on a physical radio.
+
+Build with `MAKEFLAGS=CONFIG_DSTAR_TX_GMSK=n python3 tools/build_current.py
+--tree build/dstar-rrc` to compare with the modem's original DMR pulse filter.
+
+For a bench comparison, record DM32 and Icom IQ at the same tuned frequency,
+receiver bandwidth and gain. Compare carrier offset, symbol deviation and
+occupied bandwidth, and verify that the Icom decodes the opening header and
+continuous voice.
+
+The incoming source appears on the home screen after a valid header.
+On late entry, the receiver can recover the callsign and route from a repeated
+slow-data header once its CRC passes. An optional four-character MYCALL suffix
+is available under Settings → My radio → D-STAR suffix. The VFO
 and channels with both repeater fields blank use direct routing. With URCALL
 blank, the radio sends `CQCQCQ`.
 

@@ -377,6 +377,7 @@ def prepare(tree, dstar=False):
 	              'morse-audio-receive.patch', 'morse-rx-source-ui.patch', 'morse-request-test.patch'):
 		run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-station-info.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-voice-start.patch', cwd=tree)
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'auto-digital.patch', cwd=tree)
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / ('auto-digital-dstar.patch' if dstar else 'auto-digital-nodstar.patch'), cwd=tree)
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'auto-mappings.patch', cwd=tree)
@@ -419,11 +420,29 @@ def prepare(tree, dstar=False):
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'dm32-zone-scan-lists.patch', cwd=tree)
 	# The scan lists' tab count builds in every host test, with the board macro unset
 	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-zone-scan-lists-host-build.patch', cwd=tree)
-	# Configurable FM receiver sleep and the 250 ms wake window.
-	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'battery-saver-ratios.patch', cwd=tree)
-	run('git', 'apply', '--binary', PATCH_DIR / 'battery-saver-long-ratios.patch', cwd=tree)
-	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-saver-listen.patch', cwd=tree)
-	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
+	# DMR: once an LC names a call only its privacy option and a PI header decide; the EMB PI bit is not privacy (#321)
+	run('git', 'apply', '--binary', PATCH_DIR / 'dmr-emb-pi-named-call.patch', cwd=tree)
+	# VFO: manual AM on every receivable frequency and the 25/8.33 kHz airband step setting (#346, #347)
+	run('git', 'apply', '--binary', PATCH_DIR / 'vfo-am-rx-and-airband-step.patch', cwd=tree)
+	# Zone scan: dwell on the control channel of a P25 trunked channel (#324)
+	run('git', 'apply', '--binary', PATCH_DIR / 'p25-trunk-zone-scan.patch', cwd=tree)
+	# The graphics tests link radio_am.c, which now calls radio_bcast_band
+	run('git', 'apply', '--binary', PATCH_DIR / 'vfo-am-rx-gfx-link.patch', cwd=tree)
+	# AUTO acquisition and the adaptive empty-stop path shared by VFO and zone scans
+	run('git', 'apply', '--binary', PATCH_DIR / 'auto-scan-acquisition.patch', cwd=tree)
+	# DM32's hardware-assisted FM frequency and tone capture
+	run('git', 'apply', '--binary', PATCH_DIR / 'frequency-copy.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'fd6818-dcs-copy.patch', cwd=tree)
+	# Home names the last P25 and NXDN call, a scan says SCAN not DMon (#363); the channel editor offers dPMR (#362)
+	run('git', 'apply', '--binary', PATCH_DIR / 'ui-air-last-heard-scan-word-dpmr.patch', cwd=tree)
+	if dstar:
+		run('git', 'apply', '--binary', PATCH_DIR / 'dstar-tx-gmsk.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'dstar-rfb-interop.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'dstar-rfa-2100.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'dstar-audio.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'talkaround-key-vfo-home.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'battery-poll.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'p25-trunk-display.patch', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 
@@ -458,12 +477,16 @@ def main():
 	                help='enable a module (repeatable; Frequency Scan and Morse are already on): ' + ', '.join(EXPERIMENTAL_MODULES))
 	ap.add_argument('--dstar', action=argparse.BooleanOptionalAction, default=True,
 	                help='build experimental D-STAR DV for the VFO and stored channels (RF unverified)')
+	ap.add_argument('--dstar-tx-gmsk', action='store_true',
+	                help='use the experimental Gaussian D-STAR transmitter through the modem FM sample RAM')
 	ap.add_argument('--no-m17', action='store_true', help='build with CONFIG_M17=n (M17 voice; Codec 2 real time on the MCU unverified)')
 	ap.add_argument('--no-mdc1200', action='store_true', help='build with CONFIG_MDC1200=n (MDC-1200 ID on FM channels)')
+	ap.add_argument('--weak-uhf-rx', action=argparse.BooleanOptionalAction, default=True,
+	                help='experimental adaptive receive gain on 600-900 MHz (default on)')
 	ap.add_argument('--p25-phase2', action='store_true',
 	                help='enable experimental P25 Phase 2 trunked voice')
 	ap.add_argument('--p25-phase2-calibration', type=Path, metavar='FILE',
-	                help='measured per-board RF profiles for Phase 2 transmit')
+	                help='override the measured Phase 2 TX profiles in targets/dm32-p25-phase2-tx.json')
 	ap.add_argument('--bench-tx-1p25m', action='store_true',
 	                help='write the 220–230 MHz bench build with a separate name and output directory')
 	ap.add_argument('--monitor-cw-tests-only', action='store_true',
@@ -478,7 +501,6 @@ def main():
 	check_monitor_cw()
 	if args.monitor_cw_tests_only:
 		return
-	tree = (args.tree or ROOT / 'build' / ('p25-phase2' if args.p25_phase2 else 'current')).resolve()
 	disabled = set(args.without)
 	if not args.dstar or args.variant != 'full' or 'p25' in disabled:
 		disabled.add('dstar')
@@ -489,15 +511,52 @@ def main():
 	if args.no_mdc1200 or 'aprs' in disabled:
 		disabled.add('mdc1200')
 	dstar = 'dstar' not in disabled
-	prepare(tree, dstar)
+	if args.dstar_tx_gmsk and not dstar:
+		ap.error('--dstar-tx-gmsk requires the full build with D-STAR enabled')
+	build_tree = 'p25-phase2' if args.p25_phase2 else 'current'
+	if args.dstar_tx_gmsk:
+		build_tree += '-dstar-gmsk'
+	tree = (args.tree or ROOT / 'build' / build_tree).resolve()
+	# Release presets share the same prepared source tree; CONFIG_DSTAR selects what is compiled.
+	prepare(tree, dstar=True)
 	if args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2.patch', cwd=tree)
-		if args.p25_phase2_calibration:
+		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-rx-acquisition.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-follow-clock.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-sync-fade.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-display-test.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'p25-retry-voice-tap.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-factory-tx.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-build-budget.patch', cwd=tree)
+		calibration = args.p25_phase2_calibration
+		default_calibration = ROOT / 'targets' / 'dm32-p25-phase2-tx.json'
+		if calibration is None and default_calibration.is_file():
+			calibration = default_calibration
+		if calibration is not None:
 			from p25_phase2_profiles import write_profiles
 			try:
-				write_profiles(tree, 'dm32', args.p25_phase2_calibration)
+				write_profiles(tree, 'dm32', calibration)
 			except (KeyError, OSError, TypeError, ValueError) as error:
-				ap.error(str(error))
+				ap.error(f'P25 Phase 2 TX calibration {calibration}: {error}')
+	if args.weak_uhf_rx:
+		run('git', 'apply', '--binary', PATCH_DIR / 'weak-uhf-rx.patch', cwd=tree)
+	for patch in ('ui-bubble-palettes.patch', 'startup-cat.patch', 'ui-bubble-light-pink.patch'):
+		run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'zone-history-reception.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'p25-retry-rx-open.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'nxdn-passive-type-d.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'broadcast-rds.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'codec2-share-q15-rom.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'reject-erased-modulation.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'rfkv-tag-continuation.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-vw-mic-start.patch', cwd=tree)
+	# Configurable FM receiver sleep and the 250 ms wake window.
+	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'battery-saver-ratios.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'battery-saver-long-ratios.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-saver-listen.patch', cwd=tree)
+	# FM: reject isolated noise spikes on DM32 and hold a new dual-watch reply before the next peek.
+	run('git', 'apply', '--binary', PATCH_DIR / 'fm-rx-continuity.patch', cwd=tree)
+	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)
@@ -505,6 +564,9 @@ def main():
 	if args.p25_phase2:
 		version += '-p25p2'
 		p25_phase2_options = ('CONFIG_P25=y', 'CONFIG_P25_TRUNK=y', 'CONFIG_DMR_REPLAY=n', 'CONFIG_AIR_RAW=n')
+	if args.dstar_tx_gmsk:
+		# The CPS firmware-version field carries at most 15 characters.
+		version = version[:7] + '-p2gmsk' if args.p25_phase2 else version + '-gmsk'
 	# Reserve more main RAM for the private D-STAR build while keeping the host link and APRS enabled.
 	dstar_options = ('CONFIG_NET_HTTP=n', 'CONFIG_SFR=n') if dstar or 'satellite' in args.with_modules or args.p25_phase2 else ()
 	variant = ('VARIANT=' + args.variant,) if args.variant != 'full' else ()
@@ -513,12 +575,15 @@ def main():
 		variant_suffix = '' if args.variant == 'full' else '-' + args.variant
 		bench_options = (f'BUILD=build/dm32{variant_suffix}-bench-1p25m',)
 		version += '-bench-1p25m'
-	custom = args.without or args.with_modules or not args.dstar or args.no_m17 or args.no_mdc1200 or bench_options or args.p25_phase2
+	custom = (args.without or args.with_modules or not args.dstar or args.no_m17 or args.no_mdc1200 or bench_options
+	          or args.p25_phase2 or args.dstar_tx_gmsk)
 	preset = 'custom' if custom else args.variant
 	options = {name: 'n' for key, name in OPTIONAL_MODULES.items() if key in disabled}
 	options['M17'] = 'n' if 'm17' in disabled else 'y'
 	options['MDC1200'] = 'n' if 'mdc1200' in disabled else 'y'
 	options['DSTAR'] = 'y' if dstar else 'n'
+	if args.dstar_tx_gmsk:
+		options['DSTAR_TX_GMSK'] = 'y'
 	options.update({name: 'y' if key in args.with_modules or (key in SIGNAL_MODULES and key not in disabled)
 	                else 'n' for key, name in EXPERIMENTAL_MODULES.items()})
 	run('make', '-j%d' % args.jobs, 'BOARD=dm32', 'CROSS=' + args.cross, 'GITVERSION=' + version,

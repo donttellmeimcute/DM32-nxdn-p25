@@ -61,6 +61,7 @@ static void begin(dstar_stream_t *r, const dstar_header_t *h)
 	r->since_sync = 0;
 	r->pos = 0;
 	r->late = h == NULL;
+	r->header_used = 0;
 	r->message_mask = 0;
 	r->data_used = 0;
 	r->data_discard = false;
@@ -103,11 +104,12 @@ static void receive_data(dstar_stream_t *r, const uint8_t *bytes, unsigned n)
 static void receive_slow(dstar_stream_t *r)
 {
 	unsigned sequence = r->since_sync / DSTAR_FRAME_BITS;
-	if ((!r->ops.message && !r->ops.data) || sequence == 0 || sequence >= DSTAR_SUPERFRAME_FRAMES)
+	if (sequence == 0 || sequence >= DSTAR_SUPERFRAME_FRAMES)
 		return;
 	uint8_t slow[DSTAR_SLOW_DATA_BYTES], voice[DSTAR_VOICE_BYTES];
 	if (dstar_frame_decode(r->frame, voice, slow)) {
 		r->message_mask = 0;
+		r->header_used = r->slow_first[0] = 0;
 		return;
 	}
 	if (sequence & 1u) {
@@ -116,6 +118,30 @@ static void receive_slow(dstar_stream_t *r)
 	}
 	uint8_t type = r->slow_first[0];
 	r->slow_first[0] = 0;
+	if (r->late && r->ops.late_header && (type & 0xF0u) == 0x50u) {
+		unsigned offset = ((sequence - 2u) / 2u) * 5u;
+		unsigned remaining = sizeof r->slow_header - r->header_used;
+		unsigned count = remaining < 5u ? remaining : 5u;
+		if (offset != r->header_used || !count || (type & 0x0Fu) != count) {
+			r->header_used = 0;
+			return;
+		}
+		memcpy(r->slow_header + offset, r->slow_first + 1, count < 2u ? count : 2u);
+		if (count > 2u)
+			memcpy(r->slow_header + offset + 2u, slow, count - 2u);
+		r->header_used += count;
+		if (r->header_used == sizeof r->slow_header) {
+			const uint8_t *raw = r->slow_header;
+			uint16_t fcs = raw[DSTAR_HEADER_BYTES] | ((uint16_t)raw[DSTAR_HEADER_BYTES + 1u] << 8);
+			if (dstar_fcs(raw, DSTAR_HEADER_BYTES) == fcs && !(raw[0] & 0x80u)) {
+				dstar_header_t header;
+				memcpy(&header, raw, sizeof header);
+				r->late = false;
+				r->ops.late_header(&header, r->ctx);
+			}
+		}
+		return;
+	}
 	if ((type & 0xF0u) == 0x30u) {
 		unsigned n = type & 15u;
 		if (n < 1 || n > 5) {
@@ -234,6 +260,7 @@ void dstar_stream_bit(dstar_stream_t *r, unsigned bit)
 			r->ops.voice(r->frame, r->ctx);
 		r->since_sync = r->pos = 0;
 		r->message_mask = r->slow_first[0] = 0;
+		r->header_used = 0;
 		memset(r->frame, 0, DSTAR_FRAME_BYTES);
 		return;
 	}

@@ -1,0 +1,306 @@
+diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -12,7 +12,7 @@
+ // so a build with other fonts still lays out. Nothing here touches the radio core: it only reads radio_view_t and
+ // ui_state_t, as the other styles do.
+ 
+-#define CU_BG		RGB565(0, 0, 0)
++#define CU_BG		cu_p.paper	// outside the bubbles
+ #define CU_ONCOL	RGB565(35, 35, 31)	// text on green and amber, in both palettes
+ // Palette roles set by cu_pal().
+ #define CU_BOX		cu_p.box	// bubble
+@@ -21,10 +21,11 @@
+ #define CU_DIM		cu_p.dim	// meter segments that are off, secondary text
+ #define CU_LINE		cu_p.line	// disabled text, signal bars that are off
+ #define CU_SEL		cu_p.sel	// the selected bubble, the state pill, the banner
+-#define CU_AMBER	cu_p.edit	// a value being edited, warnings
++#define CU_AMBER	cu_p.edit	// fill for a value being edited or a warning pill
++#define CU_WARN		cu_p.warn	// warning text on a bubble
+ #define CU_RXC		cu_p.rx	// what a call is drawn in (green)
+ #define CU_RXINK	cu_p.rxink	// text on a call's fill
+-#define CU_HEARD	cu_p.heard	// text on the black screen (the Last heard list)
++#define CU_HEARD	cu_p.heard	// text outside the bubbles
+ #define CU_GREEN	RGB565(34, 163, 34)
+ #define CU_RED		RGB565(255, 42, 31)
+ #define CU_WHITE	RGB565(255, 255, 255)
+@@ -47,12 +48,13 @@
+ static void cu_pal(void)
+ {
+ 	// Common colors. Each style supplies its own bubble and selection colors.
++	cu_p.paper = 0;
+ 	cu_p.box = RGB565(58, 58, 57);
+ 	cu_p.tan = RGB565(201, 191, 159);
+ 	cu_p.ink = RGB565(35, 35, 31);
+ 	cu_p.dim = RGB565(163, 157, 136);
+ 	cu_p.line = RGB565(105, 102, 90);
+-	cu_p.edit = RGB565(232, 160, 40);
++	cu_p.warn = cu_p.edit = RGB565(232, 160, 40);
+ 	cu_p.sel = cu_p.heard = cu_p.tag_line = cu_p.tag_ink = cu_p.tan;
+ 	cu_p.tag = CU_BG;
+ 	cu_p.rx = CU_GREEN;
+@@ -85,7 +87,7 @@
+ 		cu_p.tan = cu_p.heard = cu_p.tag_line = cu_p.tag_ink = CU_WHITE;
+ 		cu_p.ink = RGB565(26, 26, 25);
+ 		cu_p.sel = cu_p.tag = RGB565(232, 160, 40);
+-		cu_p.edit = RGB565(250, 215, 90);	// told apart from the amber selection
++		cu_p.warn = cu_p.edit = RGB565(250, 215, 90);	// told apart from the amber selection
+ 		cu_p.dim = RGB565(154, 154, 152);
+ 		cu_p.line = RGB565(100, 100, 98);
+ 		break;
+@@ -127,6 +129,19 @@
+ 	text_colour:	// the selection, the black-screen text and the tags follow the text colour
+ 		cu_p.sel = cu_p.heard = cu_p.tag_line = cu_p.tag_ink = cu_p.tan;
+ 		break;
++	case UI_STYLE_BUBBLE_LIGHT_PINK:
++		cu_p.paper = cu_p.ink = cu_p.rxink = RGB565(255, 247, 252);
++		cu_p.box = RGB565(250, 213, 232);
++		cu_p.tan = cu_p.heard = cu_p.tag_ink = RGB565(69, 28, 53);
++		cu_p.dim = RGB565(110, 60, 86);
++		cu_p.line = RGB565(130, 76, 106);
++		cu_p.sel = RGB565(137, 44, 94);
++		cu_p.tag = RGB565(247, 187, 216);
++		cu_p.tag_line = cu_p.line;
++		cu_p.rx = RGB565(13, 91, 53);
++		cu_p.edit = RGB565(253, 190, 112);
++		cu_p.warn = RGB565(113, 55, 14);
++		break;
+ 	case UI_STYLE_BUBBLE_PINK:
+ 		cu_p.box = RGB565(78, 27, 55);
+ 		cu_p.tan = RGB565(255, 210, 231);
+@@ -514,9 +529,9 @@
+ 		int tw = cu_tw(f, pct);
+ 		uint8_t low = s->low_batt_pct ? s->low_batt_pct : 15;
+ 		bool warn = s->battery_pct <= low;
+-		cu_text(f, rx - tw, cy, pct, warn ? CU_AMBER : CU_TAN, CU_LEFT, 999);
++		cu_text(f, rx - tw, cy, pct, warn ? CU_WARN : CU_TAN, CU_LEFT, 999);
+ 		rx -= tw + 8 + 32;	// a gap, then the battery with its nub
+-		cu_battery(rx, cy, s->battery_pct, warn ? CU_AMBER : CU_TAN);
++		cu_battery(rx, cy, s->battery_pct, warn ? CU_WARN : CU_TAN);
+ 		rx -= 10;
+ 	}
+ 	rx -= 18;
+@@ -545,20 +560,20 @@
+ 	if (s->locked) {
+ 		const char *t = "LOCK";
+ 		if (x + cu_tw(tn, t) <= room_end)
+-			x += cu_text(tn, x, cy, t, CU_AMBER, CU_LEFT, 999) + 6;
++			x += cu_text(tn, x, cy, t, CU_WARN, CU_LEFT, 999) + 6;
+ 	}
+ 	if (s->unread) {
+ 		sb_init(&tb, tag, sizeof tag);
+ 		sb_str(&tb, "M");
+ 		sb_u32(&tb, s->unread > 9 ? 9 : s->unread, 1);
+ 		if (x + cu_tw(tn, tag) <= room_end)
+-			x += cu_text(tn, x, cy, tag, CU_AMBER, CU_LEFT, 999) + 6;
++			x += cu_text(tn, x, cy, tag, CU_WARN, CU_LEFT, 999) + 6;
+ 	}
+ #if CONFIG_DMR
+ 	if ((v->dmr.hear_all || v->dmr.hear_all_latch || s->hear_all) && !v->hotspot) {
+ 		const char *t = TR(HOME_CHIP_DMON, "DMon");
+ 		if (x + cu_tw(tn, t) <= room_end)
+-			cu_text(tn, x, cy, t, CU_AMBER, CU_LEFT, 999);
++			cu_text(tn, x, cy, t, CU_WARN, CU_LEFT, 999);
+ 	}
+ #endif
+ }
+@@ -572,7 +587,15 @@
+ 	ui_col.line = CU_LINE;
+ 	ui_col.focus = CU_SEL;
+ 	ui_col.focus_fg = CU_INK;
+-	ui_col.strip_warn = (ui_style == UI_STYLE_BUBBLE_TAN || ui_style == UI_STYLE_BUBBLE_SKY) ? RGB565(104, 55, 0) : CU_AMBER;
++	ui_col.strip_warn = (ui_style == UI_STYLE_BUBBLE_TAN || ui_style == UI_STYLE_BUBBLE_SKY) ? RGB565(104, 55, 0) : CU_WARN;
++	if (ui_style == UI_STYLE_BUBBLE_LIGHT_PINK) {
++		ui_col.bg = CU_BG;
++		ui_col.idle = ui_col.priv = CU_SEL;
++		ui_col.rx = CU_RXC;
++		ui_col.tx = RGB565(172, 24, 54);
++		ui_col.warn = CU_WARN;
++		ui_col.pill_fg = CU_INK;
++	}
+ }
+ 
+ static void cu_strip(const radio_view_t *v, const ui_state_t *s, radio_state_t st, const char *mode)
+@@ -726,7 +749,7 @@
+ static void cu_heard(const radio_view_t *v, const ui_state_t *s, int y, int rows)
+ {
+ 	const font_t *f = ui_layout.small;
+-	color_t hc = CU_HEARD;	// the list sits on the black screen
++	color_t hc = CU_HEARD;	// the list sits on the canvas between bubbles
+ 	int w = gfx_width(), rowh = f->h + 2, n = 0;
+ 	cu_heard_buf_t *frame = &cu_buf.page.heard;
+ 	sbuf_t b;
+@@ -1031,8 +1054,8 @@
+ 		int y = top + r * step;
+ 		bool focus = i == l->focus && !(it->flags & UI_ITEM_INFO);
+ 		color_t bg = focus ? ((it->flags & UI_ITEM_EDIT) ? CU_AMBER : CU_SEL) : CU_BOX;
+-		color_t fg = focus ? ((it->flags & UI_ITEM_EDIT) ? CU_ONCOL : CU_INK) : (it->flags & UI_ITEM_DIM) ? CU_LINE : (it->flags & UI_ITEM_WARN) ? CU_AMBER : CU_TAN;
+-		color_t vfg = focus ? ((it->flags & UI_ITEM_EDIT) ? CU_ONCOL : CU_INK) : (it->flags & UI_ITEM_TEMP) ? CU_AMBER : CU_DIM;
++		color_t fg = focus ? ((it->flags & UI_ITEM_EDIT) ? CU_ONCOL : CU_INK) : (it->flags & UI_ITEM_DIM) ? CU_LINE : (it->flags & UI_ITEM_WARN) ? CU_WARN : CU_TAN;
++		color_t vfg = focus ? ((it->flags & UI_ITEM_EDIT) ? CU_ONCOL : CU_INK) : (it->flags & UI_ITEM_TEMP) ? CU_WARN : CU_DIM;
+ 		cu_bubble_sel(CU_STRIP_X_PAD, y, w - 2 * CU_STRIP_X_PAD, rowh, 11, bg);
+ 
+ 		sbuf_t b;
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -31,7 +31,7 @@
+ #endif
+ 
+ #if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES
+-typedef struct { color_t box, tan, ink, dim, line, sel, edit, heard, tag, tag_line, tag_ink, rx, rxink, sel_line; } cu_palette_t;
++typedef struct { color_t paper, box, tan, ink, dim, line, sel, edit, warn, heard, tag, tag_line, tag_ink, rx, rxink, sel_line; } cu_palette_t;
+ typedef struct { char buf[64], l1[48], l2[48], up[64], call[24], rest[48], loc[40]; } cu_home_buf_t;
+ typedef struct { char buf[64], up[64]; } cu_dual_buf_t;
+ typedef struct { char who[40], mid[24], age[16], up[40], aged[20]; } cu_heard_buf_t;
+@@ -496,6 +496,10 @@
+ 
+ static color_t colored_pill_fg(void)
+ {
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && !CONFIG_UI_BUBBLE_FONT
++	if (ui_style == UI_STYLE_BUBBLE_LIGHT_PINK && custom_ui_enabled())
++		return ui_col.pill_fg;
++#endif
+ 	return kawaii() && ui_theme != 2 ? ui_col.pill_fg : ui_col.pill_dark_fg;
+ }
+ 
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -533,6 +533,7 @@
+ #if CONFIG_UI_BUBBLES
+ 	UI_STYLE_PINK, UI_STYLE_BUBBLE_TAN, UI_STYLE_BUBBLE_OLIVE, UI_STYLE_BUBBLE_NAVY, UI_STYLE_BUBBLE_DARK,
+ 	UI_STYLE_BUBBLE_PURPLE, UI_STYLE_BUBBLE_BLUE, UI_STYLE_BUBBLE_GRAY, UI_STYLE_BUBBLE_GREEN, UI_STYLE_BUBBLE_SKY,
++	UI_STYLE_BUBBLE_LIGHT_PINK,
+ #endif
+ 	UI_STYLE_COUNT };
+ #define UI_STYLE_DEFAULT 0
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9093,6 +9093,7 @@
+ #if CONFIG_UI_BUBBLES
+ 	UI_STYLE_PINK, UI_STYLE_BUBBLE_TAN, UI_STYLE_BUBBLE_OLIVE, UI_STYLE_BUBBLE_NAVY, UI_STYLE_BUBBLE_DARK,
+ 	UI_STYLE_BUBBLE_PURPLE, UI_STYLE_BUBBLE_BLUE, UI_STYLE_BUBBLE_GRAY, UI_STYLE_BUBBLE_GREEN, UI_STYLE_BUBBLE_SKY,
++	UI_STYLE_BUBBLE_LIGHT_PINK,
+ #endif
+ };
+ static const tr_id_t n_style[] = {
+@@ -9109,8 +9110,10 @@
+ 	TRN(SET_VALUE_STYLE_BUBBLE_DARK, "Bubble Dark"), TRN(SET_VALUE_STYLE_BUBBLE_PURPLE, "Bubble Purple"),
+ 	TRN(SET_VALUE_STYLE_BUBBLE_BLUE, "Bubble Blue"), TRN(SET_VALUE_STYLE_BUBBLE_GRAY, "Bubble Gray"),
+ 	TRN(SET_VALUE_STYLE_BUBBLE_GREEN, "Bubble Green"), TRN(SET_VALUE_STYLE_BUBBLE_SKY, "Bubble Light Blue"),
++	TRN(SET_VALUE_STYLE_BUBBLE_LIGHT_PINK, "Light Pink"),
+ #endif
+ };
++_Static_assert(sizeof v_style / sizeof v_style[0] == sizeof n_style / sizeof n_style[0], "visual style labels");
+ #endif
+ static const int16_t v_theme[] = { UI_THEME_DARK, UI_THEME_LIGHT, UI_THEME_HIGH_CONTRAST, UI_THEME_NIGHT,
+ 	UI_THEME_BLACK_ORANGE };
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -3143,7 +3143,7 @@
+ 	static const unsigned styles[] = {
+ 		UI_STYLE_BUBBLE_PINK, UI_STYLE_BUBBLE_TAN, UI_STYLE_BUBBLE_OLIVE, UI_STYLE_BUBBLE_NAVY,
+ 		UI_STYLE_BUBBLE_DARK, UI_STYLE_BUBBLE_PURPLE, UI_STYLE_BUBBLE_BLUE, UI_STYLE_BUBBLE_GRAY,
+-		UI_STYLE_BUBBLE_GREEN, UI_STYLE_BUBBLE_SKY,
++		UI_STYLE_BUBBLE_GREEN, UI_STYLE_BUBBLE_SKY, UI_STYLE_BUBBLE_LIGHT_PINK,
+ 	};
+ 	static const struct { const char *name, *script; } steps[] = {
+ 		{ "home", "battery:100 wait:300 expect:screen=home" },
+@@ -3165,6 +3165,15 @@
+ 	             "ok ok ok long:back reboot wait:300", err, sizeof err) ||
+ 	    ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != UI_STYLE_FACTORY) {
+ 		printf("FAIL Classic selection from Bubble Pink default: %s\n", err);
++		fails++;
++	}
++	ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_SKY);
++	ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_SKY);
++	if (!sim_run("ok 7 2 down down down down down down down down ok "
++	             "expect:shows=Light_Pink long:back reboot wait:300 expect:screen=home",
++	             err, sizeof err) || ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != UI_STYLE_BUBBLE_LIGHT_PINK ||
++	    gfx_get_pixel(16, 44) != RGB565(250, 213, 232) || gfx_get_pixel(0, 38) != RGB565(255, 247, 252)) {
++		printf("FAIL Light Pink selection/reboot: %s\n", err);
+ 		fails++;
+ 	}
+ 	for (unsigned g = 0; g < sizeof sizes / sizeof sizes[0]; g++) {
+@@ -3191,7 +3200,8 @@
+ 				if (i == 0) {
+ 					color_t fill = gfx_get_pixel(16, 44), ink = gfx_get_pixel(0, 38);
+ 					if (ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != (int32_t)style || fill == ink ||
+-					    (style == UI_STYLE_BUBBLE_PINK && fill != RGB565(78, 27, 55))) {
++					    (style == UI_STYLE_BUBBLE_PINK && fill != RGB565(78, 27, 55)) ||
++					    (style == UI_STYLE_BUBBLE_LIGHT_PINK && fill != RGB565(250, 213, 232))) {
+ 						printf("FAIL Bubble style %u did not draw its palette on %s\n", style, sizes[g]);
+ 						fails++;
+ 					}
+@@ -3228,7 +3238,7 @@
+ 	if (!fails)
+ 		puts("Startup photo and owner text passed in Bubble and Classic styles");
+ 	if (!fails)
+-		puts("Ten Bubble styles and Classic Pink passed on both screen geometries");
++		puts("Bubble styles and Classic Pink passed on both screen geometries");
+ }
+ #endif
+ 
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -4483,6 +4483,11 @@
+ msgstr "Burbujas oliva"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "SET_VALUE_STYLE_BUBBLE_LIGHT_PINK"
++msgid "Light Pink"
++msgstr "Rosa claro"
++
++#: core/ui/ui_menus.c
+ msgctxt "SET_VALUE_STYLE_BUBBLE_NAVY"
+ msgid "Bubble Navy"
+ msgstr "Burbujas marinas"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -4483,6 +4483,11 @@
+ msgstr "Bulles olive"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "SET_VALUE_STYLE_BUBBLE_LIGHT_PINK"
++msgid "Light Pink"
++msgstr "Rose clair"
++
++#: core/ui/ui_menus.c
+ msgctxt "SET_VALUE_STYLE_BUBBLE_NAVY"
+ msgid "Bubble Navy"
+ msgstr "Bulles bleu marine"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -4483,6 +4483,11 @@
+ msgstr "Bolle oliva"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "SET_VALUE_STYLE_BUBBLE_LIGHT_PINK"
++msgid "Light Pink"
++msgstr "Rosa chiaro"
++
++#: core/ui/ui_menus.c
+ msgctxt "SET_VALUE_STYLE_BUBBLE_NAVY"
+ msgid "Bubble Navy"
+ msgstr "Bolle blu navy"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -4485,6 +4485,11 @@
+ msgstr "橄榄绿气泡"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "SET_VALUE_STYLE_BUBBLE_LIGHT_PINK"
++msgid "Light Pink"
++msgstr "浅粉气泡"
++
++#: core/ui/ui_menus.c
+ msgctxt "SET_VALUE_STYLE_BUBBLE_NAVY"
+ msgid "Bubble Navy"
+ msgstr "藏蓝色气泡"

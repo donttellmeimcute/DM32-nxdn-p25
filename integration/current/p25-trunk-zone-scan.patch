@@ -1,0 +1,360 @@
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index e174d33..f16fed2 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -4873,8 +4873,8 @@ static void dmr_end(radio_sm_t *sm) { (void)sm; }
+ // --- Scan (radio/scan.c decides; this tunes) ---
+ #if CONFIG_SCAN
+ // A channel scan and dual watch can listen to (number: where it is stored, 0 the VFO): not parked, and one a stop can
+-// judge. A P25 trunked channel is left out: it follows its system's control channel, nothing a stop of a few hundred
+-// milliseconds decides, and so is a Tier III one. An NXDN channel at a rate the board's air interface can't receive
++// judge. A P25 trunked channel is left out here: it follows its system's control channel, nothing a stop of a few
++// hundred milliseconds decides (a zone scan gives it a longer one, scan_zone_listens), and so is a Tier III one. An NXDN channel at a rate the board's air interface can't receive
+ // hears nothing, and a YSF channel at a deviation it can't receive
+ static bool scan_listens(const channel_t *ch, uint16_t number)
+ {
+@@ -4903,12 +4903,24 @@ bool radio_dual_channel_eligible(uint16_t number)
+ }
+ #endif
+ 
++// A zone scan also visits a P25 trunked channel the board runs (it dwells on the site's control channel, scan_service);
++// dual watch and the VFO scan keep leaving it out
++static bool scan_zone_listens(const channel_t *ch, uint16_t number)
++{
++#if CONFIG_P25_TRUNK
++	if (ch->kind == CODEPLUG_KIND_P25_TRUNK && ch->mode == RADIO_MODE_P25 && !parked(ch)) {
++		return true;
++	}
++#endif
++	return scan_listens(ch, number);
++}
++
+ static bool scan_usable(uint16_t pos, void *ctx)
+ {
+ 	const radio_sm_t *sm = ctx;
+ 	channel_t ch;
+ 	return pos < sm->zone.count && channel_read(sm->zone.channels[pos], &ch) && !ch.scan_skip &&
+-	       scan_listens(&ch, sm->zone.channels[pos]);
++	       scan_zone_listens(&ch, sm->zone.channels[pos]);
+ }
+ 
+ // Dual watch (SCAN_DUAL): the receiver alternates between two channels, dual[0] and dual[1], skip flags ignored. With
+@@ -5756,6 +5768,18 @@ static bool dmr_strength_heard(const radio_sm_t *sm, int16_t rssi_dbm)
+ }
+ #endif
+ 
++// A zone scan stop on a P25 trunked channel (scan_service dwells on its control channel)
++static bool scan_on_trunk(const radio_sm_t *sm)
++{
++#if CONFIG_P25_TRUNK
++	return sm->scan.kind == SCAN_ZONE && sm->view.ch.kind == CODEPLUG_KIND_P25_TRUNK &&
++	       sm->view.ch.mode == RADIO_MODE_P25;
++#else
++	(void)sm;
++	return false;
++#endif
++}
++
+ // The signal strength also counts on digital modes, whose noise reading can stay high on a burst. Only use it
+ // after the settle: a reading right after a retune can belong to the previous frequency (gotchas 17.3–17.4).
+ static bool scan_carrier_heard(const radio_sm_t *sm, const radio_status_t *st, uint32_t now_ms)
+@@ -5782,7 +5806,8 @@ static void scan_fast_zone_tick(radio_sm_t *sm, uint32_t now_ms)
+ 	    sm->view.bcast || sm->view.am_unavailable || BENCH_HELD(sm) || !board.radio->scan_status)
+ 		return;
+ 	uint8_t mode = sm->view.ch.mode;
+-	if ((mode != RADIO_MODE_FM && !air_mode(mode)) || sm->view.ch.kind == CODEPLUG_KIND_AUTO)
++	if ((mode != RADIO_MODE_FM && !air_mode(mode)) || sm->view.ch.kind == CODEPLUG_KIND_AUTO ||
++	    scan_on_trunk(sm))
+ 		return;
+ #if CONFIG_APRS_AFSK
+ 	if (sm->aprs_phase != APRS_RF_OFF)
+@@ -5974,6 +5999,26 @@ static void scan_service(radio_sm_t *sm, const radio_status_t *st, uint32_t now_
+ #endif
+ 	} else
+ #endif
++#if CONFIG_P25_TRUNK
++	if (scan_on_trunk(sm)) {
++		// The follower's state is the reading. Active: it follows a call (the channel's group or a follow-all grant).
++		// Carrier: it is still looking for the control channel, or has been on it less than the dwell
++		const uint8_t trunk = sm->view.p25.trunk & ~RADIO_P25_TRUNK_TX;
++		uint32_t age = now_ms - sc->tuned_ms;
++		scan_level(sc, now_ms, st->rssi_dbm);
++		if (sc->steps != sm->trunk_scan_step) {
++			sm->trunk_scan_step = sc->steps;
++			sm->trunk_ctl_ms = 0;
++		}
++		if (trunk == RADIO_P25_TRUNK_CONTROL && sm->trunk_ctl_ms == 0)
++			sm->trunk_ctl_ms = now_ms != 0 ? now_ms : 1u;
++		active = trunk == RADIO_P25_TRUNK_VOICE;
++		sync = false;
++		carrier = ((trunk == RADIO_P25_TRUNK_HUNT || trunk == RADIO_P25_TRUNK_OFF) && radio_p25_running() &&
++			   age < RADIO_SCAN_P25T_ACQ_MS) ||
++			  (trunk == RADIO_P25_TRUNK_CONTROL && now_ms - sm->trunk_ctl_ms < RADIO_SCAN_P25T_DWELL_MS);
++	} else
++#endif
+ #if CONFIG_AIR
+ 	if (air) {
+ 		// P25, NXDN, YSF: a carrier by either reading, as on DMR. Sync: a call of the channel's NAC, RAN or DG-ID whose
+@@ -6016,6 +6061,12 @@ static void scan_service(radio_sm_t *sm, const radio_status_t *st, uint32_t now_
+ 			   tone_needed(sm) ? RADIO_SCAN_FM_PROBE_MS : RADIO_POLL_MS;
+ 	sc->cfg.sync_ms = dmr ? RADIO_SCAN_DMR_SYNC_MS : air ? RADIO_SCAN_AIR_SYNC_MS : 0;
+ 	sc->cfg.carrier_hold_ms = dmr || air ? RADIO_SCAN_DMR_CARRIER_MS : 0;
++	if (scan_on_trunk(sm)) {
++		// The carrier reading above is already the dwell: it is false once the control channel has had its time
++		sc->cfg.probe_ms = RADIO_SCAN_P25T_ACQ_MS + RADIO_SCAN_P25T_DWELL_MS + RADIO_POLL_MS;
++		sc->cfg.sync_ms = 0;
++		sc->cfg.carrier_hold_ms = 0;
++	}
+ 	if (sc->kind == SCAN_ZONE && sc->phase == SCAN_PH_LISTEN && sc->quiet_samples < 0 && !dmr && !air)
+ 		sc->cfg.carrier_hold_ms = RADIO_SCAN_ZONE_SETTLE_MS + RADIO_POLL_MS;
+ 	if (sc->kind != SCAN_DUAL)
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 4702672..bc301bb 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -113,6 +113,12 @@
+ 					// starts at the retune; a P25 voice frame and its NID come every 180 ms)
+ #define RADIO_SCAN_AIR_SYNC_MS	1500	// P25, NXDN, YSF: such a call heard, waiting for the field its squelch needs (a P25
+ 					// late entry's link control comes every 360 ms, an NXDN VCALL in each SACCH superframe)
++// A P25 trunked channel in a zone scan (docs/spec/radio-features.md 2): the follower looks for the site's control channel
++// (view.p25.trunk HUNT) for at most RADIO_SCAN_P25T_ACQ_MS, then stays on it RADIO_SCAN_P25T_DWELL_MS for a grant the
++// channel follows (a call followed holds the scan). A stop that gets no control channel goes on after the first, one that
++// does after the second, so a stop lasts at most the sum
++#define RADIO_SCAN_P25T_ACQ_MS	1500
++#define RADIO_SCAN_P25T_DWELL_MS 1500
+ // Dual watch with a second receiver (board.rx2): how often its settings go again (the link drops repeats), how long
+ // it may take to say it is on them, and how long after a failure to try it again (meanwhile the main receiver alternates)
+ #define RADIO_RX2_REFRESH_MS	2000
+@@ -454,6 +460,10 @@ typedef struct {
+ 	bool tot_warned;		// the time-out warning sounded for this transmission
+ #if CONFIG_SCAN
+ 	scan_t scan;
++#if CONFIG_P25_TRUNK
++	uint32_t trunk_scan_step;	// scan.steps when trunk_ctl_ms was taken: a new stop starts it again
++	uint32_t trunk_ctl_ms;		// when the follower first showed the control channel on this stop, 0 not yet
++#endif
+ #if CODEPLUG_DM32_ZONE_SCAN
+ 	uint8_t scan_zones[CODEPLUG_SCAN_ZONE_BYTES];
+ 	uint16_t scan_origin_zone;
+diff --git a/docs/spec/radio-features.md b/docs/spec/radio-features.md
+index 707620e..81d331b 100644
+--- a/docs/spec/radio-features.md
++++ b/docs/spec/radio-features.md
+@@ -60,8 +60,17 @@ tuned channel or frequency is the core view's as usual.
+ 
+ - **Zone scan** visits the current zone's channels in order, from the one it started on, skipping empty positions and
+   channels marked "zone skip" in the codeplug. FM, DMR, P25, NXDN and YSF channels mix freely: each stop tunes the
+-  channel as a channel change would (P25, NXDN, YSF: the engine starts there). Left out: parked channels, P25 trunked
+-  channels, NXDN channels at a rate the board can't receive, and YSF channels at a deviation the board can't receive ([p25.md](p25.md) 7.1, [nxdn.md](nxdn.md) 6.4, [ysf.md](ysf.md) 8).
++  channel as a channel change would (P25, NXDN, YSF: the engine starts there). Left out: parked channels, NXDN
++  channels at a rate the board can't receive, and YSF channels at a deviation the board can't receive ([p25.md](p25.md) 7.1, [nxdn.md](nxdn.md) 6.4, [ysf.md](ysf.md) 8).
++  A P25 trunked channel (`CONFIG_P25_TRUNK`) is visited too, so a zone can hold one channel per site of a system or
++  of several: a stop starts the trunking follower, which looks for the site's control channel
++  (`p25.trunk` hunt) for at most `RADIO_SCAN_P25T_ACQ_MS` (1.5 s) and then stays on it `RADIO_SCAN_P25T_DWELL_MS`
++  (1.5 s). A site that gives no control channel is left after the first, one that does after the second. A grant
++  the channel follows (its group, its RX list, or any group on a follow-all system) moves the follower to the voice
++  channel, which holds the scan (`scan_phase=hold`) for as long as the call lasts; after it the normal wait
++  (`scan_delay_ms`) runs on the control channel, then the scan goes on. A grant of another group holds nothing.
++  The dwell comes from the follower's own state, not from the receiver's squelch or carrier reading, and the fast
++  empty-channel skip never applies to it. Dual watch and the VFO scan don't take a trunked channel.
+ - **VFO scan** steps through all active receive bands and wraps. Without saved limits, its bounds are the lowest
+   and highest active `board.bands` frequencies. Receive-only entries participate; gaps between entries do not.
+   **Tools > Scan > Scan low** and **Scan high** accept a narrower range. Both ends must be valid receive frequencies
+diff --git a/docs/user/12-scan.md b/docs/user/12-scan.md
+index 54859a5..6e586c6 100644
+--- a/docs/user/12-scan.md
++++ b/docs/user/12-scan.md
+@@ -37,7 +37,11 @@ If dual watch is running, starting a scan stops it. The radio stays on the selec
+ ## How the scan moves
+ 
+ - The scan visits the zone's channels in order, from the one it started on. It skips empty positions and channels
+-  the codeplug marks to skip. FM, DMR, P25 and NXDN channels can be mixed. P25 trunked channels are skipped.
++  the codeplug marks to skip. FM, DMR, P25 and NXDN channels can be mixed.
++  A P25 trunked channel is scanned too: put one channel per site in the zone. On each the radio looks for the site's
++  control channel for up to 1.5 s and then listens to it for another 1.5 s. A call of a group the channel follows
++  holds the scan until it ends and for the wait after it; a site with nothing for you, or none in range, is left
++  behind. Tier III trunked channels are skipped.
+ - **Tools > Scan > Zone scan speed** sets the wait on empty channels from 25 to 500 ms. At the fastest setting, empty
+   DMR channels take 50 ms in zone or VFO scans. If the readings are inconclusive the radio listens for 75 ms.
+   An FM channel stops the scan when the squelch opens, with the
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 3afd961..576db05 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -7985,7 +7985,7 @@ bool p25_conv_save(uint16_t number, const channel_t *ch, const p25_conv_t *conv)
+ 
+ #if CONFIG_SCAN
+ // A zone scan over a stored P25 channel (docs/spec/p25.md 7.1): it stops there, starts the engine, holds on a call
+-// that plays and moves on from one that doesn't; a board that can't receive P25 and a trunked channel are left out
++// that plays and moves on from one that doesn't; a board that can't receive P25 is left out (a trunked channel: test_p25_trunk_scan)
+ static void test_p25_scan(void)
+ {
+ 	const radio_p25_view_t *v = &sm.view.p25;
+@@ -8054,11 +8054,12 @@ static void test_p25_scan(void)
+ 	CHECK(sm.view.scan == SCAN_ZONE && !scan_holds_on(3, 3000, &visits) && visits == 0);
+ 	req(RREQ_SCAN, RSCAN_STOP);
+ 	air_nofit = false;
+-	// A trunked channel: left out (it follows its system's control channel)
++	// A trunked channel: with the trunking build a zone scan visits it and dwells on its control channel
++	// (test_p25_trunk_scan), else it is left out; dual watch leaves it out either way (test_p25_dual)
+ 	chans[3].kind = CODEPLUG_KIND_P25_TRUNK;
+ 	req(RREQ_ZONE_POS, 0);
+ 	req(RREQ_SCAN, RSCAN_ZONE);
+-	CHECK(sm.view.scan == SCAN_ZONE && !scan_holds_on(3, 3000, &visits) && visits == 0);
++	CHECK(sm.view.scan == SCAN_ZONE && !scan_holds_on(3, 3000, &visits) && (visits >= 1) == (CONFIG_P25_TRUNK != 0));
+ 	req(RREQ_SCAN, RSCAN_STOP);
+ 	far_hz = 0;
+ 	far_stop();
+@@ -8729,13 +8730,14 @@ void p25_trunk_discover(uint32_t hz, p25_trunk_cfg_t *out)
+ 	out->sys.cc_nac = P25_NAC_ANY;
+ }
+ 
++static p25_trunk_cfg_t stored_trunk_b;	// channel 6 (test_p25_trunk_scan): a second site, off the air
+ bool p25_trunk_load(uint16_t number, const channel_t *ch, p25_trunk_cfg_t *out)
+ {
+-	if (ch->kind != CODEPLUG_KIND_P25_TRUNK || number != 3 || trunk_load_fails) {
++	if (ch->kind != CODEPLUG_KIND_P25_TRUNK || (number != 3 && number != 6) || trunk_load_fails) {
+ 		return false;
+ 	}
+ 	trunk_loads++;
+-	*out = stored_trunk;
++	*out = number == 6 ? stored_trunk_b : stored_trunk;
+ 	return true;
+ }
+ 
+@@ -8999,6 +9001,125 @@ static void test_p25_trunk(void)
+ }
+ #endif
+ 
++#if CONFIG_P25_TRUNK && CONFIG_SCAN
++// Time on channel `number` once the scan arrives: 0 if it doesn't within max_ms, else how long it stays (capped)
++static uint32_t scan_stay(uint16_t number, uint32_t max_ms)
++{
++	uint32_t t = 0, stay = 0;
++	while (t < max_ms && sm.view.channel_number != number) {
++		run(RADIO_POLL_MS);
++		t += RADIO_POLL_MS;
++	}
++	if (sm.view.channel_number != number)
++		return 0;
++	while (sm.view.channel_number == number && stay < max_ms) {
++		run(RADIO_POLL_MS);
++		stay += RADIO_POLL_MS;
++	}
++	return stay;
++}
++
++// A zone scan over P25 trunked channels (radio-features.md 2): it dwells on a site's control channel, follows a grant of
++// the channel's group and holds for the call, ignores another group's grant, and goes on from a site that gives no
++// control channel. Zone: Simplex (FM), site A (on the air), site B (off the air)
++static void test_p25_trunk_scan(void)
++{
++	const radio_p25_view_t *v = &sm.view.p25;
++
++	setup_codeplug_p25();
++	add(3, "P25T A", TS_CC1, RADIO_MODE_DMR, true, 2);
++	chans[3].kind = CODEPLUG_KIND_P25_TRUNK;
++	chans[3].system = 0;
++	add(6, "P25T B", TS_CC2, RADIO_MODE_DMR, true, 2);
++	chans[6].kind = CODEPLUG_KIND_P25_TRUNK;
++	chans[6].system = 1;
++	memset(&stored_trunk, 0, sizeof stored_trunk);
++	stored_trunk.sys = (p25_tsys_t){ .wacn = TS_WACN, .sysid = TS_SYSID, .cc_nac = TS_NAC };
++	stored_trunk.unit_id = 4321;
++	stored_trunk.ctl_count = 1;
++	stored_trunk.ctl[0] = (p25_ctl_t){ .chan = 0x1001, .rx_hz = TS_CC1 };
++	stored_trunk.ctl_site[0] = 7;
++	stored_trunk.iden_set = 1u << 1;
++	stored_trunk.iden[1] = (p25_iden_t){ .base_hz = TS_BASE, .spacing_hz = 12500, .type = P25_IDEN_FDMA };
++	stored_trunk.talk_group = 201;
++	stored_trunk_b = stored_trunk;
++	stored_trunk_b.ctl[0] = (p25_ctl_t){ .chan = 0x1002, .rx_hz = TS_CC2 };
++	stored_trunk_b.sys.sysid = TS_SYSID + 1;
++	memset(&site, 0, sizeof site);
++	site.cc_hz = TS_CC1;
++	site.voice_hz = TS_VOICE;
++	site.on = true;
++	zones[0].count = 3;
++	zones[0].channels[0] = 1;
++	zones[0].channels[1] = 3;
++	zones[0].channels[2] = 6;
++	start();
++	p25_defaults();
++	aud.feed = true;
++
++	// Nothing on the air: site A gets its control dwell, site B (no control channel) its acquisition time, Simplex a
++	// short stop, and the scan keeps going round
++	req(RREQ_ZONE_POS, 0);
++	req(RREQ_SCAN, RSCAN_ZONE);
++	CHECK(sm.view.scan == SCAN_ZONE);
++	uint32_t a = scan_stay(3, 8000);
++	uint32_t b = scan_stay(6, 8000);
++	uint32_t a2 = scan_stay(3, 8000);
++	CHECK(a >= RADIO_SCAN_P25T_DWELL_MS && a <= RADIO_SCAN_P25T_ACQ_MS + RADIO_SCAN_P25T_DWELL_MS + 200);
++	CHECK(b >= RADIO_SCAN_P25T_ACQ_MS - 100 && b <= RADIO_SCAN_P25T_ACQ_MS + 400);
++	CHECK(a2 > 0 && sm.view.scan == SCAN_ZONE);
++
++	// A grant of the channel's group while the scan is on site A's control channel: followed, the call plays and holds
++	// the scan past the control dwell
++	for (int i = 0; i < 400 && !(sm.view.channel_number == 3 && v->trunk == RADIO_P25_TRUNK_CONTROL); i++)
++		run(RADIO_POLL_MS);
++	CHECK(sm.view.channel_number == 3 && v->trunk == RADIO_P25_TRUNK_CONTROL);
++	far_begin(TS_NAC, 1001, false, 201);
++	site.grant_tg = 201;
++	site.grant_ch = 0x100A;
++	CHECK(p25_engine_tx_prepare(&far_eng) && p25_engine_tx_go(&far_eng));
++	far_tx = true;
++	run(2000);
++	CHECK(sm.view.channel_number == 3 && sm.view.scan_phase == SCAN_PH_HOLD && v->trunk == RADIO_P25_TRUNK_VOICE);
++	CHECK((v->flags & RADIO_P25_PLAYED) && v->dst == 201 && hw.rx_hz == TS_VOICE && hw.led[LED_GREEN]);
++	run(RADIO_SCAN_P25T_ACQ_MS + RADIO_SCAN_P25T_DWELL_MS);
++	CHECK(sm.view.channel_number == 3 && sm.view.scan_phase == SCAN_PH_HOLD && sm.view.scan == SCAN_ZONE);
++	// The call ends: back on the control channel, the scan's resume wait, then it goes on to site B
++	p25_engine_tx_stop(&far_eng);
++	site.grant_tg = 0;
++	run(600);
++	CHECK(!far_tx && sm.view.channel_number == 3 && sm.view.scan_phase == SCAN_PH_RESUME);
++	for (uint32_t t = 0; t < RADIO_SCAN_DELAY_MS + 800 && sm.view.channel_number == 3; t += RADIO_POLL_MS)
++		run(RADIO_POLL_MS);
++	CHECK(sm.view.channel_number != 3 && sm.view.scan == SCAN_ZONE);
++
++	// Another group's grant (the channel follows 201): heard on the control channel, never followed, the scan goes on
++	// after the dwell
++	site.grant_tg = 300;
++	site.grant_ch = 0x100A;
++	uint16_t visits;
++	CHECK(!scan_holds_on(3, 8000, &visits) && visits >= 1 && sm.view.scan == SCAN_ZONE);
++	CHECK(v->trunk != RADIO_P25_TRUNK_VOICE);
++	site.grant_tg = 0;
++
++	// STOP on a control channel stays on that channel with the follower running; CANCEL goes back to the start
++	for (int i = 0; i < 400 && !(sm.view.channel_number == 3 && v->trunk == RADIO_P25_TRUNK_CONTROL); i++)
++		run(RADIO_POLL_MS);
++	req(RREQ_SCAN, RSCAN_STOP);
++	run(600);
++	CHECK(sm.view.scan == SCAN_OFF && sm.view.channel_number == 3 && radio_p25_trunked() &&
++	      v->trunk == RADIO_P25_TRUNK_CONTROL && hw.rx_hz == TS_CC1);
++	req(RREQ_ZONE_POS, 0);
++	req(RREQ_SCAN, RSCAN_ZONE);
++	CHECK(scan_stay(3, 8000) > 0);
++	req(RREQ_SCAN, RSCAN_CANCEL);
++	CHECK(sm.view.scan == SCAN_OFF && sm.view.zone_pos == 0 && sm.view.channel_number == 1);
++
++	far_stop();
++	site.on = false;
++}
++#endif
++
+ #if CONFIG_P25_TRUNK
+ // The transmit side on a trunked channel (docs/spec/p25-trunking.md 5, 7): registration and affiliation through the
+ // site's inbound receiver, PTT's request, the grant, the call on the voice channel heard by the far radio, the return;
+@@ -9149,6 +9270,9 @@ static void test_p25(void)
+ #endif
+ 	test_p25_rx();
+ 	test_p25_monitor();
++#if CONFIG_P25_TRUNK && CONFIG_SCAN
++	test_p25_trunk_scan();
++#endif
+ #if CONFIG_BEEP
+ 	test_air_permit();
+ #endif

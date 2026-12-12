@@ -1,0 +1,541 @@
+diff --git a/boards/dm32/board.c b/boards/dm32/board.c
+index adfcc04..58344e0 100644
+--- a/boards/dm32/board.c
++++ b/boards/dm32/board.c
+@@ -29,7 +29,7 @@ enum {
+ 	LOW_NFM_BAND = 2,
+ 	BCAST_BAND = LOW_NFM_BAND + CONFIG_FM,
+ 	BENCH_TX_BAND = BCAST_BAND + CONFIG_BCAST_FM + CONFIG_AM_RX,
+-	LOW_NFM_HI_HZ = 88000000,
++	LOW_NFM_HI_HZ = CONFIG_BCAST_FM ? 87500000 - 1 : 88000000,
+ };
+ 
+ static const band_t bands[] = {
+diff --git a/core/radio/radio_bcast.h b/core/radio/radio_bcast.h
+index 8072709..2857616 100644
+--- a/core/radio/radio_bcast.h
++++ b/core/radio/radio_bcast.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // Broadcast FM receive (CONFIG_BCAST_FM; docs/spec/airband-and-broadcast.md 4). Like the air band, it is not stored in
+ // the codeplug: an FM channel or the VFO tuned inside the broadcast receiver's range (board.bcast, CAP_BCAST_FM) is
+ // heard on that receiver instead of the channel receiver, and never transmits. The helpers are pure (the board
+@@ -10,6 +11,15 @@
+ #include <stdint.h>
+ #include <stdbool.h>
+ #include "codeplug/codeplug.h"
++#include "board.h"
++
++// A Quick request only. Never store this value in a memory or pass it to the narrowband receiver.
++#define RADIO_OIRT_WFM ((radio_bw_t)2)
++static inline bool radio_oirt_available(const board_t *b, uint32_t hz)
++{
++	return CONFIG_BCAST_FM && b->bcast && (b->caps & CAP_BCAST_FM) && board_nfm_rx_only(hz) &&
++		hz >= 65800000 && hz <= 74000000 && b->bcast->lo_khz <= 65800 && b->bcast->hi_khz >= 74000;
++}
+ 
+ // The broadcast band's 100 kHz points: every receiver's grid divides it, and a frequency typed in may be any of them
+ #define RADIO_BCAST_STEP_HZ	100000u
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index da6fb10..c27fc5a 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -995,7 +995,9 @@ static void bcast_power(radio_sm_t *sm, bool on)
+ // tuned; view.bcast_fault says it didn't answer. Never in hotspot mode, where the host link owns the radio
+ static void bcast_tune(radio_sm_t *sm)
+ {
+-	sm->view.bcast = !sm->view.am && !sm->hotspot && radio_bcast_channel(&sm->view.ch);
++	bool oirt = sm->view.vfo && (sm->oirt_mask & (1u << sm->view.vfo_index)) &&
++		    radio_oirt_available(&board, sm->view.ch.rx_hz) && sm->view.ch.mode == RADIO_MODE_FM;
++	sm->view.bcast = !sm->view.am && !sm->hotspot && (oirt || radio_bcast_channel(&sm->view.ch));
+ 	sm->view.bcast_khz = 0;
+ 	if (!sm->view.bcast) {
+ 		bcast_power(sm, false);
+@@ -6097,6 +6099,8 @@ static void scan_service(radio_sm_t *sm, const radio_status_t *st, uint32_t now_
+ 	// A no-tone FM carrier still needs a poll for the squelch, which runs after this scan step.
+ 	sc->cfg.probe_ms = dmr ? RADIO_SCAN_DMR_PROBE_MS : air ? RADIO_SCAN_AIR_PROBE_MS :
+ 			   tone_needed(sm) ? RADIO_SCAN_FM_PROBE_MS : RADIO_POLL_MS;
++	if (air && sm->view.ch.mode == RADIO_MODE_NXDN && sc->kind != SCAN_DUAL)
++		sc->cfg.probe_ms = RADIO_SCAN_NXDN_PROBE_MS;
+ 	sc->cfg.sync_ms = dmr ? RADIO_SCAN_DMR_SYNC_MS : air ? RADIO_SCAN_AIR_SYNC_MS : 0;
+ 	sc->cfg.carrier_hold_ms = dmr || air ? RADIO_SCAN_DMR_CARRIER_MS : 0;
+ 	if (scan_on_trunk(sm)) {
+@@ -11643,16 +11647,15 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 		break;
+ 	}
+ 	case RREQ_ZONE: {
+-		zone_t z;
+-		uint16_t pos;
+-		channel_t ch;
+-		if (busy || req->arg < 0 || req->arg >= codeplug_zone_count()) {
++		if (busy || req->arg < 0 || req->arg >= codeplug_zone_count() || req->arg >= CODEPLUG_ZONES_MAX) {
+ 			break;
+ 		}
+-		if (read_zone((uint16_t)req->arg, &z) && find_channel(&z, 0, 1, &pos, &ch)) {
+-			set_zone(sm, (uint16_t)req->arg, &z);
+-			set_channel(sm, pos, &ch);
+-			sm->have_channels = true;
++		// Save on an explicit zone change, never on individual scan hops.
++		if (sm->have_channels && !sm->view.vfo && sm->view.zone_index < CODEPLUG_ZONES_MAX) {
++			sm->zone_last[sm->view.zone_index] = sm->view.channel_number;
++		}
++		uint16_t zi = (uint16_t)req->arg;
++		if (select_in_zone(sm, zi, sm->zone_last[zi], 0)) {
+ 			tune(sm, now_ms);
+ 		}
+ 		break;
+@@ -11896,6 +11899,21 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 		sm->retune_due_ms = now_ms + RADIO_RETUNE_SETTLE_MS;
+ 		break;
+ 	case RREQ_BANDWIDTH:
++#if CONFIG_BCAST_FM
++		if (!busy && sm->view.vfo && sm->view.ch.mode == RADIO_MODE_FM && radio_oirt_available(&board, sm->view.ch.rx_hz)) {
++			uint8_t mask = (uint8_t)(1u << sm->view.vfo_index);
++			if (req->arg == RADIO_OIRT_WFM) {
++				sm->oirt_mask |= mask;
++				tune(sm, now_ms);
++				break;
++			}
++			if (req->arg == RADIO_BW_12K5 || req->arg == RADIO_BW_25K) {
++				sm->oirt_mask &= (uint8_t)~mask;
++				if (sm->view.bcast && req->arg == sm->view.ch.bw)
++					tune(sm, now_ms);
++			}
++		}
++#endif
+ 		if (busy || sm->view.ch.mode != RADIO_MODE_FM ||
+ 				(req->arg != RADIO_BW_12K5 && req->arg != RADIO_BW_25K) ||
+ 				req->arg == sm->view.ch.bw) {
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 3c912a8..c18da4f 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -109,6 +109,7 @@
+ 					// LC from the second complete superframe at worst: about 1.1 s from the retune)
+ #define RADIO_SCAN_DMR_CARRIER_MS 150	// DMR: a carrier this recent still counts (direct mode: 30 ms on air in 60)
+ #define RADIO_SCAN_DMR_SYNC_AGE_MS 400	// DMR: bursts this recent are sync (a superframe and a slot)
++#define RADIO_SCAN_NXDN_PROBE_MS	450	// unsynchronized NXDN/dPMR carrier only, keep the full sync window
+ #define RADIO_SCAN_AIR_PROBE_MS	700	// P25, NXDN, YSF: a carrier, waiting for a call of the channel's NAC, RAN or DG-ID (the engine
+ 					// starts at the retune; a P25 voice frame and its NID come every 180 ms)
+ #define RADIO_SCAN_AIR_SYNC_MS	1500	// P25, NXDN, YSF: such a call heard, waiting for the field its squelch needs (a P25
+@@ -357,8 +358,10 @@ typedef struct {
+ #endif
+ 	uint32_t serial;		// bumped on every visible change
+ 
++	uint16_t zone_last[CODEPLUG_ZONES_MAX];	// remembered memory numbers for this session
+ 	zone_t zone;			// the current zone's channel list
+ 	channel_t vfo_ch;		// the VFO's settings, kept while on a channel
++	uint8_t oirt_mask;		// VFOs using the broadcast receiver inside the overlapping low band
+ 	bool vfo_seeded;		// vfo_ch holds a frequency
+ #if CONFIG_AM_RX
+ 	uint8_t vfo_am_mask;		// manual AM selection, one bit per VFO, for this power-on session
+diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
+index 5682a76..f9403ae 100644
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // Copyright (c) 2026 Custom UI author (changes)
+ //
+ // Rounded bubbles on a dark background with selectable palettes. It is an optional choice under
+@@ -756,7 +757,7 @@ static void cu_heard(const radio_view_t *v, const ui_state_t *s, int y, int rows
+ 	if (v->ch.mode == RADIO_MODE_DMR) {
+ 		for (uint8_t i = 0; i < ui_recent_count() && n < rows; i++) {
+ 			const ui_recent_t *r = ui_recent_get(i);
+-			if (!r || r->mode != RADIO_MODE_DMR)
++			if (!r || r->mode != RADIO_MODE_DMR || r->channel != ui_recent_channel(v))
+ 				continue;
+ 			sb_init(&b, frame->who, sizeof frame->who);
+ 			if (r->out) {
+@@ -790,7 +791,8 @@ static void cu_heard(const radio_view_t *v, const ui_state_t *s, int y, int rows
+ 	int idx = classic_air_index(v);
+ 	if (idx >= 0) {
+ 		const classic_recent_t *r = &classic_recent[idx];
+-		if (r->caller[0] && r->hz == v->ch.rx_hz && (int32_t)(s->now_ms - r->ms) >= 0) {
++		if (r->caller[0] && r->hz == v->ch.rx_hz && r->channel == (v->vfo ? 0 : v->channel_number) &&
++		    r->vfo_index == (v->vfo ? v->vfo_index : 0) && (int32_t)(s->now_ms - r->ms) >= 0) {
+ 			cu_upper(frame->up, sizeof frame->up, r->caller);
+ 			cu_age(frame->age, sizeof frame->age, s->now_ms - r->ms, true);
+ 			int cy = y + rowh / 2;
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 459b4b1..581e3d8 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -15,6 +15,7 @@
+ // (information-architecture.md 7.5).
+ #include <string.h>
+ #include "board.h"
++#include "radio/radio_bcast.h"
+ #include "ui_app.h"
+ #include "ui_nav.h"
+ #include "ui_svc.h"
+@@ -396,7 +397,7 @@ static void recent_add(const ui_recent_t *r)
+ 	// The same station and destination again: move it to the top instead of repeating it
+ 	uint8_t i;
+ 	for (i = 0; i < recent_n; i++)
+-		if (recent[i].mode == r->mode && recent[i].src == r->src && recent[i].dst == r->dst &&
++		if (recent[i].channel == r->channel && recent[i].mode == r->mode && recent[i].src == r->src && recent[i].dst == r->dst &&
+ 		    recent[i].group == r->group && recent[i].out == r->out)
+ 			break;
+ 	if (i == recent_n && recent_n < UI_RECENT_MAX)
+@@ -440,12 +441,14 @@ static void recent_update(const radio_view_t *v)
+ 	const radio_dmr_view_t *d = &v->dmr;
+ 	if (d->last_ms != 0 && d->last_ms != recent_seen_ms && d->last.src != 0 && d->last.src != d->own_id) {
+ 		bool fresh = recent_n == 0 || recent[0].mode != RADIO_MODE_DMR ||
++			recent[0].channel != ui_recent_channel(v) || recent[0].group != d->last.group ||
+ 			recent[0].src != d->last.src || recent[0].dst != d->last.dst || recent[0].out;
+ 		recent_seen_ms = d->last_ms;
+ 		if (fresh) {
+ 			ui_recent_t r;
+ 			memset(&r, 0, sizeof r);
+ 			r.mode = RADIO_MODE_DMR;
++			r.channel = ui_recent_channel(v);
+ 			r.src = d->last.src;
+ 			r.dst = d->last.dst;
+ 			r.group = d->last.group;
+@@ -464,6 +467,7 @@ static void recent_update(const radio_view_t *v)
+ 		ui_recent_t r;
+ 		memset(&r, 0, sizeof r);
+ 		r.mode = RADIO_MODE_DMR;
++		r.channel = ui_recent_channel(v);
+ 		r.src = d->own_id;
+ 		r.dst = d->target_id;
+ 		r.group = !d->target_private;
+@@ -479,7 +483,7 @@ static void recent_update(const radio_view_t *v)
+ #if CONFIG_P25 || CONFIG_NXDN
+ static void recent_air_update(const radio_view_t *v)
+ {
+-	ui_recent_t r = { .mode = v->ch.mode, .ms = now };
++	ui_recent_t r = { .mode = v->ch.mode, .channel = ui_recent_channel(v), .ms = now };
+ #if CONFIG_P25
+ 	if (r.mode == RADIO_MODE_P25 && (v->p25.flags & RADIO_P25_RX) != 0) {
+ 		r.src = v->p25.src;
+@@ -497,7 +501,7 @@ static void recent_air_update(const radio_view_t *v)
+ 	if (r.src == 0 || r.dst == 0)
+ 		return;
+ 	str_copy(r.name, sizeof r.name, v->air_src_name);
+-	if (recent_n != 0 && recent[0].mode == r.mode && recent[0].src == r.src &&
++	if (recent_n != 0 && recent[0].channel == r.channel && recent[0].mode == r.mode && recent[0].src == r.src &&
+ 	    recent[0].dst == r.dst && recent[0].group == r.group && !strcmp(recent[0].name, r.name)) {
+ 		recent[0].ms = r.ms;
+ 		return;
+@@ -1987,7 +1991,12 @@ static void quick_activate(int tile)
+ 	}
+ 	switch (kind) {
+ 	case QT_BANDWIDTH: {
+-		bool wide = view->ch.bw != RADIO_BW_25K;
++		bool wide = !view->bcast && view->ch.bw != RADIO_BW_25K;
++		if (!wide && !view->bcast && view->vfo && radio_oirt_available(&board, view->ch.rx_hz)) {
++			radio_req_bandwidth(RADIO_OIRT_WFM);
++			ui_toast("WFM OIRT");
++			break;
++		}
+ 		radio_req_bandwidth(wide ? RADIO_BW_25K : RADIO_BW_12K5);
+ 		ui_toast(wide ? TR(QUICK_TOAST_BANDWIDTH_25_KHZ, "Bandwidth 25 kHz") :
+ 			TR(QUICK_TOAST_BANDWIDTH_12_5_KHZ, "Bandwidth 12.5 kHz"));
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 801ef5f..9030f47 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9925,7 +9925,7 @@ static void set_value_text(const set_item_t *s, int32_t v, char *out, size_t len
+ #if CONFIG_UI_KAWAII
+ 		if (s->id == UI_SET_THEME && v == UI_THEME_DARK) {
+ 			int32_t style = ui_svc_setting_get(UI_SET_CLASSIC_STYLE);
+-			bool pink = style == UI_STYLE_PINK || style == UI_STYLE_RADIOFOUNDRY || style == UI_STYLE_FACTORY;
++			bool pink = style == UI_STYLE_PINK;
+ #if CONFIG_UI_BUBBLES
+ 			pink = pink || style == UI_STYLE_BUBBLE_PINK;
+ #endif
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index 4d224a7..99ffb84 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -267,8 +267,13 @@ const char *ui_find_query(void);
+ 
+ // Recent (ui_app.c): newest first
+ #define UI_RECENT_MAX	12
++// Memory numbers are below any tunable frequency. Bit 31 separates VFO B from A.
++static inline uint32_t ui_recent_channel(const radio_view_t *v)
++{
++	return v->vfo ? v->ch.rx_hz | ((uint32_t)v->vfo_index << 31) : v->channel_number;
++}
+ typedef struct {
+-	uint32_t src, dst;
++	uint32_t src, dst, channel;
+ 	bool group, out, to_us;
+ 	uint8_t mode;
+ 	uint32_t ms;
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 1d03b67..aabf788 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -107,9 +107,7 @@ static bool kawaii(void)
+ 
+ static bool rose_palette(void)
+ {
+-	return (kawaii() && ui_theme != UI_THEME_HIGH_CONTRAST) ||
+-	       (ui_theme == UI_THEME_DARK && ui_style_available() &&
+-	        (ui_style == UI_STYLE_RADIOFOUNDRY || ui_style == UI_STYLE_FACTORY));
++	return kawaii() && ui_theme != UI_THEME_HIGH_CONTRAST;
+ }
+ 
+ #if CONFIG_UI_BUBBLES
+@@ -2020,7 +2018,7 @@ static int draw_chip_dmon(const font_t *f, int x, int y, int w, const radio_view
+ #if CONFIG_DMR
+ 	const char *dmon = TR(HOME_CHIP_DMON, "DMon");
+ 	// Not while scanning: the scan's own hear all, and the strip says SCAN (#363)
+-	if (v->dmr.hear_all_latch && !s->scanning && x + gfx_text_width(f, dmon) <= w)
++	if (v->dmr.hear_all_latch && x + gfx_text_width(f, dmon) <= w)
+ 		return gfx_text(f, x, y, dmon, ui_col.warn) + f->w;
+ #else
+ 	(void)f;
+@@ -2807,7 +2805,7 @@ static void draw_chips_dmr(const radio_view_t *v, const ui_state_t *s)
+ 	}
+ 	// Measured, not counted: a translation may be longer
+ 	const char *dmon = TR(HOME_CHIP_DMON, "DMon"), *priv = TR(HOME_CHIP_PRIVACY, "Priv");
+-	if ((v->dmr.hear_all || s->hear_all) && !s->scanning && x + gfx_text_width(f, dmon) <= gfx_width())
++	if ((s->scanning ? v->dmr.hear_all_latch : (v->dmr.hear_all || s->hear_all)) && x + gfx_text_width(f, dmon) <= gfx_width())
+ 		x = gfx_text(f, x, L->chips_y, dmon, ui_col.warn) + f->w;	// digital monitor (FM's is "Mon")
+ 	if (v->dmr.active && v->dmr.tx_privacy == RDMR_PRIVACY_BASIC && x + gfx_text_width(f, priv) <= gfx_width())
+ 		gfx_text(f, x, L->chips_y, priv, ui_col.priv);
+@@ -2849,7 +2847,7 @@ static int draw_dmr_recent(const radio_view_t *v, const ui_state_t *s, int y)
+ 	sbuf_t b;
+ 	for (uint8_t i = 0; i < ui_recent_count() && y + f->h <= ui_layout.hint_y; i++) {
+ 		const ui_recent_t *r = ui_recent_get(i);
+-		if (!r || r->mode != RADIO_MODE_DMR || (!r->out && v->state == RS_RX && r->src == v->dmr.call.src && r->dst == v->dmr.call.dst))
++		if (!r || r->mode != RADIO_MODE_DMR || r->channel != ui_recent_channel(v) || (!r->out && v->state == RS_RX && r->src == v->dmr.call.src && r->dst == v->dmr.call.dst))
+ 			continue;
+ 		sb_init(&b, who, sizeof who);
+ 		if (r->out)
+@@ -2931,7 +2929,7 @@ static void draw_last_heard(const radio_view_t *v, const ui_state_t *s, int y)
+ }
+ 
+ #if CONFIG_P25 || CONFIG_NXDN
+-// Activity on Home, P25 or NXDN idle: the last call heard on this mode, from Recent, laid out as DMR's (draw_last_heard):
++// Activity on Home, P25 or NXDN idle: the last call heard on this channel, from Recent, laid out as DMR's (draw_last_heard):
+ // the caller over the destination and age, or one line; before the first call the same words, placed the same way
+ static void draw_air_last_heard(const radio_view_t *v, const ui_state_t *s, int y)
+ {
+@@ -2940,7 +2938,7 @@ static void draw_air_last_heard(const radio_view_t *v, const ui_state_t *s, int
+ 	const ui_recent_t *r = NULL;
+ 	for (uint8_t i = 0; i < ui_recent_count() && r == NULL; i++) {
+ 		const ui_recent_t *e = ui_recent_get(i);
+-		if (e->mode == v->ch.mode && !e->out)
++		if (e->mode == v->ch.mode && e->channel == ui_recent_channel(v) && !e->out)
+ 			r = e;
+ 	}
+ 	if (r == NULL) {
+@@ -4300,7 +4298,7 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+         sb_str(&b, "  TS ");
+         if (rx && monitor && !v->dmr.rx_ts) sb_chr(&b, '-');
+         else sb_u32(&b, rx && v->dmr.rx_ts ? v->dmr.rx_ts : v->dmr.ts, 1);
+-        if (monitor && !s->scanning) { sb_str(&b, "  "); sb_str(&b, TR(HOME_CHIP_DMON, "DMon")); }
++        if (s->scanning ? v->dmr.hear_all_latch : monitor) { sb_str(&b, "  "); sb_str(&b, TR(HOME_CHIP_DMON, "DMon")); }
+     }
+ #endif
+ 
+@@ -6262,6 +6260,10 @@ bool ui_quick_tile(int tile, const radio_view_t *v, const ui_state_t *s, char *l
+ #endif
+ 		return feat(UI_FEAT_SCAN);
+ 	case QT_BANDWIDTH:
++		if (v->bcast) {
++			sb_str(&b, "WFM");
++			return v->vfo && board_nfm_rx_only(v->ch.rx_hz);
++		}
+ #if CONFIG_DSTAR
+ 		if (v->ch.mode == RADIO_MODE_DSTAR) {
+ 			sb_str(&b, TR(QUICK_VALUE_FIXED_WIDTH, "6.25k"));
+diff --git a/platform/hrc7000/hrc_afsk.c b/platform/hrc7000/hrc_afsk.c
+index dc9a1a0..81016b9 100644
+--- a/platform/hrc7000/hrc_afsk.c
++++ b/platform/hrc7000/hrc_afsk.c
+@@ -161,15 +161,14 @@ static bool rx_start(void)
+ 	if (modem == NULL || hooks == NULL || receiving) {
+ 		return false;
+ 	}
+-	if (hooks->listen != NULL) {
+-		hooks->listen(true);
+-	}
++	// A failed capture can be retried every radio poll. Leave the live FM
++	// speaker path untouched until the sample ring and IRQ are both ours.
+ 	if (!hrc_fm_rx_start()) {
+-		if (hooks->listen != NULL) {
+-			hooks->listen(false);
+-		}
+ 		return false;
+ 	}
++	if (hooks->listen != NULL) {
++		hooks->listen(true);
++	}
+ 	receiving = true;
+ 	return true;
+ }
+diff --git a/tests/host/hrc7000FmRxTest.c b/tests/host/hrc7000FmRxTest.c
+index e7d9fab..ab67009 100644
+--- a/tests/host/hrc7000FmRxTest.c
++++ b/tests/host/hrc7000FmRxTest.c
+@@ -100,6 +100,7 @@ int main(void)
+ 	fail_alloc = false;
+ 	fail_hook = true;
+ 	CHECK(!hrc_afsk.rx_start() && !listen_on && !irq_enabled && rx_irq == NULL);
++	CHECK(listen_changes == 0);	// no amp/source switch during either failed start
+ 	fail_hook = false;
+ 	CHECK(hrc_afsk.rx_start() && listen_on && irq_enabled);
+ 	CHECK(!hrc_afsk.rx_start() && listen_on && irq_enabled);
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 99a5147..0a0932c 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -1239,6 +1239,18 @@ static void test_channel_step(void)
+ 	CHECK(sm.view.channel_number == 6);
+ 	req(RREQ_ZONE, 7);			// no such zone
+ 	CHECK(sm.view.zone_index == 1);
++	zones[1].count = 2;
++	zones[1].channels[1] = 2;
++	req(RREQ_ZONE, 0);
++	CHECK(sm.view.channel_number == 4 && sm.view.zone_pos == 3);
++	req(RREQ_ZONE, 1);
++	req(RREQ_ZONE_POS, 1);
++	CHECK(sm.view.channel_number == 2);
++	zones[0].channels[3] = 3;		// the remembered channel was removed
++	req(RREQ_ZONE, 0);
++	CHECK(sm.view.channel_number == 1 && sm.view.zone_pos == 0);
++	req(RREQ_ZONE, 1);
++	CHECK(sm.view.channel_number == 2 && sm.view.zone_pos == 1);
+ }
+ 
+ // A channel of a kind this build doesn't run (docs/spec/channel-modes.md 6): tuned in FM with the modem off, the squelch
+@@ -9966,6 +9978,8 @@ static void test_nxdn_scan(void)
+ 	CHECK(nxdn_engine_tx_prepare(&nfar) && nxdn_engine_tx_go(&nfar));
+ 	nfar_tx = true;
+ 	CHECK(scan_holds_on(3, 4000, &visits));
++	CHECK(sm.view.channel_number == 3 && sm.scan.cfg.probe_ms == RADIO_SCAN_NXDN_PROBE_MS);
++	CHECK(sm.scan.cfg.sync_ms == RADIO_SCAN_AIR_SYNC_MS);
+ 	CHECK(radio_nxdn_running() && (v->flags & RADIO_NXDN_PLAYED) && v->dst == 20 && v->src == 2001);
+ 	run(1500);
+ 	CHECK(sm.view.channel_number == 3 && sm.view.scan_phase == SCAN_PH_HOLD);
+@@ -12053,7 +12067,9 @@ static void test_t3_channels(void)
+ 	CHECK(sm.view.scan == 0 && sm.view.channel_number == 7 && radio_t3v.state == T3_CAMPED);
+ 	zones[2].count = 2;
+ 
+-	req(RREQ_ZONE, 0);		// a conventional channel: the system goes
++	req(RREQ_ZONE, 0);		// restore the DMR memory selected by dmr_start
++	CHECK(sm.view.channel_number == 4);
++	req(RREQ_ZONE_POS, 0);		// explicitly choose the first FM channel
+ 	run(100);
+ 	CHECK(!radio_t3v.on && radio_t3v.sys == 0 && hw.rx_hz == 146520000);
+ 
+diff --git a/tests/host/radioListenBandsTest.c b/tests/host/radioListenBandsTest.c
+index 9939ef2..60a2eba 100644
+--- a/tests/host/radioListenBandsTest.c
++++ b/tests/host/radioListenBandsTest.c
+@@ -182,8 +182,8 @@ static const band_t bands[] = {
+ 	{ 136000000, 174000000, true },
+ 	{ 400000000, 480000000, true },
+ 	{ 108000000, 136000000, false },
+-	{ 88000001, 108000000, false },
+-	{ 66000000, 88000000, false },
++	{ 87500000, 108000000, false },
++	{ 65000000, 87499999, false },
+ 	{ 220000000, 230000000, true },
+ 	{ 240000000, 270000000, false },
+ 	{ 174000000, 400000000, false },
+@@ -376,7 +376,7 @@ static void test_helpers(void)
+ 
+ 	// Broadcast: the receiver's range, FM channels only, TX refused there, its grid, the squelch scale and volume
+ 	CHECK(radio_bcast_capable());
+-	CHECK(!radio_bcast_band(65000000) && !radio_bcast_band(88000000) && radio_bcast_band(88000010));
++	CHECK(!radio_bcast_band(65000000) && !radio_bcast_band(87499999) && radio_bcast_band(87500000));
+ 	CHECK(radio_bcast_band(101100000) && radio_bcast_band(108000000));
+ 	CHECK(!radio_bcast_band(64990000) && !radio_bcast_band(108050000) && !radio_bcast_band(146520000));
+ 	ch = (channel_t){ .rx_hz = 101100000, .mode = RADIO_MODE_FM };
+@@ -978,7 +978,7 @@ static void test_vfo_scan_receive_bands(void)
+ 	CHECK(sm.view.scan == SCAN_VFO && sm.view.ch.rx_hz == 480000000);
+ 	// The default range includes the low receive-only band after the top band wraps.
+ 	req(RREQ_SCAN, RSCAN_NUISANCE);
+-	CHECK(sm.view.scan == SCAN_VFO && sm.view.ch.rx_hz == 66000000);
++	CHECK(sm.view.scan == SCAN_VFO && sm.view.ch.rx_hz == 65000000);
+ 	CHECK(hw.tx_calls == 0 && sim.tx_begins == 0);
+ 	req(RREQ_SCAN, RSCAN_CANCEL);
+ 	CHECK(sm.view.vfo && sm.view.ch.rx_hz == 479000000 && sm.view.ch.mode == RADIO_MODE_DMR);
+@@ -1152,7 +1152,7 @@ static void test_low_fm_band(void)
+ 	req(RREQ_MODE, RADIO_MODE_DMR);
+ 	CHECK(sm.view.ch.mode == RADIO_MODE_DMR);
+ 
+-	const uint32_t frequencies[] = { 66000000, 70125000, 88000000 };
++	const uint32_t frequencies[] = { 66000000, 70125000, 87400000 };
+ 	for (unsigned i = 0; i < sizeof frequencies / sizeof frequencies[0]; i++) {
+ 		uint32_t hz = frequencies[i];
+ 		req(RREQ_VFO_SET, (int32_t)hz);
+@@ -1172,7 +1172,23 @@ static void test_low_fm_band(void)
+ 		CHECK(sm.view.tx_deny == TXDENY_RX_ONLY && hw.tx_calls == 0);
+ 		ptt(false);
+ 	}
+-	CHECK(!board_nfm_rx_only(65999990) && !board_nfm_rx_only(88000010));
++	CHECK(!board_nfm_rx_only(64999990) && !board_nfm_rx_only(87500000));
++	req(RREQ_VFO_SET, 87600000);
++	CHECK(sm.view.bcast && bc.khz == 87600);
++	req(RREQ_VFO_SET, 65800000);
++	CHECK(!sm.view.bcast && sm.view.ch.rx_only);
++	req(RREQ_BANDWIDTH, RADIO_OIRT_WFM);
++	CHECK(sm.view.bcast && bc.khz == 65800);
++	req(RREQ_VFO_SET, 74000000);
++	CHECK(sm.view.bcast && bc.khz == 74000);
++	ptt(true);
++	CHECK(sm.view.tx_deny == TXDENY_RX_ONLY && hw.tx_calls == 0);
++	ptt(false);
++	req(RREQ_BANDWIDTH, RADIO_BW_25K);
++	CHECK(!sm.view.bcast && hw.fm_bw == RADIO_BW_25K);
++	req(RREQ_VFO_SET, 74100000);
++	req(RREQ_BANDWIDTH, RADIO_OIRT_WFM);
++	CHECK(!sm.view.bcast);
+ 	req(RREQ_VFO_SET, 146520000);
+ 	CHECK(!sm.view.ch.rx_only && hw.fm_bw == RADIO_BW_25K);
+ 	req(RREQ_VFO_SET, 118100000);
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 4a1694b..be58026 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1694,8 +1694,11 @@ static const flow_t flows_k[] = {
+ 	{ "K monitor key on NXDN: digital monitor", "nxdn dlmode:nxdn", "mon", "hearall=1 toast=Digital_monitor_on", 1, false },
+ 	{ "K NXDN digital monitor: the DMon chip", "nxdn dlmode:nxdn mon wait:4000", "", "hearall=1 shows=DMon", 0, false },
+ 	// A scan says SCAN on a digital channel as on FM, not DMon (#363)
+-	{ "K NXDN digital monitor while scanning: SCAN, not DMon", "nxdn dlmode:nxdn mon wait:4000", "scankey",
+-	  "scanning=1 shows=SCAN hides=DMon", 1, false },
++	{ "K NXDN explicit monitor chip while scanning", "nxdn dlmode:nxdn mon wait:4000", "scankey",
++	  "scanning=1 shows=SCAN shows=DMon", 1, false },
++	{ "K NXDN plain scan", "nxdn dlmode:nxdn", "scankey", "scanning=1 shows=SCAN hides=DMon", 1, false },
++	{ "K NXDN activity belongs to one memory", "nxdn dlmode:nxdn nxdnrx:1,200 nxdnrxend",
++	  "down dlmode:nxdn", "screen=home hides=TG_200 shows=No_calls_heard_yet", 1, false },
+ 	// NXDN Home: the last call after it ends, as DMR's and P25's (#363)
+ 	{ "K NXDN home: before any call", "nxdn dlmode:nxdn", "", "screen=home shows=No_calls_heard_yet hides=No_activity_yet",
+ 	  0, false },
+@@ -3236,12 +3239,18 @@ static void bubble_checks(void)
+ 		}
+ 	}
+ 	sim_set_shot_dir(shots, "classic-");
+-	sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
+-	ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_FACTORY);
+-	ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_FACTORY);
+-	if (!sim_run(shots ? "wait:300 shot:pink" : "wait:300", err, sizeof err) || ui_col.bg != RGB565(255, 240, 245)) {
+-		printf("FAIL Classic pink palette: %s\n", err);
+-		fails++;
++	const unsigned classic_styles[] = { UI_STYLE_FACTORY, UI_STYLE_RADIOFOUNDRY, UI_STYLE_PINK };
++	for (unsigned i = 0; i < sizeof classic_styles / sizeof classic_styles[0]; i++) {
++		unsigned style = classic_styles[i];
++		sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
++		ui_svc_setting_set(UI_SET_CLASSIC_STYLE, style);
++		ui_apply_setting(UI_SET_CLASSIC_STYLE, style);
++		color_t expected = style == UI_STYLE_PINK ? RGB565(255, 240, 245) : RGB565(0, 0, 0);
++		if (!sim_run(shots && style == UI_STYLE_PINK ? "wait:300 shot:pink" : "wait:300", err, sizeof err) ||
++		    ui_col.bg != expected) {
++			printf("FAIL Classic palette style %u: %s\n", style, err);
++			fails++;
++		}
+ 	}
+ 	const unsigned startup_styles[] = { UI_STYLE_BUBBLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_FACTORY, UI_STYLE_BUBBLE_BLUE };
+ 	for (unsigned g = 0; g < sizeof sizes / sizeof sizes[0]; g++) {

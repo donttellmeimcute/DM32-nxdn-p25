@@ -1,0 +1,517 @@
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index 18796a3..ee06b4f 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -549,8 +549,9 @@ static bool rx_am(uint32_t hz, radio_bw_t bw)
+ 
+ static bool rx_am_vfo_ok(uint32_t hz)
+ {
+-	// Both locked variants implement AM. Keep the existing front-end and bench limits.
+-	return !rf_unlocked && board_in_band(hz, true) && !board_manual_fm_tx_only(hz);
++	// Both locked variants implement AM. The bands are the core's (radio_am_vfo_allowed): where the receiver tunes.
++	(void)hz;
++	return !rf_unlocked;
+ }
+ #endif
+ 
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index 7a42116..5c6e79b 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -148,8 +148,15 @@ typedef struct {
+ 	uint8_t sfr_cwid;	// our SFR repeater's CW ID interval: 0 off, 1 5 min, 2 10, 3 15, 4 30 (CONFIG_SFR_CWID)
+ 	// Broadcast FM (CONFIG_BCAST_FM)
+ 	uint8_t bcast_step;	// the VFO's automatic step there: RADIO_BCAST_STEP_200_ODD or RADIO_BCAST_STEP_100
++	// AM air band (CONFIG_AM_RX): the VFO's automatic step in 108-137 MHz, RADIO_AIRBAND_STEP_25K or _833
++	uint8_t airband_step;
+ } radio_settings_t;
+ 
++// radio_settings_t.airband_step: 25 kHz channels (the default), or the 8.33 kHz grid of ICAO regions that use it, only in
++// the air band: other bands keep their automatic step
++#define RADIO_AIRBAND_STEP_25K		0u
++#define RADIO_AIRBAND_STEP_833		1u
++
+ // radio_settings_t.bcast_step: 200 kHz between the odd tenths (88.1, 88.3 MHz: the broadcast channels of the
+ // Americas), or every 100 kHz. Either way a frequency typed in may be any 100 kHz point
+ #define RADIO_BCAST_STEP_200_ODD	0u
+diff --git a/core/radio/radio_am.c b/core/radio/radio_am.c
+index 5ea6835..c4bb820 100644
+--- a/core/radio/radio_am.c
++++ b/core/radio/radio_am.c
+@@ -4,6 +4,7 @@
+ // Air band AM receive helpers (radio_am.h; docs/spec/airband-and-broadcast.md 3)
+ #include "board.h"
+ #include "radio/radio_am.h"
++#include "radio/radio_bcast.h"
+ #include "codeplug/codeplug_modes.h"
+ #include "config.h"
+ 
+@@ -19,8 +20,11 @@ bool radio_am_capable(void)
+ 
+ bool radio_am_vfo_allowed(uint32_t hz)
+ {
+-	return CONFIG_VFO_FM && radio_am_capable() && !radio_am_band(hz) && board.radio->rx_am_vfo_ok != NULL &&
+-	       board.radio->rx_am_vfo_ok(hz);
++	// Any frequency the receiver tunes, as an AM memory channel does: the air band is AM by itself, the broadcast band
++	// keeps its own receiver, the narrow FM band only has FM, and a bench transmit band is not for receiving
++	return CONFIG_VFO_FM && radio_am_capable() && !radio_am_band(hz) && !radio_bcast_band(hz) &&
++	       board_in_band(hz, false) && !board_nfm_rx_only(hz) && !board_manual_fm_tx_only(hz) &&
++	       board.radio->rx_am_vfo_ok != NULL && board.radio->rx_am_vfo_ok(hz);
+ }
+ 
+ bool radio_am_channel(const channel_t *ch)
+diff --git a/core/radio/radio_am.h b/core/radio/radio_am.h
+index d350662..e779438 100644
+--- a/core/radio/radio_am.h
++++ b/core/radio/radio_am.h
+@@ -24,7 +24,8 @@
+ bool radio_am_band(uint32_t hz);
+ // This radio receives AM (CAP_AM_RX and board.radio->rx_am)
+ bool radio_am_capable(void);
+-// The board offers manual VFO AM at hz. Air band AM stays automatic.
++// Manual VFO AM is offered at hz: a frequency the receiver tunes (the RX table, not only the transmit bands) and the
++// board's rx_am_vfo_ok agrees. Air band AM stays automatic, and the broadcast band keeps its receiver.
+ bool radio_am_vfo_allowed(uint32_t hz);
+ // The channel (or the VFO's settings) is received in AM here: a channel of the AM kind (CODEPLUG_KIND_AM) wherever it
+ // is tuned, or an FM channel in the air band, on a radio that can
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index e174d33..8f8636f 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -213,6 +213,12 @@ static void step_update(radio_sm_t *sm)
+ #if CONFIG_BCAST_FM
+ 	if (sm->view.bcast)
+ 		hz = radio_bcast_step_hz(sm->set.bcast_step);
++#endif
++#if CONFIG_AM_RX
++	// The 8.33 kHz grid, chosen in Settings, only for the automatic step in the air band (radio_am_step keeps it exact)
++	if (sm->vfo_step_set == 0 && sm->view.am && sm->set.airband_step == RADIO_AIRBAND_STEP_833 &&
++	    radio_am_band(sm->view.ch.rx_hz))
++		hz = RADIO_AM_STEP_833;
+ #endif
+ 	sm->view.vfo_step_hz = hz;
+ 	sm->view.vfo_step_auto = sm->vfo_step_set == 0;
+@@ -9188,6 +9194,9 @@ static void clamp_settings(radio_settings_t *s)
+ 	if (s->bcast_step > RADIO_BCAST_STEP_100) {
+ 		s->bcast_step = RADIO_BCAST_STEP_200_ODD;
+ 	}
++	if (s->airband_step > RADIO_AIRBAND_STEP_833) {
++		s->airband_step = RADIO_AIRBAND_STEP_25K;
++	}
+ 	if (s->roam_rssi_dbm < -125) {
+ 		s->roam_rssi_dbm = -125;
+ 	} else if (s->roam_rssi_dbm > -60) {
+@@ -9261,6 +9270,10 @@ static void settings_to_radio(const settings_t *st, radio_settings_t *s)
+ 		s->bcast_step = (uint8_t)(st->rs_bcast_step - 1u);
+ 		clamp_settings(s);
+ 	}
++	if (st->rs_airband_step != 0) {
++		s->airband_step = (uint8_t)(st->rs_airband_step - 1u);
++		clamp_settings(s);
++	}
+ 	s->led_mode = st->rs_led_mode <= RADIO_LED_OFF ? st->rs_led_mode : RADIO_LED_NORMAL;
+ 	s->scan_lo_hz = st->rs_scan_lo_hz;
+ 	s->scan_hi_hz = st->rs_scan_hi_hz;
+@@ -9340,6 +9353,7 @@ static void radio_to_settings(const radio_settings_t *s, uint32_t now_ms)
+ 	st->rs_reply_s = s->reply_s;
+ 	st->rs_dual_delay = (uint8_t)(s->dual_delay_ms / 100u + 1u);
+ 	st->rs_bcast_step = (uint8_t)(s->bcast_step + 1u);
++	st->rs_airband_step = (uint8_t)(s->airband_step + 1u);
+ 	settings_set_tones_off(st, s->tones_off);
+ 	st->rs_stored = 1;
+ 	st->roam_rssi_dbm = s->roam_rssi_dbm;
+diff --git a/core/settings/settings.c b/core/settings/settings.c
+index fd7ba7f..1dde9d3 100644
+--- a/core/settings/settings.c
++++ b/core/settings/settings.c
+@@ -29,7 +29,7 @@ _Static_assert(SETTINGS_PAGES <= SETTINGS_PAGES_MAX, "settings_t outgrew its pag
+ _Static_assert(sizeof(settings_t) % 4 == 0, "settings_t has tail padding");
+ _Static_assert(offsetof(settings_t, dual_b) == SETTINGS_PAGE_BYTES, "page 1 starts at its first field");
+ _Static_assert(offsetof(settings_t, ref_trim_ppb) % 2 == 0, "ref_trim_ppb is aligned");
+-_Static_assert(sizeof(settings_t) == 468, "settings_t changed size: update docs/spec/settings-store.md 3 and this");
++_Static_assert(sizeof(settings_t) == 472, "settings_t changed size: update docs/spec/settings-store.md 3 and this");
+ 
+ static settings_t live;			// under the quick lock
+ static settings_t saved;		// what the newest record holds (or the defaults)
+diff --git a/core/settings/settings.h b/core/settings/settings.h
+index a15bbc2..927618a 100644
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -277,6 +277,8 @@ typedef struct {
+ 	uint8_t dstar_tx_eq;	// DSTAR_TX_EQ_*; was zero-filled reserved_fm_mdc (Normal)
+ 	uint8_t vfo_dmr_type[2];	// VFO_DMR_TYPE_*; older saves default to the legacy key type
+ 	int8_t digital_bass_db, digital_treble_db; // previously zero-filled padding
++	uint8_t rs_airband_step;	// radio_settings_t.airband_step + 1, 0 = the default (25 kHz); appended
++	uint8_t reserved_airband[3];	// keeps the record free of padding (settings-store.md 3)
+ } settings_t;
+ 
+ // Pages: settings_t is stored as records of SETTINGS_PAGE_BYTES each (settings-store.md 2.1). Only the pages its size
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 65e1668..2a20180 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -4907,6 +4907,11 @@ msgctxt "SET_LABEL_FM_BROADCAST_STEP"
+ msgid "FM broadcast step"
+ msgstr "Paso FM comercial"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_AM_AIRBAND_STEP"
++msgid "AM airband step"
++msgstr "Paso banda aérea AM"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_MIC_GAIN"
+ msgid "Mic gain"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index eb48c61..92afa66 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -4907,6 +4907,11 @@ msgctxt "SET_LABEL_FM_BROADCAST_STEP"
+ msgid "FM broadcast step"
+ msgstr "Pas FM broadcast"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_AM_AIRBAND_STEP"
++msgid "AM airband step"
++msgstr "Pas bande aéro AM"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_MIC_GAIN"
+ msgid "Mic gain"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 05f9cdf..adfa054 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -4907,6 +4907,11 @@ msgctxt "SET_LABEL_FM_BROADCAST_STEP"
+ msgid "FM broadcast step"
+ msgstr "Passo FM broadc."
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_AM_AIRBAND_STEP"
++msgid "AM airband step"
++msgstr "Passo banda aereo AM"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_MIC_GAIN"
+ msgid "Mic gain"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 49f2aed..f1c02b6 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -4909,6 +4909,11 @@ msgctxt "SET_LABEL_FM_BROADCAST_STEP"
+ msgid "FM broadcast step"
+ msgstr "调频广播步进"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_AM_AIRBAND_STEP"
++msgid "AM airband step"
++msgstr "AM航空频段步进"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_MIC_GAIN"
+ msgid "Mic gain"
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index e717187..9f5a70f 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9228,6 +9228,10 @@ static const tr_id_t n_step[] = { TRN(VALUE_AUTO, "Auto"), TRX(VALUE_2_5_KHZ, "2
+ 	TRX(VALUE_12_5_KHZ, "12.5 kHz"), TRX(VALUE_20_KHZ, "20 kHz"), TRX(VALUE_25_KHZ, "25 kHz"),
+ 	TRX(VALUE_50_KHZ, "50 kHz"), TRX(VALUE_100_KHZ, "100 kHz") };
+ #endif
++#if CONFIG_VFO && CONFIG_AM_RX
++static const int16_t v_airband_step[] = { 2500, 833 };	// 10 Hz units, as the VFO step
++static const tr_id_t n_airband_step[] = { TRX(VALUE_25_KHZ, "25 kHz"), TRX(VALUE_8_33_KHZ, "8.33 kHz") };
++#endif
+ #if CONFIG_VFO && CONFIG_BCAST_FM
+ static const int16_t v_bcast_step[] = { 200, 100 };	// kHz
+ static const tr_id_t n_bcast_step[] = { TRX(VALUE_200_KHZ, "200 kHz"), TRX(VALUE_100_KHZ, "100 kHz") };
+@@ -9414,6 +9418,10 @@ static const set_item_t s_talk[] = {
+ #if CONFIG_VFO && CONFIG_BCAST_FM
+ 	LIST(TRN(SET_LABEL_FM_BROADCAST_STEP, "FM broadcast step"), "VFO tuning radio station 200 kHz odd",
+ 		UI_SET_BCAST_STEP, v_bcast_step, n_bcast_step),
++#endif
++#if CONFIG_VFO && CONFIG_AM_RX
++	LIST(TRN(SET_LABEL_AM_AIRBAND_STEP, "AM airband step"), "VFO tuning air band aviation spacing 25 8.33 kHz",
++		UI_SET_AIRBAND_STEP, v_airband_step, n_airband_step),
+ #endif
+ 	NUMBER(TRN(SET_LABEL_MIC_GAIN, "Mic gain"), NULL, UI_SET_MIC_GAIN, 0, 10, 1, NULL),
+ 	TOGGLE(TRN(SET_LABEL_MIC_AGC, "Mic AGC"), "automatic gain level", UI_SET_MIC_AGC),
+@@ -9695,6 +9703,10 @@ static bool set_hidden(const set_item_t *s)
+ 		return !(feats() & UI_FEAT_VOLUME_KNOB);	// only where the MCU reads the knob
+ 	if (s->type != ST_ACTION && s->id == UI_SET_BCAST_STEP)
+ 		return !(feats() & UI_FEAT_BCAST);
++#if CONFIG_AM_RX
++	if (s->type != ST_ACTION && s->id == UI_SET_AIRBAND_STEP)
++		return !radio_am_capable();	// a radio that receives AM
++#endif
+ #if CONFIG_RX_EXT
+ 	if (s->type != ST_ACTION && s->id == UI_SET_RX_EXT)
+ 		return board.rx_ext_count == 0;	// a board with no measured range past its bands
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index b533699..86047dc 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -516,6 +516,9 @@ typedef enum {
+ 	UI_SET_DIGITAL_BASS, UI_SET_DIGITAL_TREBLE,
+ 	UI_SET_DSTAR_TX_EQ,
+ 	UI_SET_POS_YSF_CALLS,
++	// The VFO's automatic step in the AM air band (Settings > Talk, CONFIG_AM_RX; radio_settings_t.airband_step), in 10 Hz
++	// units like the VFO step: 2500 (25 kHz) or 833 (the 8.33 kHz grid)
++	UI_SET_AIRBAND_STEP,
+ 	UI_SET_COUNT
+ } ui_setting_t;
+ 
+diff --git a/core/ui/ui_svc_radio.c b/core/ui/ui_svc_radio.c
+index c1deea5..e2a5257 100644
+--- a/core/ui/ui_svc_radio.c
++++ b/core/ui/ui_svc_radio.c
+@@ -709,6 +709,11 @@ void ui_svc_apply(uint8_t id, int32_t value)
+ 	case UI_SET_SCAN_DELAY_MS:
+ 		rs.scan_delay_ms = v16;
+ 		break;
++#if CONFIG_AM_RX
++	case UI_SET_AIRBAND_STEP:
++		rs.airband_step = value == 833 ? RADIO_AIRBAND_STEP_833 : RADIO_AIRBAND_STEP_25K;
++		break;
++#endif
+ 	case UI_SET_VFO_STEP:		// 10 Hz units; 833 is the exact 8.33 kHz grid
+ 		radio_req_vfo_step_size(value == 833 ? 8333u : value > 0 && value <= 100000 ? (uint32_t)value * 10u : 0u);
+ 		return;
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 0ad613c..7ffa7d1 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -390,6 +390,11 @@ int32_t ui_svc_setting_get(uint8_t id)
+ 	case UI_SET_SCAN_DELAY_MS:
+ 		radio_get_settings(&rs);
+ 		return rs.scan_delay_ms;
++#if CONFIG_AM_RX
++	case UI_SET_AIRBAND_STEP:
++		radio_get_settings(&rs);
++		return rs.airband_step == RADIO_AIRBAND_STEP_833 ? 833 : 2500;
++#endif
+ 	case UI_SET_DMR_ROGER:
+ 		radio_get_settings(&rs);
+ 		return rs.dmr_roger;
+@@ -536,6 +541,9 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ 	case UI_SET_ZONE_SCAN_DWELL:
+ 	case UI_SET_SCAN_DELAY_MS:
+ 	case UI_SET_DMR_ROGER:
++#if CONFIG_AM_RX
++	case UI_SET_AIRBAND_STEP:
++#endif
+ #if CONFIG_SFR
+ 	case UI_SET_SFR_RX:
+ #endif
+diff --git a/docs/spec/airband-and-broadcast.md b/docs/spec/airband-and-broadcast.md
+index e0ae320..de15edb 100644
+--- a/docs/spec/airband-and-broadcast.md
++++ b/docs/spec/airband-and-broadcast.md
+@@ -59,7 +59,8 @@ radio uses, and the Problems list warns about a DMR channel there or a TX freque
+ | Transmit | refused with `TXDENY_AM` whenever `view.am`, and for any TX frequency in the air band on an AM radio (split channels, DMR channels, the VFO, the data service, the hotspot's frequencies) |
+ | Squelch | in AM the board's `status()` gives `noise` on the FM noise scale (larger = weaker) from the reading that tells a carrier from an empty channel in AM, so the levels and hysteresis are the FM ones (3.3). `view.noise` holds that value in AM. Scan uses the same value |
+ | Sub-audio | ignored in AM (`tone_needed()` is false, the tone counts as heard) |
+-| Steps | `radio_req_vfo_step_size()` (RREQ_VFO_STEP_SIZE, stored in `settings_t.vfo_step_hz`; 0 is auto, the default: 25 kHz at width 25K or in AM, else `RADIO_VFO_STEP_HZ`, recomputed on every view change, with `view.vfo_step_auto` set; Settings › Talk › VFO step); 8333 means the exact 8.33 kHz grid (n x 25/3 kHz, `radio_am_step()` snaps and steps without drift); 25 kHz is a plain step |
++| Steps | `radio_req_vfo_step_size()` (RREQ_VFO_STEP_SIZE, stored in `settings_t.vfo_step_hz`; 0 is auto, the default: 25 kHz at width 25K or in AM, else `RADIO_VFO_STEP_HZ`, recomputed on every view change, with `view.vfo_step_auto` set; Settings › Talk › VFO step); 8333 means the exact 8.33 kHz grid (n x 25/3 kHz, `radio_am_step()` snaps and steps without drift); 25 kHz is a plain step; in the air band the automatic step is 25 kHz or, by Settings › Talk & listen › AM airband step (`radio_settings_t.airband_step`, `settings_t.rs_airband_step`, [settings-store.md](settings-store.md) 3), the 8.33 kHz grid. That setting applies only to the automatic step in 108-137 MHz: every other band, and a fixed VFO step, are unchanged |
++| Manual VFO AM | The VFO's mode tile offers AM RX on any frequency the receiver tunes, as an AM memory channel does (`radio_am_vfo_allowed`): the RX table, so also the RX-only bands past the transmit bands, then `rx_am_vfo_ok` for the RF revision's own limit. Not in the air band (already AM), the broadcast range (its own receiver), the narrow FM RX-only band or a bench transmit band. The VFO is then receive only (`TXDENY_AM`) and its automatic step is 25 kHz. How well the AM demodulator works outside the air band is unmeasured |
+ | Band table | the board lists the air band as an RX-only band ({108000000, 136000000, false} after the VHF TX band) |
+ | Saving | the channel editor makes a copy whose RX lands in an RX-only band of the table (New from current, a typed RX) RX only, and FM in a listen band (the air band on a radio with AM receive, the broadcast receiver's range), so it saves as is; a DMR copy in a listen band is refused ("Receive only band: set FM"). In another receive-only band a DMR copy stays DMR, RX only ([ui.md](ui.md) 2.1). The codeplug stores a listen band's channel as an FM channel |
+ | Mode tile | DMR is refused: "AM only in the air band" |
+@@ -177,7 +178,7 @@ The board must also set the capability bits; without them the code does nothing
+ 
+ | Test | Covers |
+ |---|---|
+-| `tests/host/radioListenBandsTest.c` | AM and broadcast channels and VFO, TX refusal, squelch, the steps, a dead receiver |
++| `tests/host/radioListenBandsTest.c` | AM and broadcast channels and VFO (manual AM in the RX-only bands), TX refusal, squelch, the steps (the air band step setting), a dead receiver |
+ | `tests/host/fd6818Test.c` | the AF output word for AM and back to FM |
+-| `tests/host/uiFlowTest.c` | the FM broadcast step row on a radio with the receiver |
++| `tests/host/uiFlowTest.c` | the FM broadcast step row on a radio with the receiver, the AM airband step row on one that receives AM |
+ | `tests/hil/test_listen_bands.py` | the VFO at 118.0 MHz gives `am=1`; at 100.1 MHz `bcast=1` and `bcast_fault=0`. Nothing keys |
+diff --git a/docs/spec/settings-store.md b/docs/spec/settings-store.md
+index 9d1e7b8..63dd653 100644
+--- a/docs/spec/settings-store.md
++++ b/docs/spec/settings-store.md
+@@ -76,7 +76,7 @@ so with two pages a sector is erased once every 64 saves.
+ ### 2.1 Pages
+ 
+ `settings_t` is longer than one slot's payload, so it is stored as pages: page k holds bytes `236 * k` on.
+-`SETTINGS_PAGES` is the number its size needs (2 now, 468 bytes); the page field allows 16 (3776 bytes). Each page is
++`SETTINGS_PAGES` is the number its size needs (2 now, 472 bytes); the page field allows 16 (3776 bytes). Each page is
+ a record with its own length, so `settings_t` grows by appending fields, and a short page fills the fields it has.
+ 
+ | Rule | Why |
+@@ -158,6 +158,7 @@ callsign. The own DMR ID is always the codeplug's.
+ | dual watch wait | Page 1: `rs_dual_delay`, `radio_settings_t.dual_delay_ms` as n - 1 steps of 100 ms (1 = no wait, 11 = 1 s); 0 (never set, or no page 1) = the default, 1 s. Settings > Talk > Dual watch delay |
+ | zone scan speed | Page 1: `zone_scan_dwell_25ms`, the last byte reserved after `classic_style` (was `reserved_vfo`), stores `radio_settings_t.zone_scan_dwell_ms` in 25 ms units (1 = 25 ms through 20 = 500 ms). Zero in an older record selects the 25 ms default. Tools > Zone scan speed changes and saves it independently of `rs_scan_dwell_ms`; see [radio-features.md](radio-features.md) 2 |
+ | broadcast step | Page 1: `rs_bcast_step`, `radio_settings_t.bcast_step` + 1 (1 = 200 kHz on the odd tenths, 2 = 100 kHz); 0 (never set, or no page 1) = the default, 200 kHz. Settings > Talk & listen > FM broadcast step ([airband-and-broadcast.md](airband-and-broadcast.md) 4.4) |
++| AM airband step | Page 1, appended: `rs_airband_step`, `radio_settings_t.airband_step` + 1 (1 = 25 kHz, 2 = the 8.33 kHz grid); 0 (never set, or an older record) = the default, 25 kHz. Settings > Talk & listen > AM airband step ([airband-and-broadcast.md](airband-and-broadcast.md) 3). Three reserved bytes follow it |
+ | zone journal | Page 1, appended for the zone editor: `zone_jrn_kind` (0 none, 1 add, 2 delete), `zone_jrn_index` (the index added at or deleted from), `zone_jrn_count` (the stored zone count before it, 0 with only the built-in zone). Written before a zone write that moves zone indexes and cleared in the record that moves `zone_index` and `roam_zones` to match; set at power on, the change is finished from the zone list (`zone_edit_settle`, [ui.md](ui.md) 2.2). 0 (no page 1, an older record) = none |
+ | language | Page 1, after the zone journal (was reserved): `lang`, the UI's language as its two ISO 639-1 letters (`es`), English `en`; both 0 = never picked, which reads as the build's default language (`CONFIG_LANG_DEFAULT_<CODE>`, else English). A language this image wasn't built with reads as English ([ui.md](ui.md) 4) |
+ | receive past the band table | Page 1: `cp_flags` bit 1 (`SETTINGS_CP_RX_EXT`), [radio-features.md](radio-features.md) 6.2. Cleared by a factory reset. |
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+index 2367120..f0e528f 100644
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -470,8 +470,14 @@ stations and uses the squelch threshold to stop at a station.
+ 
+ In the broadcast band the knob and **Up** / **Down** step 200 kHz, landing on the odd tenths (88.1, 88.3 ... 107.9)
+ where stations are in the Americas. For 100 kHz steps set **Settings > Talk & listen > FM broadcast step** to 100 kHz.
+-Either way you can type any frequency, 90.2 for example. In the air band **Auto** steps 25 kHz; set the VFO step to
+-8.33 kHz for the narrow channels.
++Either way you can type any frequency, 90.2 for example. In the air band **Auto** steps 25 kHz. For the 8.33 kHz
++channels set **Settings > Talk & listen > AM airband step** to 8.33 kHz: only the air band uses it, so the other bands keep
++their steps. Setting the VFO step itself to 8.33 kHz does the same in every band.
++
++Outside the air band the VFO can still receive AM: in the VFO press **\***, then **4** (Mode) until it says "VFO: AM RX",
++on any frequency the receiver tunes, including the receive-only bands you turn on with **Settings > Advanced > RX past
++bands** (the 225 to 400 MHz military air band, for example). The VFO is then receive only and **Auto** steps 25 kHz. How
++well AM is received there is not measured.
+ 
+ ## Channels the radio can't use
+ 
+diff --git a/docs/user/17-settings.md b/docs/user/17-settings.md
+index 5bd53c3..2ef493f 100644
+--- a/docs/user/17-settings.md
++++ b/docs/user/17-settings.md
+@@ -84,6 +84,7 @@ Some settings are on the menu before the feature behind them exists, or don't ap
+ | TX timeout | Off, 30 s, 1, 2, 3, 5, 10 min | 3 min | Longest transmission, for channels without their own timeout in the codeplug | Works |
+ | Default squelch | 0 to 9 | 5 | The FM squelch level when a channel doesn't set one | Works |
+ | VFO step | Auto, 2.5, 5, 6.25, 8.33, 10, 12.5, 20, 25, 50, 100 kHz | Auto | The step of Up, Down and the knob in the VFO. Auto is 25 kHz at width 25K and in AM, else 12.5 kHz. Only on radios with a VFO | Works |
++| AM airband step | 25 kHz, 8.33 kHz | 25 kHz | The VFO's automatic step in the air band (108 to 137 MHz); 8.33 kHz is the exact 25/3 kHz grid. Other bands and a fixed VFO step are not affected. Only on radios that receive AM ([Air band and FM broadcast](07-channels-zones-vfo.md#air-band-and-fm-broadcast)) | Not checked on air |
+ | FM broadcast step | 200 kHz, 100 kHz | 200 kHz | The VFO step in the broadcast band. 200 kHz lands on the odd tenths (88.1, 88.3), the stations in the Americas. You can still type any frequency. Only on radios with a broadcast receiver ([Air band and FM broadcast](07-channels-zones-vfo.md#air-band-and-fm-broadcast)) | Works |
+ | Mic gain | 0 to 10 | 5 | Microphone level, 2 dB a step. 5 is the radio's normal level. Sets DMR and D-STAR transmit audio, and FM on radios that set the level in their microphone path ([Radio reference](23-radios.md)). In DMR and D-STAR, positive software gain is limited by each block's peak. On radios with software mic gain, D-STAR keeps the manual level even while DMR uses AGC | Works (DMR); D-STAR checked in simulation; FM not checked on air |
+ | Mic AGC | On, Off | Off | Evens out your level on DMR. While it is on, DMR uses the board's base level and the vocoder controls gain. Dimmed on radios whose voice codec can't do it | Needs an on-air check (DMR) |
+diff --git a/hal/hal_radio.h b/hal/hal_radio.h
+index e047cce..fce3a2d 100644
+--- a/hal/hal_radio.h
++++ b/hal/hal_radio.h
+@@ -84,7 +84,8 @@ typedef struct {
+ 	// receiver's readings tells a carrier from an empty channel in AM, with its own scale and receiver gain taken into
+ 	// account. False: out of band or the board can't. NULL = no AM on this radio
+ 	bool (*rx_am)(uint32_t hz, radio_bw_t bw);
+-	// Optional: manual VFO AM eligibility on this RF revision and frequency. Queried by the UI and radio tasks.
++	// Optional: manual VFO AM eligibility on this RF revision and frequency, on top of the core's band rule (the RX
++	// table, radio_am_vfo_allowed). Queried by the UI and radio tasks.
+ 	bool (*rx_am_vfo_ok)(uint32_t hz);
+ 	// Optional: the microphone gain of FM and DMR transmissions, db relative to the board's own levels (the Mic gain
+ 	// setting, -10..+10; core/radio/mic_gain.h). The board only stores it and applies it at the next transmission
+diff --git a/tests/host/radioListenBandsTest.c b/tests/host/radioListenBandsTest.c
+index 40eedbc..9939ef2 100644
+--- a/tests/host/radioListenBandsTest.c
++++ b/tests/host/radioListenBandsTest.c
+@@ -111,7 +111,8 @@ static bool r_rx_am(uint32_t hz, radio_bw_t bw)
+ }
+ static bool r_rx_am_vfo_ok(uint32_t hz)
+ {
+-	return !hw.am_unsupported && board_in_band(hz, true) && !board_manual_fm_tx_only(hz);
++	(void)hz;	// the bands are the core's (radio_am_vfo_allowed): where the receiver tunes
++	return !hw.am_unsupported;
+ }
+ static bool r_tx(uint32_t hz, radio_bw_t bw, uint8_t p, const subtone_t *t)
+ {
+@@ -538,6 +539,70 @@ static void test_fm_and_dmr(void)
+ 	CHECK(radio_sm_hotspot_freq_ok(438500000, 438500000));
+ }
+ 
++// Manual VFO AM wherever the receiver tunes, as an AM memory channel does, not only in the transmit bands (#346): the
++// RX-only 174-400 MHz here. Its automatic step is the 25 kHz of the UHF air band, and it never transmits. The air
++// band's own automatic step is 25 kHz or the 8.33 kHz grid by setting, in the air band only (#347)
++static void test_manual_am_rx_bands(void)
++{
++	start();
++	CHECK(sm.set.airband_step == RADIO_AIRBAND_STEP_25K);
++	const radio_req_t am = { RREQ_MODE, RADIO_MODE_FM, VFO_VARIANT_AM };
++	req(RREQ_VFO_SET, 243000000);
++	CHECK(sm.view.vfo && !sm.view.vfo_am && !sm.view.am);
++	CHECK(sm.view.vfo_step_auto && sm.view.vfo_step_hz == RADIO_VFO_STEP_HZ);
++	radio_sm_request(&sm, &am, now);
++	CHECK(sm.view.vfo_am && sm.view.am && hw.am && hw.rx_hz == 243000000 && sm.view.ch.rx_only);
++	CHECK(sm.view.vfo_step_auto && sm.view.vfo_step_hz == 25000);
++	req(RREQ_VFO_STEP, 1);
++	run(30);
++	CHECK(sm.view.ch.rx_hz == 243025000 && sm.view.vfo_am && hw.am);
++	ptt(true);
++	CHECK(sm.view.tx_deny == TXDENY_AM && hw.tx_calls == 0);
++	ptt(false);
++	req(RREQ_MODE, RADIO_MODE_FM);
++	CHECK(!sm.view.vfo_am && !sm.view.am && !hw.am && sm.view.vfo_step_hz == RADIO_VFO_STEP_HZ);
++
++	// The air band: automatic AM with the 25 kHz step, or the exact 8.33 kHz grid once chosen
++	req(RREQ_VFO_SET, 118100000);
++	CHECK(sm.view.am && sm.view.vfo_step_auto && sm.view.vfo_step_hz == 25000);
++	radio_settings_t s = sm.set;
++	s.airband_step = RADIO_AIRBAND_STEP_833;
++	radio_sm_set_settings(&sm, &s, now);
++	CHECK(sm.view.vfo_step_hz == RADIO_AM_STEP_833 && sm.view.vfo_step_auto);
++	req(RREQ_VFO_STEP, 1);
++	run(30);
++	CHECK(sm.view.ch.rx_hz == 118108333 && sm.view.ch.rx_hz == radio_am_step(118100000, 1, RADIO_AM_STEP_833));
++	req(RREQ_VFO_STEP, 1);
++	run(30);
++	CHECK(sm.view.ch.rx_hz == 118116667);	// the grid stays exact: 25000 / 3 Hz apart
++	settings_t st;
++	settings_read(&st);
++	CHECK(st.rs_airband_step == RADIO_AIRBAND_STEP_833 + 1u);
++	// Only the air band: the UHF air band in AM and the other bands keep their automatic steps
++	req(RREQ_VFO_SET, 243000000);
++	radio_sm_request(&sm, &am, now);
++	CHECK(sm.view.vfo_am && sm.view.vfo_step_hz == 25000);
++	req(RREQ_MODE, RADIO_MODE_FM);
++	req(RREQ_VFO_SET, 146520000);
++	CHECK(!sm.view.am && sm.view.vfo_step_hz == RADIO_VFO_STEP_HZ);
++	// A fixed VFO step wins over it
++	req(RREQ_VFO_SET, 118100000);
++	req(RREQ_VFO_STEP_SIZE, 12500);
++	run(30);
++	CHECK(sm.view.vfo_step_hz == 12500 && !sm.view.vfo_step_auto);
++	req(RREQ_VFO_STEP_SIZE, 0);
++	CHECK(sm.view.vfo_step_hz == RADIO_AM_STEP_833);
++	// Back to 25 kHz, and a stored value out of range reads as the default
++	s.airband_step = RADIO_AIRBAND_STEP_25K;
++	radio_sm_set_settings(&sm, &s, now);
++	CHECK(sm.view.vfo_step_hz == 25000);
++	settings_read(&st);
++	CHECK(st.rs_airband_step == RADIO_AIRBAND_STEP_25K + 1u);
++	s.airband_step = 9;
++	radio_sm_set_settings(&sm, &s, now);
++	CHECK(sm.set.airband_step == RADIO_AIRBAND_STEP_25K && sm.view.vfo_step_hz == 25000);
++}
++
+ static void test_board_refuses(void)
+ {
+ 	start();
+@@ -1233,6 +1298,7 @@ int main(void)
+ 	test_fm_and_dmr();
+ 	test_board_refuses();
+ 	test_manual_am();
++	test_manual_am_rx_bands();
+ 	test_vfo_steps();
+ 	test_bcast_channel();
+ 	test_bcast_dead();
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index ff1dd66..7ed09c3 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -3206,6 +3206,7 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ 	}
+ 	ui_svc_setting_set(UI_SET_ZONE_SCAN_DWELL, RADIO_ZONE_SCAN_DWELL_MS);
+ 	ui_svc_setting_set(UI_SET_SCAN_DELAY_MS, 2000);
++	ui_svc_setting_set(UI_SET_AIRBAND_STEP, 2500);
+ 	ui_svc_apply(UI_SET_VFO_SCAN_LOW, 0);
+ 	ui_svc_apply(UI_SET_VFO_SCAN_HIGH, 0);
+ 	ui_svc_setting_set(UI_SET_DMR_ROGER, 0);
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 67d22f5..335c08a 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -460,6 +460,10 @@ static const flow_t flows[] = {
+ 	{ "S language not in this build: dimmed", "", "ok 7 2 up ok down ok",
+ 	  "set78=0 toast=Not_in_this_build screen=language", 7, false },
+ #endif
++#if CONFIG_AM_RX && CONFIG_VFO
++	{ "S AM airband step on a radio that receives AM", "am", "ok 7 3 down down down down", "shows=AM_airband_step", 7, false },
++	{ "S AM airband step is not offered where AM is not received", "", "ok 7 3 down down down down", "hides=AM_airband_step", 7, false },
++#endif
+ #if CONFIG_BCAST_FM
+ 	{ "S FM broadcast step on a radio with the receiver", "bcast", "ok 7 3 down down down down", "shows=FM_broadcast_step",
+ 	  7, false },

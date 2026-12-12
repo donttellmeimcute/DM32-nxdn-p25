@@ -1,4 +1,4 @@
-"""Write an opt-in, measured P25 Phase 2 transmit profile for a board."""
+"""Write the measured P25 Phase 2 transmit profiles for a board."""
 
 import json
 
@@ -10,9 +10,9 @@ MAX_GAIN_Q12 = (32767 * 4096) // (3 * (2 * 2054 + 2 * 49))
 
 
 def write_profiles(tree, board, path):
-    profiles = json.loads(path.read_text())[board]
-    if not isinstance(profiles, list):
-        raise ValueError(f'expected a list of P25 Phase 2 profiles for {board}')
+    profiles = json.loads(path.read_text(encoding='utf-8'))[board]
+    if not isinstance(profiles, list) or not profiles:
+        raise ValueError(f'expected at least one measured P25 Phase 2 profile for {board}')
 
     lines = ['static const p2_tx_profile p2_profiles[] = {']
     for index, profile in enumerate(profiles):

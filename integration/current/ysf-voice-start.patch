@@ -1,0 +1,58 @@
+diff --git a/boards/dm32/board.mk b/boards/dm32/board.mk
+--- a/boards/dm32/board.mk
++++ b/boards/dm32/board.mk
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: MIT
+ # Copyright (c) 2026 The RadioFoundry Authors
++# Copyright (c) 2026 lyra XE1POC (changes)
+ # Baofeng DM-32UV: HR_C7000 SoC (C-SKY CK803S + DMR modem) + FD6818 + ST7789 240x320 on i8080
+ PLATFORM   := hrc7000
+ # Behind the Baofeng bootloader (hardware-dm32.md 2)
+@@ -17,4 +18,7 @@
+ # Call history, WIRES-X and UI zone scratch share the SRAM above the codec tables with voice replay.
+ MCU_DEFS += -DUI_RECENT_SECTION='".ui_recent"' -DYSF_WX_SECTION='".ysf_wiresx"' -DUI_ZONE_WORK_SECTION='".ui_zone_work"'
+ 
++# YSF voice trial (#376). Three fewer 30 ms slots, same sync position within the slot.
++MCU_DEFS += -DYSF_VOICE_PREAMBLE_MS=110u
++
+ CONFIG_SPLASH_IMAGE ?= y
+diff --git a/core/radio/radio_ysf.c b/core/radio/radio_ysf.c
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -804,6 +804,11 @@
+ 	return ysf_engine_tx_prepare_station(eng, record);
+ }
+ 
++// A board can shorten voice acquisition without changing the provider's RF lead or WIRES-X data.
++#ifndef YSF_VOICE_PREAMBLE_MS
++#define YSF_VOICE_PREAMBLE_MS 200u
++#endif
++
+ static bool ysf_tx_prepare(void)
+ {
+ 	if (eng == NULL)
+@@ -824,7 +829,7 @@
+ 		voice_poll();
+ 	if (__atomic_load_n(&voice_path, __ATOMIC_ACQUIRE) != configured_path())
+ 		return false;
+-	air_session_tx_preamble(&eng->session, 0x77, 200);
++	air_session_tx_preamble(&eng->session, 0x77, YSF_VOICE_PREAMBLE_MS);
+ 	if (!prepare_voice())
+ 		return false;
+ 	if (ambe_mode()) {
+diff --git a/docs/spec/ysf.md b/docs/spec/ysf.md
+--- a/docs/spec/ysf.md
++++ b/docs/spec/ysf.md
+@@ -143,6 +143,12 @@
+ tolerating up to 2 symbol errors) plus `ysf_rx`, which decodes the FICH and
+ DCH and hands the voice blocks to the engine. Only communication frames
+ carry voice; a header or terminator holds DCHs where the voice would be.
++
++Voice PTT queues alternating outer symbols (0x77) before the first header.
++The default is 200 ms. A board may set `YSF_VOICE_PREAMBLE_MS` to account
++for its own RF startup. The provider's idle slots precede this interval.
++WIRES-X data keeps its separate 200 ms lead. Each frame still begins with
++the same 20-symbol sync and 100-symbol FICH.
+ 
+ Transmit: the sequence builder (`ysf_tx_frame_build`) makes one frame at a
+ time — header, then communication frames FN 0..7 repeating while PTT is

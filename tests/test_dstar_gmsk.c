@@ -15,9 +15,17 @@ static const dstar_header_t header = {
 static const uint8_t voice[DSTAR_VOICE_BYTES] = {0x9e, 0x8d, 0x32, 0x88, 0x26, 0x1a, 0x3f, 0x61, 0xe8};
 static const uint8_t slow[DSTAR_SLOW_DATA_BYTES] = {0x66, 0x66, 0x66};
 
-static const double gauss[] = {
+static const double gauss_bt50[] = {
 	0.15054851, 0.14020298, 0.11323992, 0.07932379, 0.04819132, 0.02539194,
 	0.01160338, 0.00459869, 0.00158069, 0.00047122, 0.00012183,
+};
+
+// BT 0.45 impulse response at ten samples per symbol, normalized over both sides.
+static const double gauss_bt45[] = {
+	0.1354845326, 0.1278925201, 0.1075750182, 0.0806284975, 0.0538488659, 0.0320461168,
+	0.0169935892, 0.0080298175, 0.0033809371, 0.0012684676, 0.0004240651, 0.0001263271,
+	0.0000335329, 0.0000079315, 0.0000016717, 0.0000003140, 0.0000000525, 0.0000000078,
+	0.0000000010, 0.0000000001, 0.0000000000,
 };
 
 struct receive {
@@ -75,7 +83,7 @@ static double lowpass(struct lowpass *f, double x)
 	return y;
 }
 
-static void test_discriminator(unsigned phase, int polarity)
+static void test_discriminator(const double *gauss, int taps, unsigned phase, int polarity)
 {
 	enum { BEFORE = 216, AFTER = 480, N = BEFORE + DSTAR_OPEN_BITS + VOICE_FRAMES * DSTAR_FRAME_BITS + DSTAR_END_BITS + AFTER };
 	static int8_t bits[N];
@@ -102,10 +110,10 @@ static void test_discriminator(unsigned phase, int polarity)
 	unsigned used = 0;
 	uint32_t at_us = 100000;
 	uint32_t noise = 1;
-	// BT=0.5 Gaussian filtering of the NRZ bits at 48 kHz, sampled by the discriminator at 8 kHz.
-	for (int at = (int)phase + SAMPLES_PER_BIT; at < (N - 1) * SAMPLES_PER_BIT; at += RX_DECIMATION) {
+	// Gaussian filtering at 48 kHz, then sample the discriminator at 8 kHz.
+	for (int at = (int)phase + taps - 1; at < N * SAMPLES_PER_BIT - taps + 1; at += RX_DECIMATION) {
 		double x = gauss[0] * bits[at / SAMPLES_PER_BIT];
-		for (unsigned i = 1; i < sizeof gauss / sizeof *gauss; i++)
+		for (int i = 1; i < taps; i++)
 			x += gauss[i] * (bits[(at - (int)i) / SAMPLES_PER_BIT] + bits[(at + (int)i) / SAMPLES_PER_BIT]);
 		noise = noise * 1664525u + 1013904223u;
 		int jitter = (int)(noise >> 24) - 128;
@@ -125,8 +133,10 @@ static void test_discriminator(unsigned phase, int polarity)
 int main(void)
 {
 	for (unsigned phase = 0; phase < RX_DECIMATION; phase++) {
-		test_discriminator(phase, 1);
-		test_discriminator(phase, -1);
+		for (int polarity = -1; polarity <= 1; polarity += 2) {
+			test_discriminator(gauss_bt45, sizeof gauss_bt45 / sizeof *gauss_bt45, phase, polarity);
+			test_discriminator(gauss_bt50, sizeof gauss_bt50 / sizeof *gauss_bt50, phase, polarity);
+		}
 	}
 	puts("D-STAR GMSK discriminator acquisition passed");
 	return 0;

@@ -1,0 +1,343 @@
+diff --git a/core/nxdn/nxdn.h b/core/nxdn/nxdn.h
+index a226156..a616a90 100644
+--- a/core/nxdn/nxdn.h
++++ b/core/nxdn/nxdn.h
+@@ -39,6 +39,8 @@
+ #define NXDN_RF_RTCH		1
+ #define NXDN_RF_RDCH		2
+ #define NXDN_RF_RTCH_C		3
++// NXDN TS 2-B section 5.1.1, outbound Type D voice only (EF before dibit mapping).
++#define NXDN_RTCH2_VOICE	0x77
+ // Functional channel type (USC) on an RDCH or RTCH
+ #define NXDN_USC_SACCH_NS	0		// SACCH, non-superframe (a call's first and last frames)
+ #define NXDN_USC_UDCH		1
+@@ -129,6 +131,7 @@ void nxdn_frame_begin(uint8_t *frame, uint8_t lich);
+ int nxdn_lich_get(const uint8_t *hard, const int8_t *soft);
+ void nxdn_sacch_put(uint8_t *frame, const uint8_t in[NXDN_SACCH_BYTES]);
+ // Corrected bits (0..), or -1 when the CRC fails
++int nxdn_scch_get(const uint8_t *hard, const int8_t *soft, nxdn_fec_work_t *w, uint8_t out[4]);
+ int nxdn_sacch_get(const uint8_t *hard, const int8_t *soft, nxdn_fec_work_t *w, uint8_t out[NXDN_SACCH_BYTES]);
+ // half: 0 = VCH 1-2, 1 = VCH 3-4
+ void nxdn_facch1_put(uint8_t *frame, uint8_t half, const uint8_t in[NXDN_FACCH1_BYTES]);
+@@ -180,6 +183,7 @@ typedef struct {
+ 	void (*lost)(void *ctx);
+ 	void *ctx;
+ 	// The frame in hand, from its head
++	bool type_d;			// passive NXDN48 Digital Monitor only
+ 	int16_t cur_lich;
+ 	int8_t cur_errs;
+ 	uint8_t cur_sacch[NXDN_SACCH_BYTES];
+@@ -233,6 +237,9 @@ typedef struct {
+ 	void *ctx;
+ 	bool active;
+ 	nxdn_call_t call;
++	bool type_d;
++	uint8_t info_next, area, home, cipher;
++	uint16_t destination, source;
+ 	// The superframe's SACCH message as it comes in, one part a frame
+ 	uint8_t sf[NXDN_SACCH_MSG_BYTES];
+ 	uint8_t sf_parts;		// bit k: part k is in
+diff --git a/core/nxdn/nxdn_call.c b/core/nxdn/nxdn_call.c
+index f35fa52..fac4440 100644
+--- a/core/nxdn/nxdn_call.c
++++ b/core/nxdn/nxdn_call.c
+@@ -32,7 +32,7 @@ static void call_start(nxdn_call_rx_t *c, const nxdn_rx_frame_t *f, bool late)
+ {
+ 	memset(&c->call, 0, sizeof c->call);
+ 	c->call.late = late;
+-	c->call.ran = f->sacch_errs >= 0 ? NXDN_SR_RAN(f->sacch[0]) : c->rx.ran;
++	c->call.ran = f->lich == NXDN_RTCH2_VOICE ? NXDN_RAN_ANY : f->sacch_errs >= 0 ? NXDN_SR_RAN(f->sacch[0]) : c->rx.ran;
+ 	c->call.rssi_dbm = f->rssi_dbm;
+ 	c->active = true;
+ #if CONFIG_NXDN_SCRAMBLER
+@@ -52,6 +52,8 @@ static void call_end(nxdn_call_rx_t *c)
+ {
+ 	c->sf_parts = 0;
+ 	c->sf_next = -1;
++	c->type_d = false;
++	c->info_next = 0;
+ 	if (!c->active)
+ 		return;
+ 	c->active = false;
+@@ -183,6 +185,80 @@ static void sf_part(nxdn_call_rx_t *c, const nxdn_rx_frame_t *f)
+ 	}
+ }
+ 
++// Passive Type D. Never interpret repeater fields as a conventional RAN.
++// Require a contiguous outbound INFO1/2/3/4 set, including matching home and
++// destination, before playing a call. No frequency following or uplink.
++static void type_d_frame(nxdn_call_rx_t *c, const nxdn_rx_frame_t *f, uint8_t part)
++{
++	const uint8_t *p = f->sacch;
++	uint8_t area = (p[0] >> 5) & 1u, home = p[1] >> 3;
++	uint16_t id = (uint16_t)((p[1] & 7u) << 8 | p[2]);
++	uint16_t dst = (uint16_t)(id << 1 | (p[3] >> 7));
++	if (!c->type_d)
++		call_end(c);
++	c->type_d = true;
++	if (f->sacch_errs < 0 || (f->flags & AIR_FRAME_NO_SYNC) || part != c->info_next ||
++	    (part && area != c->area) || (part >= 2 && home != c->home) ||
++	    (part == 3 && ((p[0] & 31u) == 31u || dst != c->destination))) {
++		call_end(c);
++		return;
++	}
++	c->stats.fec_bits += (uint32_t)f->sacch_errs;
++	c->info_next = (uint8_t)((part + 1u) & 3u);
++	switch (part) {
++	case 0:
++		c->area = area;
++		c->cipher = p[2];
++		if ((p[1] & 7u) != 0 || (c->active && (c->call.vcall.cipher != (p[2] >> 6) ||
++		    c->call.vcall.key_id != (p[2] & 63u)))) {
++			call_end(c);
++			return;
++		}
++		break;
++	case 1:
++		c->home = home;
++		c->destination = dst;
++		if (!id || (c->active && (c->call.vcall.dst != id ||
++		    (c->call.vcall.call_type == NXDN_CALL_INDIVIDUAL) != ((dst & 1u) != 0)))) {
++			call_end(c);
++			return;
++		}
++		break;
++	case 2:
++		c->source = id;
++		if (!id || (c->active && c->call.vcall.src != id)) {
++			call_end(c);
++			return;
++		}
++		break;
++	case 3:
++		if (!c->active) {
++			call_start(c, f, true);
++			c->call.vcall = (nxdn_vcall_t){ .msg = NXDN_MSG_VCALL, .src = c->source, .dst = id,
++				.call_type = (dst & 1u) ? NXDN_CALL_INDIVIDUAL : NXDN_CALL_GROUP,
++				.voice_opt = NXDN_VOICE_4800_EHR, .cipher = c->cipher >> 6, .key_id = c->cipher & 63u };
++			c->call.have_vcall = true;
++			if (c->sink->update)
++				c->sink->update(&c->call, c->ctx);
++		}
++		break;
++	}
++	if (!c->active || !playable(c))
++		return;
++	for (uint8_t n = 0; n < NXDN_VOICE_FRAMES; n++) {
++		uint8_t ehr[NXDN_EHR_BYTES];
++		nxdn_vch_get(f->hard, n, ehr);
++#if CONFIG_NXDN_SCRAMBLER
++		if (c->call.vcall.cipher == NXDN_CIPHER_SCRAMBLE &&
++		    !nxdn_scramble_vch(c->scramble_key, part, n, ehr))
++			continue;
++#endif
++		c->stats.voice++;
++		if (c->sink->voice)
++			c->sink->voice(ehr, c->ctx);
++	}
++}
++
+ static void on_frame(const nxdn_rx_frame_t *f, void *ctx)
+ {
+ 	nxdn_call_rx_t *c = ctx;
+@@ -194,6 +270,12 @@ static void on_frame(const nxdn_rx_frame_t *f, void *ctx)
+ 	uint8_t part = NXDN_SR_PART(f->sacch[0]);
+ 
+ 	c->stats.frames++;
++	if (f->lich == NXDN_RTCH2_VOICE) {
++		type_d_frame(c, f, part);
++		return;
++	}
++	if (c->type_d)
++		call_end(c);
+ 	if (f->lich < 0)
+ 		c->stats.lich_fail++;
+ 	if (f->rssi_dbm)
+diff --git a/core/nxdn/nxdn_engine.c b/core/nxdn/nxdn_engine.c
+index cafe724..394935d 100644
+--- a/core/nxdn/nxdn_engine.c
++++ b/core/nxdn/nxdn_engine.c
+@@ -304,6 +304,7 @@ bool nxdn_engine_begin(nxdn_engine_t *e, const hal_air_t *air, const nxdn_engine
+ 	}
+ 	e->mode = nxdn_engine_mode(cfg->rate9600);
+ 	nxdn_call_rx_init(&e->rx, cfg->rx_ran, &sink, e);
++	e->rx.rx.type_d = cfg->type_d && !cfg->rate9600 && !cfg->trunk;
+ 	e->rx.rx.cac = hooks->rx_cac;
+ 	e->rx.rx.cac_ctx = ctx;
+ #if CONFIG_AIR_AES
+@@ -330,6 +331,7 @@ void nxdn_engine_set(nxdn_engine_t *e, const nxdn_engine_cfg_t *cfg)
+ 	fix_dst(&e->cfg);
+ 	e->cfg.rate9600 = rate;		// the mode is the session's: a new rate is a new session
+ 	e->rx.rx.ran = cfg->rx_ran;
++	e->rx.rx.type_d = cfg->type_d && !rate && !cfg->trunk && !cfg->dpmr_rx;
+ #if CONFIG_AIR_AES
+ 	nxdn_call_rx_set_key(&e->rx, cfg->aes_key, cfg->aes_kid);
+ #endif
+diff --git a/core/nxdn/nxdn_engine.h b/core/nxdn/nxdn_engine.h
+index deec92c..4e3d70a 100644
+--- a/core/nxdn/nxdn_engine.h
++++ b/core/nxdn/nxdn_engine.h
+@@ -37,6 +37,7 @@ typedef struct {
+ } nxdn_engine_hooks_t;
+ 
+ typedef struct {
++	bool type_d;			// monitor outbound RTCH2 on the selected frequency
+ 	bool dpmr_rx;		// standard dPMR conventional voice on a dedicated receive-only memory
+ 	bool rate9600;		// 9600 bit/s, 12.5 kHz (EHR voice); else 4800 bit/s, 6.25 kHz
+ 	uint8_t rx_ran;		// NXDN_RAN_ANY: every system's calls
+diff --git a/core/nxdn/nxdn_frame.c b/core/nxdn/nxdn_frame.c
+index 4dda5f9..058b08c 100644
+--- a/core/nxdn/nxdn_frame.c
++++ b/core/nxdn/nxdn_frame.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // The NXDN frame's channels (nxdn.h): scrambling, the LICH, SACCH and FACCH1 with their CRC, convolutional code,
+ // puncturing and interleaving, the VCH, and the VCALL and TX_REL messages. Section numbers are NXDN TS 1-A's.
+ #include "nxdn.h"
+@@ -178,6 +179,14 @@ void nxdn_sacch_put(uint8_t *frame, const uint8_t in[NXDN_SACCH_BYTES])
+ 	chan_put(&sacch, frame, sacch.sym0, in);
+ }
+ 
++// SCCH has the same puncturing and interleaver as SACCH, with 25 information
++// bits and CRC-7 (x^7 + x^3 + 1). See NXDN TS 2-B 5.1.2, outbound INFO1-4.
++int nxdn_scch_get(const uint8_t *hard, const int8_t *soft, nxdn_fec_work_t *w, uint8_t out[4])
++{
++	static const chan_t scch = { 25, 7, 0x09, 6, 0x36, 12, NXDN_SACCH_SYM, 60 };
++	return chan_get(&scch, hard, soft, scch.sym0, w, out);
++}
++
+ int nxdn_sacch_get(const uint8_t *hard, const int8_t *soft, nxdn_fec_work_t *w, uint8_t out[NXDN_SACCH_BYTES])
+ {
+ 	return chan_get(&sacch, hard, soft, sacch.sym0, w, out);
+diff --git a/core/nxdn/nxdn_rx.c b/core/nxdn/nxdn_rx.c
+index 3db3614..16b7bb6 100644
+--- a/core/nxdn/nxdn_rx.c
++++ b/core/nxdn/nxdn_rx.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // NXDN receive (nxdn.h): the framer's tables for the mode and its hooks. The FSW is ten symbols, so it also turns
+ // up in payload and noise: the head hook takes a frame only when the LICH behind it reads as a conventional
+ // channel's (parity, RF channel type, all outer symbols) and drops frames of another RAN (a SACCH whose CRC holds).
+@@ -32,7 +33,8 @@ static bool lich_ok(const nxdn_rx_t *rx, const air_frame_t *f, int lich)
+ {
+ 	uint8_t inner = 0;
+ 
+-	if (!(rx->cac && cac_lich(lich)) &&
++	bool type_d = rx->type_d && rx->ran == NXDN_RAN_ANY && !rx->cac && lich == NXDN_RTCH2_VOICE;
++	if (!type_d && !(rx->cac && cac_lich(lich)) &&
+ 	    (lich < 0 || (NXDN_LICH_RF(lich) != NXDN_RF_RDCH && NXDN_LICH_RF(lich) != NXDN_RF_RTCH) ||
+ 	     NXDN_LICH_USC(lich) == NXDN_USC_UDCH))
+ 		return false;
+@@ -54,12 +56,20 @@ static uint16_t rx_head(const air_frame_t *f, void *ctx)
+ 	int lich = nxdn_lich_get(f->hard, f->soft);
+ 	bool ok = lich_ok(rx, f, lich);
+ 
++	if (ok && lich == NXDN_RTCH2_VOICE) {
++		rx->cur_errs = (int8_t)nxdn_scch_get(f->hard, f->soft, &rx->work, rx->cur_sacch);
++		rx->cur_lich = (int16_t)lich;
++		rx->coasted = 0;
++		return NXDN_FRAME_SYMS;
++	}
+ 	if (ok && cac_lich(lich)) {
+ 		rx->cur_lich = (int16_t)lich;	// the CAC is read whole in rx_frame
+ 		rx->coasted = 0;
+ 		return NXDN_FRAME_SYMS;
+ 	}
+ 	// A frame whose LICH is lost in a fade, in a call's superframes: its voice is still worth trying
++	if (!ok && (rx->last_lich == NXDN_RTCH2_VOICE || (lich >= 0 && NXDN_LICH_RF(lich) == NXDN_RF_RTCH_C)))
++		return 0;
+ 	if (!ok && !(superframe(rx->last_lich) && rx->coasted < COAST_FRAMES))
+ 		return 0;
+ 	rx->cur_errs = (int8_t)nxdn_sacch_get(f->hard, f->soft, &rx->work, rx->cur_sacch);
+diff --git a/core/radio/radio_nxdn.c b/core/radio/radio_nxdn.c
+index b86bd14..896de05 100644
+--- a/core/radio/radio_nxdn.c
++++ b/core/radio/radio_nxdn.c
+@@ -300,6 +300,7 @@ static bool trunk_cfg(const channel_t *ch, uint16_t number, nxdn_trunk_cfg_t *t)
+ static void params(const channel_t *ch, uint16_t number, nxdn_engine_cfg_t *c)
+ {
+ 	params_channel(ch, number, c);
++	c->type_d = monitor && !trunked && !c->rate9600 && !c->dpmr_rx;
+ 	if (trunked) {
+ 		c->rx_gid = 0;		// on a voice channel the follower chose: every call there plays
+ 		c->trunk = true;	// and what we send there is RTCH
+diff --git a/tests/host/nxdnTest.c b/tests/host/nxdnTest.c
+index 7a38136..bca23bc 100644
+--- a/tests/host/nxdnTest.c
++++ b/tests/host/nxdnTest.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // NXDN frames and calls (core/nxdn): the scrambler against its register, the sync patterns against the standard's
+ // symbol lists, the LICH, SACCH and FACCH1 codecs (round trips, corrected errors, CRC), the VCH's place and the
+ // standard's FEC vectors for it, the VCALL and TX_REL messages, and whole calls built by the transmit side through
+@@ -280,6 +281,7 @@ static void noise_syms(uint16_t n)
+ }
+ 
+ // tx_air[from..] into a receiver in 48-symbol chunks; the call layer's stats back
++static bool monitor_type_d;
+ static nxdn_call_stats_t receive(const air_mode_t *mode, uint8_t ran, uint32_t from, bool soft)
+ {
+ 	static uint8_t fbuf[NXDN_FRAME_BYTES];
+@@ -289,6 +291,7 @@ static nxdn_call_stats_t receive(const air_mode_t *mode, uint8_t ran, uint32_t f
+ 
+ 	memset(&got, 0, sizeof got);
+ 	nxdn_call_rx_init(&c, ran, &sink, NULL);
++	c.rx.type_d = monitor_type_d;
+ 	air_framer_init(&fr, mode, &c.rx, fbuf, fsoft, NXDN_FRAME_SYMS);
+ 	for (uint32_t at = from; at < tx_n; at += 48) {
+ 		uint8_t hard[12] = { 0 };
+@@ -313,6 +316,40 @@ static bool voice_in_order(uint16_t first, uint16_t n)
+ 	return true;
+ }
+ 
++// NXDN TS 2-B 5.1.2 outbound INFO1 and generated SCCH for home 1, TG 102, ID 17.
++// The constants are already scrambled on-air bits, independent of the decoder.
++static void testTypeD(void)
++{
++	static const uint64_t scch[] = { 0xaee2626d02544d9ULL, 0xc78df772b142a04ULL,
++					 0x132962255aef092ULL, 0x438ee7b2a0caa25ULL };
++	for (int test = 0; test < 7; test++) {
++		tx_n = 0;
++		for (unsigned i = 0; i < 8; i++) {
++			uint8_t frame[NXDN_FRAME_BYTES] = { 0 }, ehr[NXDN_EHR_BYTES] = { 0 };
++			unsigned part = i & 3u;
++			nxdn_frame_begin(frame, test == 5 ? 0x69 : NXDN_RTCH2_VOICE);
++			uint64_t word = scch[part];
++			if (test == 2 && part == 2) word = 0;
++			if (test == 3 && part == 3) word = 0x4b8ed73aa3dae05ULL;
++			if (test == 4 && part == 0) word = 0xbea262f9445d01eULL;
++			for (unsigned k = 0; k < 30; k++)
++				air_sym_put(frame, NXDN_SACCH_SYM + k, (uint8_t)((word >> (58 - 2 * k)) & 3));
++			for (unsigned n = 0; n < 4; n++) nxdn_vch_put(frame, n, ehr);
++			for (unsigned k = 0; k < NXDN_FRAME_SYMS; k++) tx_air[tx_n++] = air_sym_get(frame, k);
++		}
++		monitor_type_d = test != 1;
++		receive(&nxdn_air_mode, test == 6 ? 1 : NXDN_RAN_ANY, 0, true);
++		if (test == 0) {
++			CHECK(got.voice >= 4 && got.call.have_vcall, "Type D voice %u", got.voice);
++			CHECK(got.call.vcall.src == 17 && got.call.vcall.dst == 102 &&
++			      got.call.vcall.call_type == NXDN_CALL_GROUP, "Type D source and group");
++		} else {
++			CHECK(!got.voice, "Type D case %d held", test);
++		}
++	}
++	monitor_type_d = false;
++}
++
+ static void testCalls(void)
+ {
+ 	nxdn_vcall_t v = { NXDN_MSG_VCALL, 0, NXDN_CALL_GROUP, NXDN_VOICE_4800_EHR, 1001, 20, NXDN_CIPHER_NONE, 0 };
+@@ -578,6 +615,7 @@ int main(void)
+ 	testVch();
+ 	testMessages();
+ 	testCalls();
++	testTypeD();
+ 	testCac();
+ 	testLongCac();
+ 	printf("nxdnTest: %d checks, %d failed\n", checks, failures);

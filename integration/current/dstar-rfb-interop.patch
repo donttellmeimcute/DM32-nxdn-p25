@@ -1,0 +1,616 @@
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -262,10 +262,29 @@
+ 
+ // The LNA off and the FD6818 idle then TX, on the TX frequency (a split channel's one synthesizer moves for the burst
+ // and back)
++#if CONFIG_DSTAR_TX_GMSK
++// Owned by the RF burst task until it restores receive.
++static bool rfb_gmsk_fm;
++#endif
++
+ static void burst_switch(void)
+ {
+ 	lna(tx_hz, false);
+-	fd6818_dmr_burst_at(&fd, true, fd.variant->bw_dmr, synth_hz(tx_hz));
++#if CONFIG_DSTAR_TX_GMSK
++	if (modem.gmsk_rfb_active) {
++		rfb_gmsk_fm = true;
++		fd6818_set_freq(&fd, synth_hz(tx_hz));
++		fd6818_set_rx_tone(&fd, FD6818_TONE_NONE, 0);
++		fd6818_fm_tx_prepare(&fd);
++		if (bf_cal_valid())
++			fd6818_fm_tx_cal(&fd, bf_cal_tx_byte(tx_hz, BF_ROW_REG40));
++		fd6818_set_bandwidth(&fd, fm_bw_reg(RADIO_BW_12K5));
++		fd6818_set_state(&fd, FD6818_STATE_TX);
++	} else
++#endif
++	{
++		fd6818_dmr_burst_at(&fd, true, fd.variant->bw_dmr, synth_hz(tx_hz));
++	}
+ 	fd6818_tx_audio(&fd, true);
+ }
+ 
+@@ -333,7 +352,18 @@
+ static void burst_off(void)
+ {
+ 	pa_off();
+-	fd6818_dmr_burst_at(&fd, false, fd.variant->bw_dmr, synth_hz(rx_hz));
++#if CONFIG_DSTAR_TX_GMSK
++	if (rfb_gmsk_fm) {
++		rfb_gmsk_fm = false;
++		// Retune even on simplex to restore the RX band word, then restore the tone input.
++		fd6818_set_freq(&fd, synth_hz(rx_hz));
++		fd6818_set_bandwidth(&fd, fd.variant->bw_dmr);
++		fd6818_set_state(&fd, FD6818_STATE_RX);
++	} else
++#endif
++	{
++		fd6818_dmr_burst_at(&fd, false, fd.variant->bw_dmr, synth_hz(rx_hz));
++	}
+ 	lna(rx_hz, true);
+ }
+ 
+@@ -456,6 +486,9 @@
+ 	static const fd6818_variant_t *const v[] = { &fd6818_variant_default, &fd6818_variant_b_dmr6943 };
+ 	uint8_t i = fd6818_detect(&fd, &fd_bus.bus, v, 2, RF_PROBE_HZ, RF_LOCK_MS);
+ 	rf_b = i == 1;
++#if CONFIG_DSTAR_TX_GMSK
++	modem.gmsk_rfb_raw = rf_b;
++#endif
+ 	rf_unlocked = i == 2;
+ 	fd6818_set_state(&fd, FD6818_STATE_IDLE);
+ 	if (rf_b) {
+diff --git a/core/codeplug/codeplug_kv.h b/core/codeplug/codeplug_kv.h
+--- a/core/codeplug/codeplug_kv.h
++++ b/core/codeplug/codeplug_kv.h
+@@ -40,6 +40,7 @@
+ #define CODEPLUG_KEY_TLIST	0x1800u		// receive lists of call targets (0x1800-0x18FF)
+ #define CODEPLUG_KEY_TRAFFIC	0x1900u		// traffic keys, each a system's (0x1900-0x1CFF)
+ #define CODEPLUG_KEY_SCAN_ZONES 0x000Au	// multi-zone scan mode and bitmap of physical zone slots
++#define CODEPLUG_KEY_DSTAR_SUFFIX 0x000Bu	// up to four printable MYCALL suffix bytes
+ #define CODEPLUG_KEY_ZONE_PRIORITY 0x1E00u	// little-endian channel number, keyed by physical zone slot
+ #define CODEPLUG_KEY_ZONE_TAG	0x1D00u		// reserved: per-zone mode records, 0x1D00 + zone (0x1D00-0x1DFF)
+ 
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -31,6 +31,9 @@
+ #endif
+ #include "dmr/dmrDataService.h"
+ #include "config.h"
++#if CONFIG_DSTAR
++#include "dstar/dstar_codeplug.h"
++#endif
+ #include "hal_time.h"
+ #include "radio/tones.h"
+ #include "radio/mic_gain.h"
+@@ -6241,8 +6244,16 @@
+ #if CONFIG_DMR
+ 	MY_ID,
+ #endif
+-	MY_NAME, MY_BOOT1, MY_BOOT2, MY_PREVIEW, MY_COUNT };
+-static const uint8_t my_names[] = { [MY_NAME] = UI_NAME_RADIO, [MY_BOOT1] = UI_NAME_BOOT1, [MY_BOOT2] = UI_NAME_BOOT2 };
++	MY_NAME, MY_BOOT1, MY_BOOT2, MY_PREVIEW,
++#if CONFIG_DSTAR
++	MY_DSTAR_SUFFIX,
++#endif
++	MY_COUNT };
++static const uint8_t my_names[] = { [MY_NAME] = UI_NAME_RADIO,
++#if CONFIG_DSTAR
++	[MY_DSTAR_SUFFIX] = UI_NAME_DSTAR_SUFFIX,
++#endif
++	[MY_BOOT1] = UI_NAME_BOOT1, [MY_BOOT2] = UI_NAME_BOOT2 };
+ static char my_text[CODEPLUG_NAME_LEN + 1];	// the name being typed, then shown until the codeplug's serial moves on
+ static uint8_t my_text_row = MY_COUNT;		// the row my_text belongs to (MY_COUNT: none)
+ static uint32_t my_text_serial;
+@@ -6300,6 +6311,9 @@
+ 		return;
+ 	}
+ 	static const tr_id_t labels[] = { [MY_NAME] = TRN(MYID_LABEL_RADIO_NAME, "Radio name"),
++#if CONFIG_DSTAR
++		[MY_DSTAR_SUFFIX] = TRN(MYID_LABEL_DSTAR_SUFFIX, "D-STAR suffix"),
++#endif
+ 		[MY_BOOT1] = TRN(MYID_LABEL_BOOT_1, "Boot 1"), [MY_BOOT2] = TRN(MYID_LABEL_BOOT_2, "Boot 2") };
+ 	str_copy(it->label, sizeof it->label, tr(labels[i]));
+ 	char name[CODEPLUG_NAME_LEN + 1];
+@@ -6338,6 +6352,10 @@
+ 		ui_toast("Couldn't save: try again");
+ 		return;
+ 	}
++#if CONFIG_DSTAR
++	if (my_text_row == MY_DSTAR_SUFFIX)
++		my_text_row = MY_COUNT; // the suffix uses the keyed settings serial
++#endif
+ 	ui_toast(TR(TOAST_SAVED, "Saved"));
+ }
+ #endif
+@@ -6411,7 +6429,12 @@
+ 	ui_svc_name_get(my_names[i], my_text);
+ 	my_text_row = (uint8_t)i;
+ 	my_text_serial = codeplug_serial() - 1u;	// shown from the codeplug until it is kept
+-	ui_text_open(my_text, my_names[i] == UI_NAME_RADIO ? CODEPLUG_RADIO_NAME_LEN : CODEPLUG_NAME_LEN);
++	unsigned max = my_names[i] == UI_NAME_RADIO ? CODEPLUG_RADIO_NAME_LEN : CODEPLUG_NAME_LEN;
++#if CONFIG_DSTAR
++	if (i == MY_DSTAR_SUFFIX)
++		max = DSTAR_SUFFIX_CHARS;
++#endif
++	ui_text_open(my_text, max);
+ 	text_done = my_text_kept;
+ #else
+ 	ui_toast(TR(WHY_TYPING_NOT_IN_BUILD, "Typing: not in this build"));
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -609,7 +609,7 @@
+ #endif
+ // The codeplug's name fields (Settings > My radio): the radio name (8 characters; APRS takes its first word as the
+ // callsign) and the two boot screen lines (16 each). Set is a storage job: false while another one is pending
+-enum { UI_NAME_RADIO, UI_NAME_BOOT1, UI_NAME_BOOT2, UI_NAME_COUNT };
++enum { UI_NAME_RADIO, UI_NAME_BOOT1, UI_NAME_BOOT2, UI_NAME_DSTAR_SUFFIX, UI_NAME_COUNT };
+ void ui_svc_name_get(uint8_t which, char out[17]);
+ bool ui_svc_name_set(uint8_t which, const char *text);
+ 
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -2021,6 +2021,10 @@
+ 		codeplug_boot_text(out, other);
+ 	else if (which == UI_NAME_BOOT2)
+ 		codeplug_boot_text(other, out);
++#if CONFIG_DSTAR
++	else if (which == UI_NAME_DSTAR_SUFFIX)
++		dstar_suffix_read(out);
++#endif
+ 	else
+ 		out[0] = '\0';
+ }
+@@ -2033,6 +2037,14 @@
+ 	bool ok;
+ 	if (job.channel == UI_NAME_RADIO) {
+ 		ok = codeplug_set_radio_name(job.name);
++#if CONFIG_DSTAR
++	} else if (job.channel == UI_NAME_DSTAR_SUFFIX) {
++		unsigned n = 0;
++		while (n < DSTAR_SUFFIX_CHARS && job.name[n])
++			n++;
++		ok = n ? codeplug_kv_set(CODEPLUG_KEY_DSTAR_SUFFIX, job.name, n) :
++			codeplug_kv_remove(CODEPLUG_KEY_DSTAR_SUFFIX);
++#endif
+ 	} else {
+ 		codeplug_boot_text(l1, l2);
+ 		ok = codeplug_set_boot_text(job.channel == UI_NAME_BOOT1 ? job.name : l1,
+diff --git a/drivers/modem/hrc7000/hrc7000.h b/drivers/modem/hrc7000/hrc7000.h
+--- a/drivers/modem/hrc7000/hrc7000.h
++++ b/drivers/modem/hrc7000/hrc7000.h
+@@ -159,7 +159,11 @@
+ 	uint8_t subaudio_dev;		// SUBVOICE_COEF b15:8 at 12.5 kHz (the chip's reset value, set by power_on_init)
+ 	// How far the modem advances its TX data, RF_CONTROL b20:16 in 100 us steps: the board's RF TX path delay. A larger
+ 	// value puts the inbound burst earlier against the outbound. Set before power_on_init; 0 = HRC7000_TX_PRE_ON_DEF
+-	uint8_t tx_pre_on;		// here, in the padding before the pointers: no RAM of its own
++	uint8_t tx_pre_on;
++#if CONFIG_DSTAR_TX_GMSK
++	bool gmsk_rfb_raw;	// use the calibrated raw Gaussian PCM path on RF-B
++	volatile bool gmsk_rfb_active;	// read by the board RF burst task
++#endif
+ 	// Interrupts off around the AUDIO_CONTROL shadow's read-modify-write (hrc7000_set_crit); NULL = none
+ 	uint32_t (*crit_enter)(void);
+ 	void (*crit_exit)(uint32_t state);
+diff --git a/drivers/modem/hrc7000/hrc7000_air.c b/drivers/modem/hrc7000/hrc7000_air.c
+--- a/drivers/modem/hrc7000/hrc7000_air.c
++++ b/drivers/modem/hrc7000/hrc7000_air.c
+@@ -285,6 +285,7 @@
+ 	hrc7000_audio_bits(a->dev, a->gmsk.audio_source, FM_TX_RAM_SOURCE);
+ 	a->mod_saved = false;
+ 	a->gmsk.on = false;
++	a->dev->gmsk_rfb_active = false;
+ }
+ #endif
+ 
+@@ -325,6 +326,10 @@
+ }
+ 
+ #if CONFIG_DSTAR_TX_GMSK
++#include "hrc7000_gmsk_rfb.inc"
++enum { RFB_GMSK_HISTORY = RFB_GMSK_FIRST_TAP + RFB_GMSK_TAPS, RFB_GMSK_TAIL = 27u };
++_Static_assert(RFB_GMSK_HISTORY <= sizeof(((hrc7000_air_t *)0)->gmsk.history), "RF-B Gaussian history");
++
+ // Each row advances 3/5 of a symbol per 8 kHz sample. The BT 0.45 path folds in a
+ // symmetric output FIR fitted to off-air DM32 captures to reduce transition overshoot.
+ // Q14 FIR taps: 819, 2458, 9667, 2458, 819. The combined rows retain near-unity DC gain.
+@@ -367,7 +372,7 @@
+ 		return (dibit & 2u) ? -1 : 1;
+ 	}
+ 	if (a->end_req) {
+-		if (a->gmsk.zero_symbols < sizeof a->gmsk.history) {
++		if (a->gmsk.zero_symbols < (a->dev->gmsk_rfb_raw ? RFB_GMSK_TAIL : 8u)) {
+ 			a->gmsk.zero_symbols++;
+ 		}
+ 		return 0;
+@@ -385,18 +390,25 @@
+ static void gmsk_fill(hrc7000_air_t *a, uint8_t half, uint32_t t)
+ {
+ 	const uint16_t (*pulse)[8] = a->p->shape_param == 45u ? gmsk_pulse_bt45 : gmsk_pulse_bt50;
++	const bool raw = a->dev->gmsk_rfb_raw;
++	const unsigned taps = raw ? RFB_GMSK_HISTORY : 8u;
+ 	volatile uint8_t *ram = gmsk_ram(a, half);
+ 	for (unsigned i = 0; i < HALF; i++) {
+ 		unsigned phase = a->gmsk.phase;
+ 		if (phase < 3u) {
+-			for (unsigned k = sizeof a->gmsk.history - 1u; k > 0; k--) {
++			for (unsigned k = taps - 1u; k > 0; k--) {
+ 				a->gmsk.history[k] = a->gmsk.history[k - 1u];
+ 			}
+ 			a->gmsk.history[0] = gmsk_next_symbol(a, t);
+ 		}
+ 		int32_t sample = 0;
+-		for (unsigned k = 0; k < sizeof a->gmsk.history; k++) {
+-			sample += (int32_t)a->gmsk.history[k] * pulse[phase][k];
++		if (raw) {
++			for (unsigned k = 0; k < RFB_GMSK_TAPS; k++)
++				sample += a->gmsk.history[RFB_GMSK_FIRST_TAP + k] * rfb_gmsk_pulse[phase][k];
++			sample = sample < 0 ? -((32768 - sample) / 65536) : (sample + 32768) / 65536;
++		} else {
++			for (unsigned k = 0; k < taps; k++)
++				sample += (int32_t)a->gmsk.history[k] * pulse[phase][k];
+ 		}
+ 		uint16_t pcm = (uint16_t)sample;
+ 		ram[2u * i] = (uint8_t)(pcm >> 8);
+@@ -404,7 +416,7 @@
+ 		a->gmsk.phase = phase < 2u ? phase + 3u : phase - 2u;
+ 	}
+ 	a->st.tx_slots++;
+-	if (a->gmsk.zero_symbols == sizeof a->gmsk.history) {
++	if (a->gmsk.zero_symbols == (raw ? RFB_GMSK_TAIL : taps)) {
+ 		a->gmsk.end_half = half;
+ 	}
+ }
+@@ -469,8 +481,10 @@
+ 	w(a, C7_LAYER2_CONTROL, L2_PASSIVE);
+ 	w(a, C7_FM_PTT, 0);
+ 	w(a, C7_WORK_MODE, C7_WORK_MODE_FM);
+-	w(a, C7_FM_BANDWIDTH, BW_COPY); // no pre-emphasis or voice band-pass
+-	w(a, C7_FM_DEV_COEF, 0xF0A25u); // narrow FM coefficient, full limiter headroom for the PCM
++	const bool raw = a->dev->gmsk_rfb_raw;
++	w(a, C7_FM_BANDWIDTH, BW_COPY);
++	w(a, C7_FM_DEV_COEF, raw ? hrc7000_fm_tx_dev_coef(a->dev, false) : 0xF0A25u);
++	a->dev->gmsk_rfb_active = raw;
+ 	w(a, C7_FM_MOD, a->gmsk.fm_mod & ~FM_TX_TONES);
+ 	hrc7000_audio_bits(a->dev, FM_TX_RAM_SOURCE, C7_AUDIO_FM_PLAY | C7_AUDIO_RING_PLAY | C7_AUDIO_SIDETONE);
+ 	volatile uint8_t *ram = gmsk_ram(a, 1);
+diff --git a/drivers/modem/hrc7000/hrc7000_air.h b/drivers/modem/hrc7000/hrc7000_air.h
+--- a/drivers/modem/hrc7000/hrc7000_air.h
++++ b/drivers/modem/hrc7000/hrc7000_air.h
+@@ -127,7 +127,7 @@
+ 	struct {
+ 		uint32_t mask, bandwidth, coefficient, fm_mod, audio_source;
+ 		uint16_t symbol;
+-		int8_t history[8];
++		int8_t history[15];
+ 		uint8_t phase, idle_symbol, writable_half, start_half, end_half, zero_symbols;
+ 		bool on;
+ 	} gmsk;
+diff --git a/tests/host/hrc7000AirTest.c b/tests/host/hrc7000AirTest.c
+--- a/tests/host/hrc7000AirTest.c
++++ b/tests/host/hrc7000AirTest.c
+@@ -982,6 +982,35 @@
+ 	hrc7000_air_close(A, true);
+ 	CHECK(!rf_state && dmr_set_up() && REG(C7_RF_MOD_BIAS) == DMR_MOD_BIAS);
+ }
++
++static void test_gmsk_rfb_raw(void)
++{
++	setup();
++	dev.gmsk_rfb_raw = true;
++	dev.fm_tx_limit[0] = 5;
++	prof.levels = 2;
++	prof.shape = AIR_SHAPE_GAUSS;
++	prof.shape_param = 45;
++	prof.dev_outer_hz = 1200;
++	CHECK(hrc7000_air_open(A, &prof, AIR_FIT_RX | AIR_FIT_TX, on_event, NULL));
++	air_tx_chunk_t chunk = { .nsyms = HRC7000_AIR_SYMS };
++	memset(chunk.syms, 0x77, sizeof chunk.syms);
++	CHECK(hrc7000_air_tx_queue(A, &chunk));
++	CHECK(hrc7000_air_tx_queue(A, &chunk));
++	CHECK(hrc7000_air_tx_begin(A));
++	CHECK(dev.gmsk_rfb_active && REG(C7_FM_BANDWIDTH) == 0x00u);
++	CHECK(REG(C7_FM_DEV_COEF) == 0x50A25u);
++	fm_tx_half(2);
++	fm_tx_half(1);
++	const uint8_t *ram = &buf[C7_TX_RAM + 0x30u];
++	/* Raw bench PCM samples 600 and 601 after two silent 256-sample halves. */
++	const unsigned index = 600u - 2u * HALF;
++	CHECK((int16_t)((uint16_t)ram[2u * index] << 8 | ram[2u * index + 1u]) == 950);
++	CHECK((int16_t)((uint16_t)ram[2u * index + 2u] << 8 | ram[2u * index + 3u]) == -1607);
++	hrc7000_air_tx_abort(A);
++	hrc7000_air_poll(A);
++	CHECK(!rf_state && !dev.gmsk_rfb_active && copy_set_up());
++}
+ #endif
+ 
+ int main(void)
+@@ -998,6 +1027,7 @@
+ #if CONFIG_DSTAR_TX_GMSK
+ 	test_gmsk_tx(45);
+ 	test_gmsk_tx(50);
++	test_gmsk_rfb_raw();
+ #endif
+ 	printf("hrc7000AirTest: %d checks, %d failures\n", checks, failures);
+ 	return failures != 0;
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -859,7 +859,7 @@
+ 	} else if (key == CODEPLUG_KEY_ARS_SERVER && len == 4) {
+ 		kv_ars_present = true;
+ 		kv_ars = v[0] | (uint32_t)v[1] << 8 | (uint32_t)v[2] << 16 | (uint32_t)v[3] << 24;
+-	} else if (key >= 0x100u) {
++	} else if (key >= 0x100u || key == CODEPLUG_KEY_DSTAR_SUFFIX) {
+ 		kv_t3_set(key, v, (uint8_t)len);	// record keys, including the conventional digital channel tags
+ 		return true;
+ 	} else {
+@@ -13673,9 +13673,11 @@
+ 	CHECK(dstar_far.headers == 1 && dstar_far.ends == 1 && dstar_far.voice > 90 && dstar_far.speech > 90 && !hw.keyed);
+ 	CHECK(dstar_far.header.flags[0] == 0 && !memcmp(dstar_far.header.rpt1, "DIRECT  ", 8) &&
+ 	      !memcmp(dstar_far.header.rpt2, "DIRECT  ", 8) && !memcmp(dstar_far.header.ur, "CQCQCQ  ", 8));
++	CHECK(!memcmp(dstar_far.header.suffix, "    ", 4));
+ 
+ 	// Same RX and TX frequencies, with the repeater flag and node gateway from the tag.
+ 	CHECK(codeplug_tag_write(3, chans[3].name, &tag, route, sizeof route - 1u));
++	CHECK(codeplug_kv_set(CODEPLUG_KEY_DSTAR_SUFFIX, "DM32", 4));
+ 	req(RREQ_PTT, 1);
+ 	run(600);
+ 	CHECK(hw.keyed && hw.rx_hz == chans[3].rx_hz && hw.tx_hz == chans[3].tx_hz);
+@@ -13686,6 +13688,8 @@
+ 	CHECK(dstar_far.header.flags[0] == DSTAR_FLAG_REPEATER && !memcmp(dstar_far.header.my, "XE1ABC  ", 8) &&
+ 	      !memcmp(dstar_far.header.ur, route, 8) && !memcmp(dstar_far.header.rpt1, route + 8, 8) &&
+ 	      !memcmp(dstar_far.header.rpt2, route + 16, 8));
++	CHECK(!memcmp(dstar_far.header.suffix, "DM32", 4));
++	CHECK(codeplug_kv_remove(CODEPLUG_KEY_DSTAR_SUFFIX));
+ 
+ 	// The nominal DV raster is independent of the board's supported RF filter.
+ 	CHECK(sm.view.vfo_step_auto && sm.view.vfo_step_hz == 6250u);
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -3533,6 +3533,11 @@
+ msgstr "Nombre de radio"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_DSTAR_SUFFIX"
++msgid "D-STAR suffix"
++msgstr "Sufijo D-STAR"
++
++#: core/ui/ui_menus.c
+ msgctxt "MYID_LABEL_BOOT_1"
+ msgid "Boot 1"
+ msgstr "Inicio 1"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -3533,6 +3533,11 @@
+ msgstr "Nom de la radio"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_DSTAR_SUFFIX"
++msgid "D-STAR suffix"
++msgstr "Suffixe D-STAR"
++
++#: core/ui/ui_menus.c
+ msgctxt "MYID_LABEL_BOOT_1"
+ msgid "Boot 1"
+ msgstr "Démarrage 1"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -3533,6 +3533,11 @@
+ msgstr "Nome radio"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_DSTAR_SUFFIX"
++msgid "D-STAR suffix"
++msgstr "Suffisso D-STAR"
++
++#: core/ui/ui_menus.c
+ msgctxt "MYID_LABEL_BOOT_1"
+ msgid "Boot 1"
+ msgstr "Avvio 1"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -3535,6 +3535,11 @@
+ msgstr "电台名称"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_DSTAR_SUFFIX"
++msgid "D-STAR suffix"
++msgstr "D-STAR 呼号尾码"
++
++#: core/ui/ui_menus.c
+ msgctxt "MYID_LABEL_BOOT_1"
+ msgid "Boot 1"
+ msgstr "启动文字1"
+diff --git a/drivers/modem/hrc7000/hrc7000_gmsk_rfb.inc b/drivers/modem/hrc7000/hrc7000_gmsk_rfb.inc
+new file mode 100644
+--- /dev/null
++++ b/drivers/modem/hrc7000/hrc7000_gmsk_rfb.inc
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: MIT
++// RF-B transmit waveform validation with help from 9V1BF.
++/* Raw RF-B FM RAM, BT 0.49 at 4800 symbols/s and 8 kHz PCM.
++ * Positive 1-bit symbols raise RF frequency on this path.
++ * Q16 coefficients include the +/-1900 count scale and 20-sample delay.
++ */
++#define RFB_GMSK_FIRST_TAP 10u
++#define RFB_GMSK_TAPS 5u
++static const int32_t rfb_gmsk_pulse[5][RFB_GMSK_TAPS] = {
++	{ 0, 17064, 65303786, 59187055, 10495 },
++	{ 0, 233385, 97967640, 26316956, 419 },
++	{ 0, 1923050, 114929811, 7665529, 10 },
++	{ 19, 9716061, 113401632, 1400688, 0 },
++	{ 743, 30974704, 93386572, 156381, 0 },
++};
+diff --git a/tests/host/dstarLateHeaderTest.c b/tests/host/dstarLateHeaderTest.c
+new file mode 100644
+--- /dev/null
++++ b/tests/host/dstarLateHeaderTest.c
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "dstar/dv_stream.h"
++
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++
++static const dstar_header_t expected = {
++	.my = "N0CALL  ", .ur = "CQCQCQ  ", .rpt1 = "DIRECT  ", .rpt2 = "DIRECT  ", .suffix = "TEST",
++};
++static unsigned starts, late_headers, messages;
++
++static void start(const dstar_header_t *header, void *ctx)
++{
++	(void)ctx;
++	assert(!header);
++	starts++;
++}
++
++static void late_header(const dstar_header_t *header, void *ctx)
++{
++	(void)ctx;
++	assert(!memcmp(header, &expected, sizeof expected));
++	late_headers++;
++}
++
++static void message(const char *text, void *ctx)
++{
++	(void)ctx;
++	assert(!strcmp(text, "TEST MESSAGE"));
++	messages++;
++}
++
++static void send_cycle(dstar_stream_t *receiver, uint8_t *raw, unsigned cycle)
++{
++	const dstar_tx_data_t data = { .message = "TEST MESSAGE        " };
++	const uint8_t voice[DSTAR_VOICE_BYTES] = {0};
++	for (unsigned seq = 0; seq < DSTAR_SUPERFRAME_FRAMES; seq++) {
++		uint8_t pcm[DSTAR_FRAME_BYTES], slow[DSTAR_SLOW_DATA_BYTES];
++		dstar_slow_tx(raw, &data, seq, cycle, slow);
++		dstar_frame_encode(pcm, voice, slow, seq);
++		for (unsigned bit = 0; bit < DSTAR_FRAME_BITS; bit++)
++			dstar_stream_bit(receiver, (pcm[bit / 8u] >> (bit % 8u)) & 1u);
++	}
++}
++
++int main(void)
++{
++	const dstar_stream_ops_t ops = { .start = start, .message = message, .late_header = late_header };
++	dstar_stream_t receiver;
++	uint8_t raw[DSTAR_HEADER_WITH_FCS];
++	dstar_stream_init(&receiver, &ops, NULL);
++	dstar_header_pack(&expected, raw);
++	raw[DSTAR_HEADER_BYTES] ^= 1;
++	send_cycle(&receiver, raw, 0); // message before the first repeated header
++	assert(!starts && !late_headers && !messages); // late entry requires a second sync
++	send_cycle(&receiver, raw, 1); // corrupt repeat
++	assert(starts == 1 && !late_headers && !messages);
++	raw[DSTAR_HEADER_BYTES] ^= 1;
++	send_cycle(&receiver, raw, 1); // next consecutive repeat succeeds
++	assert(starts == 1 && late_headers == 1 && !messages);
++	send_cycle(&receiver, raw, 1);
++	assert(starts == 1 && late_headers == 1 && !messages);
++	puts("D-STAR late entry, CRC rejection and all route fields passed");
++	return 0;
++}
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -434,7 +434,10 @@
+ # D-STAR in channel memory, on the same fake air provider.
+ ifneq ($(wildcard $(CORE)/dstar/radio_dstar.c),)
+ TESTS += radioCoreTestDstar
+-TESTS += dstarTxEqTest
++TESTS += dstarLateHeaderTest dstarTxEqTest
++dstarLateHeaderTest: dstarLateHeaderTest.c $(CORE)/dstar/dv_stream.c $(CORE)/dstar/dv_frame.c
++	$(CC) $(CFLAGS) -Wshadow -o $@ $^
++
+ dstarTxEqTest: dstarTxEqTest.c $(CORE)/dstar/tx_eq.h $(CORE)/radio/mic_gain_pcm.h
+ 	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -o $@ dstarTxEqTest.c -lm
+ 
+@@ -2126,7 +2129,8 @@
+ 
+ ifneq ($(wildcard $(CORE)/dstar/radio_dstar.c),)
+ run: run-dstar
+-run-dstar: radioCoreTestDstar codeplugEditTestDstar uiFlowTestDstar dstarTxEqTest
++run-dstar: radioCoreTestDstar codeplugEditTestDstar uiFlowTestDstar dstarLateHeaderTest dstarTxEqTest
++	./dstarLateHeaderTest
+ 	./radioCoreTestDstar
+ 	./codeplugEditTestDstar
+ 	./uiFlowTestDstar
+diff --git a/core/dstar/radio_dstar.c b/core/dstar/radio_dstar.c
+--- a/core/dstar/radio_dstar.c
++++ b/core/dstar/radio_dstar.c
+@@ -182,13 +182,29 @@
+ 	received_store(&record);
+ }
+ 
+-static void start(const dstar_header_t *header, void *ctx)
+-{
+-	dstar_radio_t *r = ctx;
++static void receive_source(dstar_radio_t *r, const dstar_header_t *header)
++{
+ 	for (unsigned i = 0; i < 8; i++) {
+ 		uint8_t ch = header ? header->my[i] : ' ';
+ 		STORE(r->source[i], ch >= ' ' && ch <= '~' ? ch : ' ');
+ 	}
++}
++
++static void late_header(const dstar_header_t *header, void *ctx)
++{
++	dstar_radio_t *r = ctx;
++	receive_source(r, header);
++	char text[DSTAR_MESSAGE_CHARS + 1];
++	for (unsigned i = 0; i < sizeof text; i++)
++		text[i] = LOAD(r->message[i]);
++	if (text[0])
++		receive_message(text, r);
++}
++
++static void start(const dstar_header_t *header, void *ctx)
++{
++	dstar_radio_t *r = ctx;
++	receive_source(r, header);
+ 	receive_message(NULL, r);
+ 	STORE(r->call, (uint8_t)(LOAD(r->call) + 1u));
+ }
+@@ -389,7 +405,8 @@
+ void radio_dstar_begin(void)
+ {
+ 	static const dstar_engine_hooks_t hooks = {
+-		.rx = { .start = start, .voice = voice, .end = end, .message = receive_message, .data = receive_data },
++		.rx = { .start = start, .voice = voice, .end = end, .message = receive_message, .data = receive_data,
++			.late_header = late_header },
+ 		.tx_voice = tx_voice,
+ 	};
+ 	radio_dstar_end();
+@@ -539,10 +556,20 @@
+ 	codeplug_radio_name(name);
+ 	if (!callsign(r->header.my, name))
+ 		return false;
++	char suffix[DSTAR_SUFFIX_CHARS + 1u];
++	dstar_suffix_read(suffix);
++	memset(r->header.suffix, ' ', sizeof r->header.suffix);
++	for (unsigned i = 0; i < sizeof r->header.suffix && suffix[i]; i++) {
++		unsigned char c = (unsigned char)suffix[i];
++		if (c >= ' ' && c <= '~')
++			r->header.suffix[i] = c;
++	}
+ 	pause(r);
+ 	STORE(r->rx.tail, LOAD(r->rx.head));
+ 	STORE(r->tx_gen, (uint8_t)(LOAD(r->tx_gen) + 1u));
++#if !CONFIG_DSTAR_TX_GMSK
+ 	if (!(r->header.flags[0] & DSTAR_FLAG_REPEATER))
++#endif
+ 		air_session_tx_preamble(&r->engine.session, DSTAR_IDLE_DIBITS, SIMPLEX_ACQUIRE_MS);
+ 	tx_data(r);
+ 	return dstar_engine_prime(&r->engine, &r->header);

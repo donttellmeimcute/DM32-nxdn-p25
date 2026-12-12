@@ -12,6 +12,7 @@ import time
 SECTIONS = {
     "dmr": ["core", "channel", "dmr", "dmr_call", "dmr_stats"],
     "t3": ["core", "channel", "dmr", "dmr_stats", "t3", "t3_roam"],
+    "p25": ["core", "channel", "air", "p25", "p25_trunk"],
     "ysf": ["core", "channel", "ysf"],
     "fm": ["core", "channel"],
 }
@@ -23,6 +24,12 @@ dmr.modem_stuck call.rx_ts_dropped call.rx_cc_dropped call.rx_crc_rejected
 call.rx_calls call.rx_calls_played call.rx_voice_bursts call.rx_late_entries
 call.rx_end_term call.rx_end_sync call.rx_end_fade call.rx_lost_frames call.tx_denied
 call.tx_calls call.rx_in_tx call.rx_bs_in_tx call.tx_rpt_drops call.tx_wake_lost
+dmr.underruns call.tx_underruns voice.tx_mic_peak voice.tx_mic_blocks
+p25.begins p25.begin_fails p25.rx_calls p25.units p25.voice p25.voice_bad p25.voice_bits
+p25.rx_chunks p25.lc_fail p25.es_fail p25v.frames p25v.in
+airp.open airp.records airp.synced airp.halves airp.overruns airp.chunks airp.copy_restarts
+p25t.state p25t.cc_hz p25t.voice_hz p25t.tdma_clock p25t.grants p25t.follows
+p25t.enc_skip p25t.tdma p25t.no_iden p25t.cc_lost p25t.voice_lost p25t.untuned
 voice.rx_in voice.rx_frames voice.rx_concealed voice.rx_lost voice.rx_silence
 call.rx_enc_dropped call.rx_dup_dropped call.evq_overflows
 t3.built t3.on t3.state t3.reg t3.confirmed t3.tscc_lcn t3.rx_hz t3.slot t3.cc
@@ -35,6 +42,9 @@ ysf.tx_pcm_fails ysf.begins ysf.begin_fails ysf.rx_chunks
 
 # Fixed-format counter lines in hrc_dmr_stats_line. Discard all other diagnostic text.
 MODEM_LINES = (
+    re.compile(r"b(?P<bursts>\d+)/(?P<ends>\d+) rx(?P<rf_rx>\d+) [RTAB-] L(?P<late>\d+)/(?P<last_late_us>\d+)"),
+    re.compile(r"up w(?P<wake_max_us>\d+) u(?P<up_min_us>\d+)\.\.(?P<up_max_us>\d+) "
+               r"g(?P<grid_max_us>\d+)/(?P<regridded>\d+) f(?P<first_retimed_us>\d+)"),
     re.compile(r"DMR (?:on|off)(?:\+cb)? tk(?P<ticks>\d+)"),
     re.compile(r"V(?P<voice>\d+) H(?P<headers>\d+) T(?P<terminators>\d+) I(?P<idle>\d+)"),
     re.compile(r"C(?P<csbk>\d+) D(?P<data>\d+) crc(?P<crc_errors>\d+) u(?P<unusable>\d+)/(?P<unlocked>\d+)"),
@@ -71,6 +81,14 @@ def record(link, mode, samples, stream, pause=time.sleep):
             if polarity:
                 head["rx_iq_inverted"] = int(polarity[1])
             break
+    if mode in ("dmr", "t3"):
+        for line in lines:
+            source = re.search(r"\bcal (factory|copy|none) iqinv [01] rf [AB-]$", line)
+            if source:
+                head["calibration"] = source[1]
+            mod = re.fullmatch(r"txc \d+ mod ([0-9A-F]{4}) ([0-9A-F]{4})", line)
+            if mod:
+                head["mod_145"], head["mod_435"] = mod.groups()
     write_record(stream, {"device": head, "mode": mode})
     for i in range(samples):
         view = link.view(SECTIONS[mode])

@@ -11,7 +11,7 @@ const uint8_t dstar_silence[DSTAR_VOICE_BYTES] = { 0x9e, 0x8d, 0x32, 0x88, 0x26,
 const air_mode_t dstar_air_mode = {
 	.name = "D-STAR",
 	.profile = {
-		.sym_rate = 4800, .levels = 2, .shape = AIR_SHAPE_GAUSS, .shape_param = 50,
+		.sym_rate = 4800, .levels = 2, .shape = AIR_SHAPE_GAUSS, .shape_param = 45,
 		// 6.25 kHz DV channel raster; bw is the supported board RF filter, not the raster.
 		.dev_outer_hz = 1200, .timing = AIR_TIMING_CONTINUOUS, .bw = RADIO_BW_12K5,
 		.sync_every_syms = DSTAR_FRAME_BITS * DSTAR_SUPERFRAME_FRAMES,
@@ -88,8 +88,8 @@ static void fill(void *ctx)
 				if (++e->seq == DSTAR_SUPERFRAME_FRAMES) {
 				e->seq = 0;
 				unsigned capacity = e->tx_data.message[0] ? 30u : 50u;
-				e->data_cycle = e->data_cycle && e->data_cycle * capacity >= e->tx_data.dprs_len ?
-					0 : e->data_cycle + 1u;
+				if (!e->data_cycle || e->data_cycle * capacity < e->tx_data.dprs_len)
+					e->data_cycle++;
 			}
 				symbols(e, frame, DSTAR_FRAME_BITS);
 			}

@@ -1,0 +1,23 @@
+diff --git a/static/js/codeplug/stock_baofeng.js b/static/js/codeplug/stock_baofeng.js
+--- a/static/js/codeplug/stock_baofeng.js
++++ b/static/js/codeplug/stock_baofeng.js
+@@ -63,15 +63,14 @@ const okName = (b, off, n) => {
+ const u16 = (b, o) => b[o] | (b[o + 1] << 8);
+ const u24 = (b, o) => b[o] | (b[o + 1] << 8) | (b[o + 2] << 16);
+ 
+-// A tone word (spec 2.2): "" none, "103.5" CTCSS (BCD tenths), "D023N" DCS (flag 0x8000, the code's three digits as a
+-// binary number). A DCS code with a digit above 7 isn't one: null
++// A tone word (spec 2.2): "" none, "103.5" CTCSS (BCD tenths), "D023N" DCS (flag 0x8000, the code's three octal digits
++// as BCD nibbles: 0x8114 is D114). A nibble above 7 isn't a DCS digit: null
+ export function dm32Tone(b, off) {
+ 	const v = u16(b, off);
+ 	if (v === 0xFFFF || v === 0) return "";
+ 	if (v & 0x8000) {
+-		const n = v & 0x0FFF;
+-		const code = String(n).padStart(3, "0");
+-		return n <= 777 && /^[0-7]{3}$/.test(code) ? `D${code}N` : null;
++		const code = (v & 0x0FFF).toString(16).padStart(3, "0");
++		return /^[0-7]{3}$/.test(code) ? `D${code}N` : null;
+ 	}
+ 	let tenths = 0;
+ 	for (let i = 3; i >= 0; i--) {

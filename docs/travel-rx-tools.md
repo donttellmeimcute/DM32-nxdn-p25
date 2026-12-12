@@ -6,7 +6,16 @@ In the CPS, enable **Use Fixed Location** on a channel and enter the repeater's 
 With the optional Monitor Scan module enabled, **Scan nearby (RX only)** searches the resulting receive frequencies in distance order. Duplicate frequencies are removed. It resumes automatically after a signal clears, and the existing Monitor Scan transmitter interlock stays active until the session is stopped. This is a frequency discovery scan, not a transmission-capable zone scan.
 
 ## Mixed P25/FM and YSF/FM
-Select the digital memory or VFO and hold OK on **Tools → Scan** (Monitor Scan build required). If a programmed FM memory shares its RX frequency, the radio starts dual watch with the digital memory selected for PTT. The transmitter is inhibited when the other FM pane has been observed busy. There is one receiver: the modes are checked in turn and a short transmission can be missed; this is not Motorola simultaneous mixed-mode demodulation. If there is no companion FM memory, the RX-only Monitor Scan fallback probes the selected digital family and FM on that frequency and resumes after the signal ends. PTT cannot transmit during this fallback.
+P25 Phase 1 conventional uses a 12.5 kHz channel and a Network Access Code (NAC). Motorola PL is a CTCSS tone for analog FM. Program each channel using its actual mode. For a VHF frequency that carries both P25 and analog FM, create two memories with the same RX frequency:
+
+| Memory | Codeplug settings |
+|---|---|
+| **P25** | Select `P25`. Enter the receive NAC and the talkgroup for selective reception. |
+| **Analog FM** | Select `FM` and 12.5 kHz bandwidth. Put the analog PL in **RX Tone**. **TX Tone** is the analog PL sent by an authorized transmitting FM memory. |
+
+Set both memories to **RX Only** for monitoring. Select the P25 memory, highlight **Scan** in **Tools**, and hold **OK**. This requires a build with Monitor Scan and dual watch. The radio alternates between the two memories. It applies the NAC and talkgroup filters to P25 and the PL filter to FM. The single receiver can miss short calls while checking the other mode. The DM-36 implementation still requires physical RF validation. Use department-approved equipment for operational fire and rescue communications.
+
+The same shortcut pairs a YSF memory with FM. When transmission is enabled, PTT uses the selected digital memory and is inhibited when the companion FM memory has been observed busy. From the VFO or when an FM companion is unavailable, the shortcut starts the RX-only Monitor Scan fallback. That fallback probes the digital family and FM with carrier squelch. Use a programmed FM companion when PL filtering is required.
 
 ## DMR Monitor Scan
 The probe tries repeater/base-station and direct-mode DMR sync separately. The decoded color code and timeslot are shown only when the received evidence supplies them. A numeric source ID is used when no alias is present. The longer probe sequence may take additional time; on-radio sensitivity and late entry remain to be measured.

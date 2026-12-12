@@ -1,0 +1,628 @@
+diff --git a/core/radio/monitor_cw.h b/core/radio/monitor_cw.h
+index bdcf6db..673f827 100644
+--- a/core/radio/monitor_cw.h
++++ b/core/radio/monitor_cw.h
+@@ -28,7 +28,7 @@ struct mc_cfg {
+ };
+ typedef uint32_t (*mc_next_allowed)(uint32_t hz, const struct mc_cfg *cfg, void *ctx);
+ struct mc_scan { struct mc_cfg cfg; mc_next_allowed next; uint32_t hz, since, tune_id; int16_t peak; uint8_t state, mode; };
+-struct mc_sample { uint32_t tune_id; int16_t rssi; uint8_t evidence; bool valid; };
++struct mc_sample { uint32_t tune_id; int16_t rssi; uint8_t evidence; bool valid, carrier; };
+ typedef bool (*mc_allowed)(uint32_t hz, void *ctx);
+ static inline bool mc_match(const struct mc_cfg *c, unsigned m) {
+     if (m == MC_UNKNOWN || m > MC_DPMR || !(c->enabled & (1u << m))) return false;
+@@ -78,20 +78,25 @@ static inline enum mc_action mc_poll(struct mc_scan *s, uint32_t now, struct mc_
+     if (s->state==MC_OFF || s->state==MC_HELD || s->state==MC_PAUSED) return MC_IDLE;
+     if (s->state==MC_SETTLE) {
+         if (now-s->since<s->cfg.settle) return MC_IDLE;
+-        s->state=MC_LISTEN; s->since=now; return MC_IDLE;
++        s->state=MC_LISTEN; s->since=now;
++        if (!s->cfg.auto_digital) return MC_IDLE;
+     }
+-    bool fresh=a.valid && a.tune_id==s->tune_id;
+-    if (fresh && a.rssi>=s->cfg.threshold) {
+-        if (a.rssi>s->peak) s->peak=a.rssi;
+-        if (mc_match(&s->cfg,a.evidence)) { s->mode=a.evidence; s->state=MC_HELD; return MC_FOUND; }
++    bool fresh=a.tune_id==s->tune_id;
++    bool strong=fresh && a.valid && a.rssi>=s->cfg.threshold;
++    bool matched=fresh && (strong || s->cfg.auto_digital) && mc_match(&s->cfg,a.evidence);
++    if (strong || matched || (fresh && s->cfg.auto_digital && a.carrier)) {
++        if (a.valid && a.rssi>s->peak) s->peak=a.rssi;
++        if (matched) { s->mode=a.evidence; s->state=MC_HELD; return MC_FOUND; }
+         if (s->state==MC_LISTEN) { s->state=MC_VERIFY; s->since=now; return MC_PROBE; }
+     }
+     if (s->state==MC_VERIFY && now-s->since>=s->cfg.verify) {
+         /* Unknown strong RF is useful only in combined FM/digital discovery. */
+-        if ((s->cfg.filter & MC_BOTH)==MC_BOTH && fresh && a.rssi>=s->cfg.threshold && a.evidence==MC_UNKNOWN) { s->mode=MC_UNKNOWN; s->state=MC_HELD; return MC_FOUND; }
++        if ((s->cfg.filter & MC_BOTH)==MC_BOTH && strong && a.evidence==MC_UNKNOWN) { s->mode=MC_UNKNOWN; s->state=MC_HELD; return MC_FOUND; }
+         return mc_advance(s,now,allowed,ctx);
+     }
+-    if (s->state==MC_LISTEN && now-s->since>=s->cfg.dwell) return mc_advance(s,now,allowed,ctx);
++    if (s->state==MC_LISTEN && now-s->since>=s->cfg.dwell &&
++        (!s->cfg.auto_digital || s->cfg.hi!=s->cfg.lo || s->cfg.list_count))
++        return mc_advance(s,now,allowed,ctx);
+     return MC_IDLE;
+ }
+ /* Fixed-speed Morse codec. 1=dot, 2=dash, 0=end of character. No RF output. */
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 41e5e92..4373b57 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -112,6 +112,17 @@ static void cw_cancel(radio_sm_t *sm);
+ 
+ static void ptt_release(radio_sm_t *sm, bool roger, uint32_t now_ms);
+ 
++#if CONFIG_MONITOR_SCAN
++#define AUTO_RSSI_THRESHOLD_DBM (-125)
++static bool monitor_auto_start(radio_sm_t *sm, uint32_t now_ms, bool scan_visit);
++static int16_t rssi_held(radio_sm_t *sm, int16_t rssi_dbm);
++
++static bool auto_carrier(const radio_status_t *st)
++{
++	return st->carrier || st->noise < RADIO_SQL_OPEN_L1 - 12;
++}
++#endif
++
+ // The radio's own DMR ID when the codeplug's general settings hold none (build value; 0 = refuse DMR transmit)
+ #ifndef RADIO_DMR_ID_DEFAULT
+ #define RADIO_DMR_ID_DEFAULT	0
+@@ -4913,6 +4924,10 @@ bool radio_dual_channel_eligible(uint16_t number)
+ // dual watch and the VFO scan keep leaving it out
+ static bool scan_zone_listens(const channel_t *ch, uint16_t number)
+ {
++#if CONFIG_MONITOR_SCAN
++	if (ch->mode == RADIO_MODE_AUTO)
++		return !radio_listen_band(ch->rx_hz);
++#endif
+ #if CONFIG_P25_TRUNK
+ 	if (ch->kind == CODEPLUG_KIND_P25_TRUNK && ch->mode == RADIO_MODE_P25 && !parked(ch)) {
+ 		return true;
+@@ -5322,7 +5337,7 @@ static bool scan_across_next(radio_sm_t *sm, uint32_t now_ms)
+ 		for (uint16_t pos = start; pos < end; pos++) {
+ 			uint16_t number = z->channels[pos];
+ 			if (number == sm->view.channel_number || !channel_read(number, &ch) ||
+-			    ch.scan_skip || !scan_listens(&ch, number))
++			    ch.scan_skip || !scan_zone_listens(&ch, number))
+ 				continue;
+ 			// Reuse the frequency nuisance list for channel numbers in this mode.
+ 			bool skip = false;
+@@ -5803,10 +5818,12 @@ static bool scan_carrier_heard(const radio_sm_t *sm, const radio_status_t *st, u
+ 
+ // Only skip an empty conventional channel early. Keep the regular poll and its full probe for
+ // uncertain measurements, burst modes, active receivers and channels belonging to another service.
+-static void scan_fast_zone_tick(radio_sm_t *sm, uint32_t now_ms)
++static void scan_fast_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
+ 	scan_t *sc = &sm->scan;
+-	if (sc->kind != SCAN_ZONE || sm->set.zone_scan_dwell_ms != RADIO_ZONE_SCAN_FAST_MS ||
++	bool fast = (sc->kind == SCAN_ZONE && sm->set.zone_scan_dwell_ms == RADIO_ZONE_SCAN_FAST_MS) ||
++		    (sc->kind == SCAN_VFO && sm->set.scan_dwell_ms <= RADIO_SCAN_DWELL_MS);
++	if (!fast ||
+ 	    sc->phase != SCAN_PH_LISTEN || sc->quiet_samples < 0 || sc->heard || sc->synced ||
+ 	    sm->view.state != RS_IDLE || sm->view.monitor || sm->ptt || sm->standby || sm->hotspot ||
+ 	    sm->view.bcast || sm->view.am_unavailable || BENCH_HELD(sm) || !board.radio->scan_status)
+@@ -5949,6 +5966,21 @@ static bool dual_wait_service(radio_sm_t *sm, const radio_status_t *st, uint32_t
+ static void scan_service(radio_sm_t *sm, const radio_status_t *st, uint32_t now_ms)
+ {
+ 	scan_t *sc = &sm->scan;
++#if CONFIG_MONITOR_SCAN
++	if (sc->kind != SCAN_DUAL && sm->view.ch.mode == RADIO_MODE_AUTO) {
++		scan_pause(sc, sm->view.monitor, now_ms);
++		uint32_t age = now_ms - sc->tuned_ms;
++		// Allow a full DMR slot cycle on an empty stop, and start decoding on the first settled hit.
++		if (sc->phase != SCAN_PH_PAUSED && age >= sc->cfg.settle_ms &&
++		    (auto_carrier(st) || (st->rssi_dbm < 0 && st->rssi_dbm >= AUTO_RSSI_THRESHOLD_DBM)) &&
++		    monitor_auto_start(sm, now_ms, true))
++			return;
++		if (age >= RADIO_SCAN_DMR_FALLBACK_MS && scan_poll(sc, now_ms, false, false, false) == SCAN_ACT_NEXT)
++			scan_step(sm, now_ms);
++		scan_publish(sm);
++		return;
++	}
++#endif
+ #if CONFIG_DUAL_WATCH
+ 	if (sc->kind == SCAN_DUAL && board.rx2 != NULL && rx2_service(sm, now_ms)) {
+ 		scan_publish(sm);
+@@ -6073,7 +6105,7 @@ static void scan_service(radio_sm_t *sm, const radio_status_t *st, uint32_t now_
+ 		sc->cfg.sync_ms = 0;
+ 		sc->cfg.carrier_hold_ms = 0;
+ 	}
+-	if (sc->kind == SCAN_ZONE && sc->phase == SCAN_PH_LISTEN && sc->quiet_samples < 0 && !dmr && !air)
++	if (sc->kind != SCAN_DUAL && sc->phase == SCAN_PH_LISTEN && sc->quiet_samples < 0 && !dmr && !air)
+ 		sc->cfg.carrier_hold_ms = RADIO_SCAN_ZONE_SETTLE_MS + RADIO_POLL_MS;
+ 	if (sc->kind != SCAN_DUAL)
+ 		sc->cfg.delay_ms = sm->set.scan_delay_ms;
+@@ -10052,6 +10084,19 @@ static uint16_t monitor_probe_wait(const radio_sm_t *sm, const monitor_probe_t *
+ 	return p->ms;
+ }
+ 
++static uint16_t monitor_probe_limit(const radio_sm_t *sm, const monitor_probe_t *probe)
++{
++	uint16_t wait = monitor_probe_wait(sm, probe);
++#if CONFIG_DMR
++	uint32_t last;
++	// Keep the full late-entry window once the DMR decoder sees burst activity.
++	if (sm->monitor_session.scan.cfg.auto_digital && probe->mode == MC_DMR && wait > RADIO_SCAN_DMR_PROBE_MS &&
++	    (!dmr_call_last_activity(&last) || (int32_t)(last - sm->monitor_probe_ms) < 0))
++		return RADIO_SCAN_DMR_PROBE_MS;
++#endif
++	return wait;
++}
++
+ static bool monitor_allowed(uint32_t hz, void *ctx)
+ {
+ 	(void)ctx;
+@@ -10161,7 +10206,7 @@ static bool monitor_acquire(void *ctx)
+ 		return false;
+ #endif
+ #if CONFIG_SCAN
+-	if (scan_on(&sm->scan))
++	if (scan_on(&sm->scan) && !sm->monitor_scan_visit)
+ 		return false;
+ #endif
+ #if CONFIG_DMR
+@@ -10439,6 +10484,8 @@ static bool monitor_tune_profile(radio_sm_t *sm, uint32_t hz, const monitor_prob
+ 	}
+ #endif
+ 	sm->monitor_fm_polls = 0;
++	if (sm->monitor_session.scan.cfg.auto_digital)
++		(void)rssi_held(sm, 0);
+ 	if (!tune(sm, sm->monitor_clock))
+ 		return false;
+ 	monitor_audio(sm, false);
+@@ -10450,6 +10497,8 @@ static bool monitor_tune_profile(radio_sm_t *sm, uint32_t hz, const monitor_prob
+ 	return true;
+ }
+ 
++static bool monitor_pick_probe(radio_sm_t *sm);
++
+ static bool monitor_tune_rx(void *ctx, uint32_t hz, uint32_t generation)
+ {
+ 	radio_sm_t *sm = ctx;
+@@ -10457,6 +10506,12 @@ static bool monitor_tune_rx(void *ctx, uint32_t hz, uint32_t generation)
+ 	monitor_metadata_clear(&sm->view.monitor_scan);
+ 	sm->view.monitor_scan.rssi_dbm = -160;
+ 	sm->monitor_hold_clear_ms = 0;
++	if (sm->monitor_scan_visit) {
++		// VFO/zone scan already settled this frequency and detected RF.
++		sm->monitor_probe = 0;
++		sm->monitor_session.scan.state = MC_VERIFY;
++		return monitor_pick_probe(sm);
++	}
+ 	if (!monitor_tune_profile(sm, hz, NULL))
+ 		return false;
+ 	sm->monitor_session.scan.since = sm->monitor_probe_ms;
+@@ -10518,12 +10573,13 @@ bool radio_sm_monitor_start(radio_sm_t *sm, const struct mc_cfg *requested, uint
+ 	for (uint8_t i = 0; i < MONITOR_PROBES; i++) {
+ 		const monitor_probe_t *p = &monitor_probes[i];
+ 		if (!monitor_mode_ready(p) || (p->mode == MC_CW && !(cfg.filter & MC_MORSE)) ||
++		    (cfg.auto_digital && (p->mode == MC_CW || p->mode == MC_FM)) ||
+ 		    (cfg.probe_mask && !(cfg.probe_mask & (1u << p->mode))))
+ 			continue;
+ 		cfg.enabled |= (uint16_t)(1u << p->mode);
+ 		cfg.verify += monitor_probe_wait(sm, p) + MONITOR_SETTLE_MS + 2u * RADIO_TICK_MS;
+ 	}
+-	if (!(cfg.filter & MC_BOTH) && !(cfg.enabled & (1u << MC_CW)))
++	if ((cfg.auto_digital && !cfg.enabled) || (!(cfg.filter & MC_BOTH) && !(cfg.enabled & (1u << MC_CW))))
+ 		return false;
+ 	sm->monitor_clock = now_ms;
+ 	enum mc_action action = mc_session_start(&sm->monitor_session, &cfg, now_ms, &monitor_ops, sm);
+@@ -10531,6 +10587,20 @@ bool radio_sm_monitor_start(radio_sm_t *sm, const struct mc_cfg *requested, uint
+ 	return action == MC_TUNE;
+ }
+ 
++static bool monitor_auto_start(radio_sm_t *sm, uint32_t now_ms, bool scan_visit)
++{
++	uint32_t hz = sm->view.ch.rx_hz;
++	if (radio_listen_band(hz))
++		return false;
++	struct mc_cfg cfg = { .lo = hz, .hi = hz, .step = 10, .threshold = AUTO_RSSI_THRESHOLD_DBM,
++		.filter = MC_DIGITAL, .auto_resume = true, .auto_digital = true };
++	sm->monitor_scan_visit = scan_visit;
++	(void)radio_sm_monitor_start(sm, &cfg, now_ms);
++	if (!sm->monitor_session.owns_rx)
++		sm->monitor_scan_visit = false;
++	return sm->monitor_session.owns_rx;
++}
++
+ static void monitor_close_audio(radio_sm_t *sm)
+ {
+ 	if (sm->view.monitor_scan.manual_audio) {
+@@ -10544,13 +10614,37 @@ static bool monitor_stop(radio_sm_t *sm, uint32_t now_ms)
+ 	monitor_close_audio(sm);
+ 	sm->monitor_clock = now_ms;
+ 	bool ok = mc_session_stop(&sm->monitor_session, &monitor_ops, sm);
+-	if (ok) active_auto_maps = NULL;
++	if (ok) {
++		active_auto_maps = NULL;
++		sm->monitor_scan_visit = false;
++	}
+ 	monitor_view_update(sm);
+ 	return ok;
+ }
+ 
++#if CONFIG_SCAN
++static void monitor_next_scan_stop(radio_sm_t *sm, uint32_t now_ms)
++{
++	if (monitor_stop(sm, now_ms))
++		scan_step(sm, now_ms);
++}
++#endif
++
+ static void monitor_command(radio_sm_t *sm, int32_t cmd, uint32_t now_ms)
+ {
++#if CONFIG_SCAN
++	if (sm->monitor_scan_visit) {
++		if (cmd == RADIO_MONITOR_SKIP || cmd == RADIO_MONITOR_RESUME) {
++			monitor_next_scan_stop(sm, now_ms);
++			return;
++		}
++		if (cmd == RADIO_MONITOR_STOP) {
++			if (monitor_stop(sm, now_ms))
++				scan_stop(sm, false, now_ms);
++			return;
++		}
++	}
++#endif
+ 	if (cmd == RADIO_MONITOR_STOP) {
+ 		sm->auto_suspended = sm->view.monitor_scan.auto_digital;
+ 		(void)monitor_stop(sm, now_ms);
+@@ -10630,7 +10724,8 @@ static uint8_t monitor_evidence(radio_sm_t *sm, const radio_status_t *st, uint32
+ 			}
+ 		}
+ 		const dmr_call_view_t *v = dmr_call_view();
+-		if (out->auto_digital && !sm->auto_voice_header && !out->dmr_control)
++		// A complete in-order superframe also proves a DMR call during late entry.
++		if (out->auto_digital && !sm->auto_voice_header && !out->dmr_control && v->phase != DMR_CALL_PHASE_RX_VOICE)
+ 			return MC_UNKNOWN;
+ 		// Digital monitor can confirm voice from an in-order superframe even without decodable link control.
+ 		if (v->phase != DMR_CALL_PHASE_RX_VOICE && (v->phase != DMR_CALL_PHASE_RX_BUSY || !v->caller.src))
+@@ -10809,6 +10904,16 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
+ 		st.rssi_dbm = 0;
+ #endif
+ 	if (scan->state == MC_HELD) {
++		bool ended = false;
++		if (scan->cfg.auto_digital && st.rssi_dbm < 0) {
++			int16_t level = rssi_held(sm, st.rssi_dbm);
++			int drift = level - sm->view.rssi_dbm;
++			if (drift >= RADIO_RSSI_DEADBAND_DB || drift <= -RADIO_RSSI_DEADBAND_DB) {
++				sm->view.rssi_dbm = level;
++				sm->view.monitor_scan.rssi_dbm = level;
++				changed(sm);
++			}
++		}
+ 		if (scan->cfg.auto_digital && sm->monitor_probe < MONITOR_PROBES) {
+ 			uint8_t e = monitor_evidence(sm, &st, now_ms);
+ 			if (e != MC_UNKNOWN && !sm->view.monitor_scan.control &&
+@@ -10818,21 +10923,31 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
+ 			if (e == MC_DMR && dmr_call_view()->phase == DMR_CALL_PHASE_RX_VOICE)
+ 				sm->auto_evidence_ms = now_ms;
+ #endif
+-			if (now_ms - sm->auto_evidence_ms >= 3200u) {
+-				monitor_command(sm, RADIO_MONITOR_RESUME, now_ms);
+-				return;
+-			}
++			ended = now_ms - sm->auto_evidence_ms >= 3200u;
+ 		}
+ 		if (scan->cfg.auto_resume) {
+-			bool present = st.rssi_dbm < 0 && st.rssi_dbm >= scan->cfg.threshold;
++			bool present = (st.rssi_dbm < 0 && st.rssi_dbm >= scan->cfg.threshold) ||
++				       (scan->cfg.auto_digital && auto_carrier(&st));
+ 			if (present)
+ 				sm->monitor_hold_clear_ms = 0;
+ 			else if (!sm->monitor_hold_clear_ms)
+ 				sm->monitor_hold_clear_ms = now_ms ? now_ms : UINT32_MAX;
+-			else if (now_ms - sm->monitor_hold_clear_ms >= 1500u) {
+-				monitor_command(sm, RADIO_MONITOR_RESUME, now_ms);
++			else if (now_ms - sm->monitor_hold_clear_ms >= 1500u)
++				ended = true;
++		}
++#if CONFIG_SCAN
++		if (sm->monitor_scan_visit) {
++			sm->scan.cfg.delay_ms = sm->set.scan_delay_ms;
++			if (scan_poll(&sm->scan, now_ms, !ended, false, false) == SCAN_ACT_NEXT) {
++				monitor_next_scan_stop(sm, now_ms);
+ 				return;
+ 			}
++			scan_publish(sm);
++		} else
++#endif
++		if (ended) {
++			monitor_command(sm, RADIO_MONITOR_RESUME, now_ms);
++			return;
+ 		}
+ 		if (sm->view.ch.mode == RADIO_MODE_FM)
+ 			monitor_audio(sm, scan->mode != MC_CW && st.rssi_dbm < 0 && st.rssi_dbm >= scan->cfg.threshold);
+@@ -10846,7 +10961,8 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
+ 	}
+ 
+ 	sm->monitor_clock = now_ms;
+-	struct mc_sample sample = { .tune_id = scan->tune_id, .rssi = st.rssi_dbm, .valid = st.rssi_dbm < 0 };
++	struct mc_sample sample = { .tune_id = scan->tune_id, .rssi = st.rssi_dbm, .valid = st.rssi_dbm < 0,
++		.carrier = scan->cfg.auto_digital && auto_carrier(&st) };
+ 	if (scan->state == MC_VERIFY && sm->monitor_probe < MONITOR_PROBES &&
+ 	    now_ms - sm->monitor_probe_ms >= MONITOR_SETTLE_MS) {
+ 		sample.evidence = monitor_evidence(sm, &st, now_ms);
+@@ -10856,14 +10972,21 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
+ 				return;
+ 			}
+ 			// Valid synchronization or an already decoded header can arrive during a TDMA idle slot.
+-			if (sample.rssi < scan->peak || !sample.valid)
+-				sample.rssi = scan->peak;
+-			sample.valid = true;
+-		} else if (now_ms - sm->monitor_probe_ms >= monitor_probe_wait(sm, &monitor_probes[sm->monitor_probe]) +
+-			   MONITOR_SETTLE_MS) {
++			if (!scan->cfg.auto_digital) {
++				if (sample.rssi < scan->peak || !sample.valid)
++					sample.rssi = scan->peak;
++				sample.valid = true;
++			}
++		} else if (now_ms - sm->monitor_probe_ms >= MONITOR_SETTLE_MS +
++			   monitor_probe_limit(sm, &monitor_probes[sm->monitor_probe])) {
+ 			sm->monitor_probe++;
+ 			if (!monitor_pick_probe(sm)) {
+-				monitor_stop(sm, now_ms);
++#if CONFIG_SCAN
++				if (sm->monitor_scan_visit)
++					monitor_next_scan_stop(sm, now_ms);
++				else
++#endif
++					monitor_stop(sm, now_ms);
+ 				return;
+ 			}
+ 			// No more probes. The last profile was FM, so an unidentified hit can listen here.
+@@ -10872,7 +10995,31 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
+ 		}
+ 	}
+ 	uint8_t before = scan->state;
+-	enum mc_action action = mc_session_poll(session, now_ms, sample, &monitor_ops, sm);
++	enum mc_action action = mc_poll(scan, now_ms, sample, monitor_allowed, sm);
++#if CONFIG_SCAN
++	if (sm->monitor_scan_visit && action == MC_TUNE) {
++		monitor_next_scan_stop(sm, now_ms);
++		return;
++	}
++	if (sm->monitor_scan_visit && action == MC_FOUND) {
++		if (scan_poll(&sm->scan, now_ms, true, true, true) == SCAN_ACT_STOP) {
++			scan_stop(sm, false, now_ms);
++			sm->monitor_scan_visit = false;
++		} else {
++			sm->view.scan_last_stop = sm->scan.kind == SCAN_VFO ? scan->hz : scan_zone_stop(sm);
++#if CODEPLUG_DM32_ZONE_SCAN
++			if (sm->scan_across_zones)
++				sm->view.scan_last_stop = RADIO_SCAN_ZONE_STOP | sm->monitor_saved_number;
++#endif
++			if (sm->set.scan_beep)
++				beep(sm, BEEP_SCAN_HOLD);
++			scan_publish(sm);
++		}
++	}
++#endif
++	action = mc_session_apply(session, action, &monitor_ops, sm);
++	if (action == MC_FOUND && scan->cfg.auto_digital)
++		sm->view.rssi_dbm = scan->peak;
+ 	if (action != MC_IDLE || before != scan->state)
+ 		monitor_view_update(sm);
+ }
+@@ -12669,6 +12816,10 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ 	if (scan_on(&sm->scan) && !sm->ptt && sm->view.state != RS_TX && sm->view.state != RS_TX_DENIED && !sm->hotspot) {
+ 		uint32_t steps = sm->scan.steps;
+ 		scan_service(sm, &st, now_ms);
++#if CONFIG_MONITOR_SCAN
++		if (sm->monitor_session.owns_rx)
++			return;
++#endif
+ 		if (sm->scan.steps != steps) {
+ 			outputs(sm);
+ 			return;		// retuned: this poll's readings belong to the last stop
+@@ -12893,13 +13044,8 @@ void radio_sm_tick(radio_sm_t *sm, uint32_t now_ms)
+ 		return;
+ 	}
+ 	if (sm->view.ch.mode == RADIO_MODE_AUTO && !sm->auto_suspended && !sm->view.scan &&
+-	    !radio_listen_band(sm->view.ch.rx_hz) && !sm->standby && !sm->hotspot && !sm->ptt) {
+-		uint32_t hz = sm->view.ch.rx_hz;
+-		struct mc_cfg cfg = { .lo = hz, .hi = hz, .step = 10, .threshold = -125,
+-			.filter = MC_DIGITAL, .auto_resume = true, .auto_digital = true };
+-		if (radio_sm_monitor_start(sm, &cfg, now_ms))
+-			return;
+-	}
++	    !sm->standby && !sm->hotspot && !sm->ptt && monitor_auto_start(sm, now_ms, false))
++		return;
+ #endif
+ 	sm->led_now = now_ms;
+ 	if (codeplug_kv_serial() != kv_seen) {
+@@ -12951,7 +13097,7 @@ void radio_sm_tick(radio_sm_t *sm, uint32_t now_ms)
+ 	}
+ #endif
+ #if CONFIG_SCAN
+-	scan_fast_zone_tick(sm, now_ms);
++	scan_fast_tick(sm, now_ms);
+ #endif
+ #if CONFIG_AIR_RAW
+ 	if (sm->bench_keyed) {
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index bc301bb..e0ab34a 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -333,7 +333,7 @@ typedef struct {
+ 	channel_t monitor_saved_ch;
+ 	uint32_t monitor_probe_ms, monitor_clock;
+ 	uint32_t monitor_hold_clear_ms;
+-	bool auto_suspended, auto_voice_header;
++	bool auto_suspended, auto_voice_header, monitor_scan_visit;
+ 	uint32_t auto_evidence_ms, auto_control_count;
+ 	uint16_t monitor_saved_number;
+ 	uint8_t monitor_probe, monitor_fm_polls;
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 576db05..a208a18 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13883,15 +13883,48 @@ static void test_dstar_memory(void)
+ #endif
+ 
+ #if CONFIG_MONITOR_SCAN
+-static void test_monitor_repeater_voice_without_lc(void)
++static void test_monitor_repeater_voice_without_lc(uint8_t kind, bool automatic)
+ {
+-	const struct mc_cfg cfg = { .lo = 438075000, .hi = 438087500, .step = 12500,
++	struct mc_cfg cfg = { .lo = 438075000, .hi = 438087500, .step = 12500,
+ 		.threshold = -90, .filter = MC_DIGITAL, .probe_mask = 1u << MC_DMR };
+ 	setup_codeplug();
++	if (kind == SCAN_ZONE) {
++		chans[4].kind = CODEPLUG_KIND_AUTO;
++		chans[4].mode = RADIO_MODE_AUTO;
++		chans[4].rx_hz = cfg.lo;
++	}
+ 	start();
+-	hw.st.rssi_dbm = -55;
+-	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
+-	run(100);
++	if (kind == SCAN_ZONE) {
++		req(RREQ_ZONE_POS, 1);
++		req(RREQ_SCAN, RSCAN_ZONE);
++		CHECK(sm.view.channel_number == 4 && sm.view.ch.mode == RADIO_MODE_AUTO);
++	} else if (kind == SCAN_VFO) {
++		req(RREQ_VFO_SET, cfg.hi);
++		req(RREQ_MODE, RADIO_MODE_AUTO);
++		radio_sm_request(&sm, &(radio_req_t){ RREQ_SCAN_VFO, cfg.lo, cfg.hi }, now);
++		CHECK(hw.rx_hz == cfg.lo && sm.view.scan == SCAN_VFO);
++		// An empty AUTO stop advances after one complete TDMA cycle plus settling.
++		hw.st.rssi_dbm = -145;
++		run(RADIO_SCAN_DMR_FALLBACK_MS);
++		CHECK(hw.rx_hz == cfg.hi && !sm.monitor_session.owns_rx);
++		run(RADIO_SCAN_DMR_FALLBACK_MS);
++		CHECK(hw.rx_hz == cfg.lo && !sm.monitor_session.owns_rx);
++	} else if (automatic) {
++		req(RREQ_VFO_SET, cfg.lo);
++		req(RREQ_MODE, RADIO_MODE_AUTO);
++		hw.st.rssi_dbm = -145;
++		run(140);
++		int tunes = hw.rx_calls;
++		run(500);
++		CHECK(sm.view.monitor_scan.state == MC_LISTEN && hw.rx_calls == tunes);
++	} else {
++		CHECK(radio_sm_monitor_start(&sm, &cfg, now));
++	}
++	// AUTO may start a probe on discriminator evidence below its RSSI threshold.
++	hw.st.rssi_dbm = automatic ? -132 : -55;
++	if (automatic)
++		hw.st.noise = 20;
++	run(kind == SCAN_OFF ? 100 : RADIO_POLL_MS);
+ 	CHECK(sim.cfg.repeater && sm.view.monitor_scan.state == MC_VERIFY);
+ 
+ 	// A repeater can transmit a full voice superframe without usable link control.
+@@ -13908,6 +13941,19 @@ static void test_monitor_repeater_voice_without_lc(void)
+ 	}
+ 	CHECK(dmr_call_view()->phase == DMR_CALL_PHASE_RX_VOICE && dmr_call_view()->caller.src == 0);
+ 	CHECK(sm.view.monitor_scan.state == MC_HELD && sm.view.monitor_scan.mode == MC_DMR);
++	if (kind != SCAN_OFF) {
++		CHECK(sm.view.scan_phase == SCAN_PH_HOLD);
++		CHECK(sm.view.scan_last_stop == (kind == SCAN_VFO ? cfg.lo : RADIO_SCAN_ZONE_STOP | 3u));
++	}
++	if (automatic) {
++		CHECK(sm.view.rssi_dbm == -132);
++		hw.st.rssi_dbm = -90;
++		run(70);
++		CHECK(sm.view.rssi_dbm == -90 && sm.view.monitor_scan.rssi_dbm == -90);
++		req(RREQ_PTT, 1);
++		req(RREQ_PTT, 0);
++		CHECK(sm.monitor_session.owns_rx && scan_hw_rx_only && hw.tx_calls == 0);
++	}
+ 	CHECK(sm.view.monitor_scan.cc == 7 && sm.view.monitor_scan.ts == 2);
+ 	CHECK(sm.view.monitor_scan.source[0] == '\0' && sm.view.monitor_scan.tg == UINT32_MAX);
+ 
+@@ -13925,7 +13971,21 @@ static void test_monitor_repeater_voice_without_lc(void)
+ 	CHECK(sm.view.monitor_scan.state == MC_HELD && hw.rx_hz == cfg.lo);
+ 	CHECK(!strcmp(sm.view.monitor_scan.source, "334001") && sm.view.monitor_scan.tg == 334);
+ 	CHECK(scan_hw_rx_only && hw.tx_calls == 0 && sim.tx_begins == 0);
+-	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++	if (kind == SCAN_VFO) {
++		// Cancel restores the original VFO and releases the RX-only session.
++		req(RREQ_SCAN, RSCAN_CANCEL);
++		CHECK(sm.view.vfo && hw.rx_hz == cfg.hi && !sm.view.scan && !scan_hw_rx_only);
++	} else if (kind == SCAN_ZONE) {
++		hw.st.rssi_dbm = -145;
++		hw.st.noise = 120;
++		for (unsigned elapsed = 0; sm.monitor_session.owns_rx && elapsed < 5000; elapsed += 25)
++			run(25);
++		CHECK(sm.view.scan == SCAN_ZONE && !scan_hw_rx_only && sm.view.channel_number != 4 &&
++		      sm.view.channel_number != 0);
++		req(RREQ_SCAN, RSCAN_STOP);
++	} else {
++		req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++	}
+ }
+ 
+ #if CONFIG_DMR_TRUNK_TX
+@@ -14038,6 +14098,23 @@ static void test_auto_digital(void)
+ }
+ #endif
+ 
++static void test_auto_leaves_unsynchronized_dmr(void)
++{
++	setup_codeplug();
++	start();
++	req(RREQ_VFO_SET, 438075000);
++	req(RREQ_MODE, RADIO_MODE_AUTO);
++	hw.st.rssi_dbm = -80;
++	run(100);
++	CHECK(sim.cfg.repeater && sm.view.monitor_scan.state == MC_VERIFY);
++	uint32_t first_probe = sm.monitor_probe_ms;
++	while (sim.cfg.repeater && now - first_probe < 550u)
++		run(10);
++	CHECK(!sim.cfg.repeater && sm.view.monitor_scan.state == MC_VERIFY);
++	CHECK(now - first_probe >= RADIO_SCAN_DMR_PROBE_MS && now - first_probe <= 500u);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++}
++
+ static void test_monitor_control(void)
+ {
+ 	const struct mc_cfg cfg = { .lo = 415665000, .hi = 415677500, .step = 12500,
+@@ -14611,7 +14688,11 @@ int main(int argc, char **argv)
+ 	test_startup();
+ #if CONFIG_MONITOR_SCAN
+ 	test_monitor_scan();
+-	test_monitor_repeater_voice_without_lc();
++	test_monitor_repeater_voice_without_lc(SCAN_OFF, false);
++	test_monitor_repeater_voice_without_lc(SCAN_OFF, true);
++	test_monitor_repeater_voice_without_lc(SCAN_VFO, true);
++	test_monitor_repeater_voice_without_lc(SCAN_ZONE, true);
++	test_auto_leaves_unsynchronized_dmr();
+ #if CONFIG_DMR_TRUNK_TX
+ 	test_auto_maps();
+ 	test_saved_auto_grant();
+diff --git a/tests/host/radioFeaturesTest.c b/tests/host/radioFeaturesTest.c
+index 22760c2..a187793 100644
+--- a/tests/host/radioFeaturesTest.c
++++ b/tests/host/radioFeaturesTest.c
+@@ -1747,6 +1747,22 @@ static void test_zone_scan_timing_options(void)
+ 	}
+ }
+ 
++static void test_adaptive_vfo_scan(void)
++{
++	start();
++	scan_locked = true;
++	req(RREQ_VFO_SET, 146000000);
++	req2(RREQ_SCAN_VFO, 146000000, 146100000);
++	uint32_t first = hw.rx_hz;
++	run(10);
++	CHECK(hw.rx_hz == first);
++	run(10);
++	CHECK(hw.rx_hz == first + 12500); // Both settled readings were quiet.
++	signal_on(0, hw.rx_hz, 30, no_tone);
++	run(100);
++	CHECK(hw.rx_hz == first + 12500 && sm.scan.phase == SCAN_PH_HOLD);
++}
++
+ static void test_adaptive_zone_scan(void)
+ {
+ 	start();
+@@ -5497,6 +5513,7 @@ int main(void)
+ 	test_zone_priority_resume_modes();
+ 	test_zone_scan_timing_options();
+ 	test_adaptive_zone_scan();
++	test_adaptive_vfo_scan();
+ 	test_fast_dmr_scan();
+ #if CONFIG_TONE_SCAN
+ 	test_tone_scan();

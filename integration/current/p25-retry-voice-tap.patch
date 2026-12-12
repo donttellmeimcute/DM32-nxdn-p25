@@ -1,0 +1,93 @@
+diff --git a/core/radio/phase2_radio.inc b/core/radio/phase2_radio.inc
+index 2ffb85a..d164e24 100644
+--- a/core/radio/phase2_radio.inc
++++ b/core/radio/phase2_radio.inc
+@@ -1,10 +1,12 @@
+ /* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 lyra XE1POC (changes) */
+ /* Called by the radio task with the Phase 1 provider stopped. */
+ static struct {
+ 	p2_pcm pcm;
+ 	uint32_t time;
+ 	uint32_t source;
+ 	bool active, tap, have_time, clear, playing, group_seen, test;
++	uint8_t retries;
+ } phase2;
+ 
+ static void phase2_mute(void)
+@@ -97,6 +99,7 @@ static void phase2_stop(void)
+ 	if (phase2.tap)
+ 		board.baseband->rx_stop();
+ 	phase2.active = phase2.tap = false;
++	phase2.retries = 0;
+ }
+ 
+ static void phase2_lcch(void *ctx, uint8_t slot, const uint8_t pdu[P2_LCCH_BYTES])
+@@ -109,6 +112,8 @@ static void phase2_start(p25_follow_t *f, bool control)
+ {
+ 	phase2.active = true;
+ 	phase2.tap = board.baseband->rx_start();
++	phase2.retries = phase2.tap ? 0 : 3;
++	phase2.time = hal_millis();	// next retry is timed in ms until the first audio sample
+ 	phase2.have_time = false;
+ 	phase2.source = 0;
+ 	p2_rx_init(&phase2.pcm.rx, control ? P2_RX_CONTROL : f->view.voice_slot, f->view.wacn, f->view.sysid, f->view.nac,
+@@ -123,8 +128,19 @@ static void phase2_poll(void)
+ 	int16_t pcm[64];
+ 	const hal_baseband_t *bb = board.baseband;
+ 
+-	if (!phase2.tap)
+-		return;
++	if (!phase2.tap) {
++		// The previous provider may still own the modem on the retune tick.
++		// Never open a muted/untuned session or reset the grant timer.
++		uint32_t ms = hal_millis();
++		if (!phase2.active || !phase2.retries || ms - phase2.time < 25u)
++			return;
++		phase2.time = ms;
++		phase2.retries--;
++		if (!bb->rx_start())
++			return;
++		phase2.tap = true;
++		phase2.retries = 0;
++	}
+ 	for (unsigned block = 0; block < 8; block++) {
+ 		uint32_t now = 0;
+ 		uint16_t n;
+diff --git a/tests/host/test_tdma_receive.inc b/tests/host/test_tdma_receive.inc
+index c14dd85..e2a8e82 100644
+--- a/tests/host/test_tdma_receive.inc
++++ b/tests/host/test_tdma_receive.inc
+@@ -1,4 +1,5 @@
+ /* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 lyra XE1POC (changes) */
+ #ifdef P2_TEST_TAP
+ #include "hal_baseband.h"
+ #include "radio/p2_selftest_wave.inc"
+@@ -11,10 +12,15 @@ static uint32_t p2_test_start_ms, p2_test_pos;
+ static uint32_t p2_test_offset_ms, p2_test_delay_ms;
+ static bool p2_test_receiving, p2_test_silent, p2_test_sync_fade;
+ static bool p2_test_tick_during_read;
++static unsigned p2_test_busy;
+ static uint32_t p2_test_last_read_ms;
+ 
+ static bool p2_test_start(void)
+ {
++	if (p2_test_busy) {
++		p2_test_busy--;
++		return false;
++	}
+ 	p2_test_start_ms = now + p2_test_delay_ms;
+ 	p2_test_pos = p2_test_offset_ms * 8u;
+ 	p2_test_receiving = true;
+@@ -130,6 +136,10 @@ static void test_p25_tdma_receive_case(uint32_t offset_ms, uint32_t delay_ms, ui
+ static void test_p25_tdma_receive(void)
+ {
+ 	test_p25_tdma_receive_case(0, 0, 70);
++	// A busy PCM provider at grant time must not lose the entire clear call.
++	p2_test_busy = 2;
++	test_p25_tdma_receive_case(0, 0, 70);
++	CHECK(p2_test_busy == 0);
+ 	// Join an active call after its PTT headers, allowing for receiver capture startup.
+ 	// Its checked group metadata must keep the grant while encryption sync is collected.
+ 	test_p25_tdma_receive_case(479, 120, 5);

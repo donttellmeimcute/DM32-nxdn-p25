@@ -7,9 +7,14 @@
 Unete a mi grupo de telegram <https://t.me/+fGNVb8mR-eliYmMx>
 
 Firmware abierto para el **Baofeng DM-32UV** con **DMR, P25, NXDN48, NXDN96, M17, YSF y D-STAR**.
-El VFO recibe **FM comercial** por encima de 88 MHz y por debajo de 108 MHz. Para escuchar **105.7 MHz**,
+El VFO recibe **FM comercial** desde 87.5 MHz hasta antes de 108 MHz. Para escuchar **105.7 MHz**,
 teclea **1 0 5 7** y pulsa **OK**. Funciona con **RX past bands** desactivado. A 108 MHz comienza la recepción AM.
-De **65 a 88 MHz** inclusive se puede recibir FM analógica con ancho de 12.5 o 25 kHz en VFO y canales guardados. Su sensibilidad requiere pruebas en el DM-32UV. Desde el 17 de noviembre de 2026 se compila sobre
+De **65 MHz hasta antes de 87.5 MHz** se puede recibir FM analógica con ancho de 12.5 o 25 kHz en VFO y canales guardados. Para escuchar **WFM OIRT de 65.8 a 74 MHz** en el VFO, cambia el ancho de banda en el menú rápido hasta ver **WFM**. La siguiente pulsación vuelve a 12.5 kHz. Este ajuste se conserva por VFO durante la sesión. Su sensibilidad requiere pruebas en el DM-32UV.
+
+En la pantalla principal de un solo VFO con texto normal, **RDS** muestra el PI, el nombre de la estación (PS) y RadioText cuando los transmite la emisora. Por ahora se muestran los caracteres ASCII imprimibles.
+Para probar la recepción pasiva de **iDAS Type D**, usa NXDN48 convencional en la frecuencia de salida del repetidor, activa DMon y selecciona RAN de recepción 0. La recepción se limita a esa frecuencia. La validación se hizo con tramas simuladas.
+
+Desde el 17 de noviembre de 2026 se compila sobre
 [RadioFoundry](https://github.com/RadioFoundry/RadioFoundry) actual (commit `e89121e9`), que ya trae P25 y NXDN, más
 los cambios de esta rama en [`integration/current/base.patch`](integration/current/base.patch). Deriva de
 [Open25-DM32](https://github.com/tylerwatt12/Open25-DM32) (tylerwatt12). La mantiene **lyra XE1POC**.
@@ -30,6 +35,22 @@ los cambios de esta rama en [`integration/current/base.patch`](integration/curre
 | M17 | Voz con Codec 2, selección de CAN y destino. Experimental |
 | YSF | System Fusion V/D-1, DN y VW |
 | D-STAR | DV simplex en el VFO y en memorias. Guardado verificado en software, con pruebas de RF pendientes |
+
+## Continuidad de audio FM
+
+El DM-32UV confirma la pérdida de señal durante dos lecturas antes de cerrar el audio FM, incluso en el cierre
+rápido. Esto evita que un pico aislado de ruido interrumpa la voz. La doble escucha también conserva una respuesta
+FM que empieza justo antes de comprobar el otro canal. Las regresiones se reproducen y verifican en software;
+la confirmación en el radio sigue pendiente. [Detalles y prueba de recepción](docs/fm-rx-continuity.md).
+
+## Talk Around y acceso directo al VFO
+
+En **Ajustes → Teclas**, puedes asignar **Modo directo (Talk Around)** a la pulsación corta
+o larga de una tecla programable. En un canal convencional FM o DMR con desplazamiento,
+transmite en la frecuencia de recepción. Pulsa la tecla otra vez para recuperar el desplazamiento.
+
+Mantén pulsado **Back** para ir al VFO que ya tienes configurado en el radio.
+La pulsación corta sigue retrocediendo en los menús.
 
 ## Editor de codeplug DM-32UV y DM-36
 
@@ -90,6 +111,14 @@ python tools/capture_rx.py dmr recepcion.jsonl --port COM4
 ```
 
 Para C4FM o FM, cambia `dmr` por `ysf` o `fm`. El archivo conserva la revisión RF cuando el firmware la informa, las frecuencias y los contadores antes, durante y después del fallo. Una captura DMR permite distinguir señal sin llamadas decodificadas de llamadas descartadas por CC o TS. La captura YSF incluye las interrupciones en la entrega de símbolos de transmisión. Puedes adjuntar el archivo a la issue y anotar el instante del fallo.
+
+### Codeplugs grandes en el DM-32UV
+
+El editor web puede repartir los ajustes RFKV entre dos sectores de 4 KiB. El segundo almacena únicamente etiquetas de modo por canal. Los sistemas y las claves permanecen en el sector principal. La capacidad útil combinada llega a 8,160 bytes, según el tamaño de los registros.
+
+Antes de programar, guarda un respaldo completo. Usa el firmware y el editor con soporte de continuación y acceso completo por cable. Los archivos grandes se pueden guardar y abrir sin conexión. Un firmware que no indique compatibilidad no podrá recibirlos desde el editor. Para cambiar las etiquetas de canal de un archivo ampliado, usa el editor. Una vez ampliado, reduce el archivo a un sector antes de volver a una versión anterior.
+
+El primer sector adicional está en `0xF000`. Para cambiar sus registros, el editor alterna con `0xD000` y se detiene si el espacio contiene datos ajenos. Comprueba el bloque nuevo antes de cambiar el enlace del sector principal `0xE000`. La recuperación ante desconexiones protege los ajustes RFKV. El resto del codeplug se programa por bloques independientes.
 
 ## Programación con CHIRP
 
@@ -196,7 +225,7 @@ pierde, por ahora:
 | Antes | Ahora |
 |---|---|
 | Cuatro claves AES en EEPROM (`0x7C00`) y la clave por canal en el byte `0x32` | Las claves van en el llavero del codeplug (CPS web, pestaña Radio). **Vuelve a cargar tus claves** después de actualizar y revisa los canales que tenían AES |
-| P25 fase 2 (TDMA) | [Compilación experimental para canales P25T](docs/p25-phase2.md). TX requiere un perfil de RF medido. |
+| P25 fase 2 (TDMA) | [Compilación experimental para canales P25T](docs/p25-phase2.md). Incluye TX a baja potencia con la calibración de fábrica del DM‑32UV RF‑B. |
 | AES-256 en DMR por canal (byte `0x32`) | Selección por canal en el editor y en la radio. **Predeterminado de la radio** usa el ajuste general de privacidad |
 | Tema «Rosa», mensajes DMR de texto libre | El tema Rosa volvió como capa Kawaii (`CONFIG_UI_KAWAII`, `7c972f0`): tema rosa claro en toda la UI y foto de arranque. Los mensajes DMR de texto libre de la serie vieja siguen fuera; lo que trae esta base es DMR SMS/TMS de RadioFoundry |
 
@@ -254,6 +283,9 @@ Si necesitas el archivo original, Baofeng ofrece el [firmware oficial DM-32UV v1
 
 ## D-STAR DV experimental
 
+El DM‑32UV RF‑A usa el nuevo perfil de transmisión GMSK de ±2100 cuentas del archivo de prueba.
+El perfil RF‑B conserva su nivel de ±1900 cuentas. Las dos revisiones se detectan al arrancar.
+
 Selecciona **D-STAR** en **Canales → Editar canal → Modo** y mantén **OK** para guardar.
 En el VFO se puede elegir en **Menú rápido → Modo**. En el [CPS web](https://donttellmeimcute.github.io/dm32-web-cps-flasher/codeplug/),
 abre un canal, elige **D-STAR** en **Modo** y escribe el codeplug. Para NXDN, la opción **Velocidad** del editor permite
@@ -273,6 +305,11 @@ make -C build/current/tests/host voiceCipherTest nxdnEngineTestAes p25EngineTest
 ```
 
 La imagen queda en `build/current/build/dm32/rfoundry_dm32.bin`. Detalle del cifrado: `docs/spec/air-encryption.md` dentro del árbol `build/current`.
+
+**Burbujas rosa** es el estilo visual predeterminado. En **Ajustes › Pantalla › Estilo visual** hay nueve
+paletas de burbujas más y se pueden elegir los diseños anteriores. RadioFoundry y Factory Classic usan rosa
+con el tema predeterminado. Noche, Alto contraste y Negro/naranja siguen disponibles como temas de pantalla.
+P25 Fase 2 usa las mismas paletas con una variante compacta que reutiliza los menús y la doble escucha existentes.
 
 El flasher ofrece **Completa**, **Multimodo** (FM, DMR, P25, NXDN y YSF) y **DMR + FM**. Las tres conservan APRS.
 Para compilar una de ellas, usa `--variant full`, `--variant multimode` o `--variant dmr-fm`. Las variantes reducidas
@@ -315,6 +352,8 @@ Apoyar en Ko-fi o regalar un radio es apoyar mi tiempo de desarrollo. El firmwar
 - **RadioFoundry**: The RadioFoundry Authors (MIT; avisos conservados en el parche).
 - Fila de modo con AM, recepción ampliada, DMon en P25/NXDN, AES-256 en DMR/P25/NXDN, tonos de permiso estilo Motorola y la
   serie anterior: **lyra XE1POC**.
+- **9V1BF** ayudó a mejorar D-STAR con capturas de RF y pruebas de interoperabilidad con el IC-705.
+- **Jim Ancona (N1ADJ)** y el **M17 Project**: suite de conformidad y vectores usados en la [prueba local de CRC‑16 de M17](docs/m17-crc-conformance.md).
 
 El proyecto se distribuye bajo [GPL-3.0-or-later](LICENSE) salvo que un archivo indique otra cosa (el código de RadioFoundry es MIT). Procedencia de cada fuente: [docs/licenses.md](docs/licenses.md).
 

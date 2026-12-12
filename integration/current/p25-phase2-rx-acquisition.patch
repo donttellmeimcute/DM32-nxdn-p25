@@ -1,0 +1,712 @@
+diff --git a/core/radio/phase2_radio.inc b/core/radio/phase2_radio.inc
+--- a/core/radio/phase2_radio.inc
++++ b/core/radio/phase2_radio.inc
+@@ -22,13 +22,14 @@
+ static void phase2_mac(void *ctx, uint8_t slot, const p2_mac *mac)
+ {
+ 	p25_follow_t *f = ctx;
+-	(void)slot;
++	bool accepted = false;
+ 	if (phase2_uplink_mac(mac))
+ 		return;
+ 	switch (mac->opcode) {
+ 	case P2_MAC_PTT:
+ 		phase2_mute();
+ 		phase2.clear = mac->algid == P2_ALGID_CLEAR && mac->group == f->view.tg;
++		accepted = phase2.clear;
+ 		if (phase2.clear)
+ 			phase2.source = mac->source;
+ 		break;
+@@ -38,6 +39,7 @@
+ 				phase2_mute();
+ 			} else {
+ 				phase2.group_seen = true;
++				accepted = !phase2.pcm.rx.ch[slot].encrypted;
+ 				phase2.source = mac->user_source ? mac->user_source : (uint32_t)mac->user_suid & 0xFFFFFFu;
+ 			}
+ 		}
+@@ -56,6 +58,10 @@
+ 	default:
+ 		break;
+ 	}
++	// A checked group message confirms this grant while late entry still waits for a complete ESS cycle.
++	// Keep its receiver time alive without opening audio before the clear-voice checks succeed.
++	if (accepted && !phase2.test)
++		p25_follow_tdma_voice(f, phase2.source, hal_millis());
+ }
+ 
+ static void phase2_frame(void *ctx, uint8_t slot, const uint8_t frame[P2_VCW_BYTES], bool encrypted)
+diff --git a/drivers/modem/hrc7000/hrc7000_air.c b/drivers/modem/hrc7000/hrc7000_air.c
+--- a/drivers/modem/hrc7000/hrc7000_air.c
++++ b/drivers/modem/hrc7000/hrc7000_air.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // The HR_C7000 as an air interface provider and receive tap (see hrc7000_air.h; docs/spec/modem-hrc7000.md 10)
+ #include <stddef.h>
+ #include <string.h>
+@@ -116,7 +117,7 @@
+ 
+ // --- The receive copy (10.1) ---
+ 
+-// The time of sample i: the halves are whole in the ring, each stamped when its interrupt came
++// The time of sample i: the halves are whole in the ring, with one timestamp per half.
+ static uint32_t sample_time(const hrc7000_air_t *a, uint32_t i)
+ {
+ 	return a->t_half[(i / HALF) % 2u] + (i % HALF) * SAMPLE_US;
+@@ -193,9 +194,21 @@
+ 	}
+ 	if (hrc7000_fm_rx_audio(a->dev, &a->buf->ring[h % HRC7000_AIR_RING]) == 0) {
+ 		a->st.no_half++;
++		a->gap = true;
+ 		return;
+ 	}
+ 	uint32_t first = t - (HALF - 1u) * SAMPLE_US;
++	if (a->tap && !a->gap) {
++		// IRQ latency is not a hole in the ADC stream. Keep the tap's sample clock
++		// across intact halves; a missing half exceeds the provider's time accuracy.
++		uint32_t expected = sample_time(a, h - 1u) + SAMPLE_US;
++		int32_t delta = (int32_t)(first - expected);
++		if (delta >= -(int32_t)HRC7000_AIR_TIME_US && delta <= (int32_t)HRC7000_AIR_TIME_US) {
++			first = expected;
++		} else {
++			a->gap = true;
++		}
++	}
+ 	if (a->tap && a->tap_trimming) {
+ 		unsigned trim = p2_rx_trim(first, a->tap_valid_us, HALF);
+ 		a->t_copy = t;
+@@ -206,7 +219,7 @@
+ 		a->tap_trimming = false;
+ 	}
+ #ifdef P2_STREAM_RX
+-	if (!p2_rx_finish_early(a, h, t)) {
++	if (!p2_rx_finish_early(a, h)) {
+ 		a->t_copy = t;
+ 		return;
+ 	}
+@@ -442,6 +455,12 @@
+ 	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+ 	if (n > max) {
+ 		n = max;
++	}
++	// A timed read has one timestamp. Leave any gap inside the queued samples
++	// for the next read, where its new sample time makes the loss visible.
++	uint32_t left = HALF - t % HALF;
++	if (n > left && a->gap_half[((t + left) / HALF) % 2u]) {
++		n = left;
+ 	}
+ 	for (uint32_t i = 0; i < n; i++) {
+ 		buf[i] = a->buf->ring[(t + i) % HRC7000_AIR_RING];
+diff --git a/drivers/modem/hrc7000/p2_rx_stream.inc b/drivers/modem/hrc7000/p2_rx_stream.inc
+--- a/drivers/modem/hrc7000/p2_rx_stream.inc
++++ b/drivers/modem/hrc7000/p2_rx_stream.inc
+@@ -1,4 +1,5 @@
+ /* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 lyra XE1POC (changes) */
+ /* Called with the modem IRQ masked. DMA continues into the other half. */
+ uint16_t hrc7000_air_tap_read_early(hrc7000_air_t *a, int16_t *pcm, uint16_t max, uint32_t *first_us)
+ {
+@@ -28,21 +29,19 @@
+     if ((r(a, C7_FM_ADDR_SW) & 3u) != finished || (r(a, C7_SYS_INTERP_LIST) & C7_SYS_FM_RX))
+         return 0;
+ 
+-    *first_us = a->t_copy + (delivered + 1u) * SAMPLE_US;
++    *first_us = sample_time(a, head - 1u) + (delivered + 1u) * SAMPLE_US;
+     a->tap_early_count = (uint8_t)(delivered + count);
+     a->tap_early_half = (uint8_t)half;
+     return (uint16_t)count;
+ }
+ 
+-static inline bool p2_rx_finish_early(hrc7000_air_t *a, uint32_t head, uint32_t now_us)
++static inline bool p2_rx_finish_early(hrc7000_air_t *a, uint32_t head)
+ {
+     unsigned delivered = a->tap_early_count;
+     if (!a->tap || !delivered)
+         return true;
+     a->tap_early_count = 0;
+-    uint32_t elapsed = now_us - a->t_copy;
+-    if ((r(a, C7_FM_ADDR_SW) & 3u) != a->tap_early_half ||
+-        elapsed < HALF * SAMPLE_US - SAMPLE_US || elapsed > HALF * SAMPLE_US + SAMPLE_US) {
++    if (a->gap || (r(a, C7_FM_ADDR_SW) & 3u) != a->tap_early_half) {
+         a->gap = true;
+         return false;
+     }
+diff --git a/docs/spec/p25-trunking.md b/docs/spec/p25-trunking.md
+--- a/docs/spec/p25-trunking.md
++++ b/docs/spec/p25-trunking.md
+@@ -1,5 +1,6 @@
+ <!-- SPDX-License-Identifier: MIT -->
+ <!-- Copyright (c) 2026 The RadioFoundry Authors -->
++<!-- Copyright (c) 2026 lyra XE1POC (changes) -->
+ 
+ # P25 trunking
+ 
+@@ -175,7 +176,7 @@
+ |---|---|
+ | Service options say protected, and `P25_FOLLOW_SKIP_ENC` | not followed (view: refused ENC). Its repeated grants and its updates are skipped while they keep coming (1.5 s apart at most) |
+ | Its identifier unknown | not followed (view: refused NO_IDEN); followed once the identifier arrives |
+-| A TDMA identifier other than single-slot full rate | not followed (view: refused TDMA): the voice path plays Phase 1 only |
++| A TDMA identifier other than single-slot full rate | followed only by a Phase 2 receive build with two slots and a known WACN, system ID, and NAC; otherwise refused TDMA |
+ | A group grant whose source is our own unit | not followed: not a call to listen to. As the answer to our voice request it is taken by the transmit side (5) |
+ | A call left on its terminator | its updates are not followed for 1.5 s; a new grant is |
+ | Voice channel with no decoded voice units | it cools down for 5 s without arming talk group hold |
+@@ -189,6 +190,12 @@
+ 
+ Timers (`p25_follow.h`): dwell 600 ms, identity 4 s, control channel lost 1 s, backoff 2 s to 30 s, rejoin 1.5 s,
+ voice lost 1 s (`cfg.voice_lost_ms`), longest call 120 s (`cfg.call_max_ms`).
++
++In a Phase 2 receive build, a CRC-checked clear `MAC_PTT` or `MAC_ACTIVE` Group Voice Channel User for the granted
++group refreshes voice-channel activity while late entry collects a complete ESS. Only the selected logical slot
++reaches this path. A wrong group, encrypted service option, or known encrypted ESS does not refresh activity.
++Refreshing the follower does not open the audio gate: the receiver still requires matching clear-call information
++before sending AMBE frames to the voice sink. The existing voice-loss and longest-call timers remain in force.
+ 
+ The view (`p25_follow_view`, a consistent copy for another task): state, the control channel tried or held, its NAC,
+ WACN, system, RFSS, site, the call followed (group, source, target, encrypted), identifiers known, control channels
+diff --git a/docs/spec/modem-hrc7000.md b/docs/spec/modem-hrc7000.md
+--- a/docs/spec/modem-hrc7000.md
++++ b/docs/spec/modem-hrc7000.md
+@@ -1,4 +1,5 @@
+ <!-- SPDX-License-Identifier: MIT -->
++<!-- Copyright (c) 2026 lyra XE1POC (changes) -->
+ # HR_C7000 as a DMR modem
+ 
+ How the baseband inside the HR_C7000 SoC is driven as a DMR Tier II layer-2 modem and as an FM modem: registers,
+@@ -1097,13 +1098,19 @@
+ |---|---|
+ | Save | SYS_INTERP_MASK, FM_BANDWIDTH, FM_DEV_COEF |
+ | Copy set-up | TXRX 0, SLOTON 0, LAYER2_CONTROL 0xC0, FM_PTT 0, AUDIO_CONTROL FM playback (b6) off, FM_BANDWIDTH 0x00 (band-pass off, 12.5 kHz), FM_DEV_COEF 0x40A25, WORK_MODE 0x80, SYS_INTERP_CLEAR and MASK = bit 14 + bit 12 |
+-| Each half | Bit 14: the half FM_ADDR_SW names into a 512-sample ring (two halves), stamped with the interrupt's time less 255 samples. A half that finds the ring full is dropped and the next one is flagged as a gap |
++| Each half | Bit 14: the half FM_ADDR_SW names into a 512-sample ring (two halves), initially stamped with the interrupt's time less 255 samples. In tap mode, intact halves follow the sample count while this estimate remains within the provider's 2 ms timing bound; a discontinuity re-anchors the timestamp. A half that finds the ring full is dropped and the next one is flagged as a gap |
+ | Watchdog | No half for 200 ms while receiving, not suspended: SYS_INTERP_LIST to SYS_INTERP_CLEAR, the copy set-up again, the next half a gap; the glue unmasks the modem sources (3.3, `airp.copy_restarts`) |
+ | Session | The modem task feeds each half to the soft modem (`core/air/air_softmodem.h`), resetting it at a flagged half; its chunks go out as `AIR_EV_RX` |
+ | Undo | Mask, band and coefficient back; TXRX 0, WORK_MODE 0x80 then 0x6E, LAYER2_CONTROL 0xC0, TXRX 0xC00000 then 0. A mode change before the undo leaves the band and coefficient to the next FM entry and puts back only the mask (only power-on writes it otherwise) |
+ 
+ FM playback off keeps the copy off the speaker (hal_air.h rule 1); in DMR the speaker carries the codec's PCM.
+ `hrc_baseband` reports 8000 Hz, one channel, 0-3000 Hz, counts per kHz unknown (10.4).
++
++The receive tap uses the same sample clock for an early prefix and its completed half. Interrupt latency within
++the timing bound does not imply lost samples. Missing halves, invalid hardware half selection, overrun, hold/resume,
++and watchdog restart remain explicit gaps. A timed tap read stops before an interior gap so its single timestamp
++cannot hide a discontinuity. Ordinary AIR session timestamps and the actual interrupt time used by the watchdog
++are unchanged.
+ 
+ ### 10.2 Transmit: the physical layer
+ 
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -231,6 +231,10 @@
+ 
+ p25TrunkTest: p25TrunkTest.c test_tdma_access.inc $(P25TRUNK) $(P25TDMA) $(wildcard $(CORE)/p25/*.h) $(wildcard $(CORE)/air/*.h) $(ROOT)/hal/hal_air.h
+ 	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_AIR=1 -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -o $@ p25TrunkTest.c $(P25TRUNK) $(P25TDMA) -lm
++
++TESTS += phase2ReceiveGateTest
++phase2ReceiveGateTest: phase2ReceiveGateTest.c $(CORE)/radio/phase2_radio.inc $(P25TRUNK) $(P25TDMA)
++	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -Werror -DCONFIG_AIR=1 -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -o $@ phase2ReceiveGateTest.c $(P25TRUNK) $(P25TDMA) -lm
+ 
+ # The P25 voice path: engine frames through the full-rate decoder to PCM blocks (core/p25/p25Voice.c)
+ TESTS   += p25VoiceTest
+@@ -683,8 +687,9 @@
+ 	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -o $@ boardBandTest.c
+ 
+ run: run-core
+-run-core: cwAudioTest radioCoreTest radioCoreTestNoVfoDmr radioCoreTestP25 radioCoreTestP25T radioCoreTestNxdn radioCoreTestNxdnScrambler radioCoreTestP25Nxdn radioCoreTestYsf radioCoreTestM17 radioCoreTestM17Up radioCoreTestAprs radioCoreTestAprsDmr radioFeaturesTest radioFeaturesTestNoDual roamTest radioListenBandsTest radioListenBandsTestMonitor inputTest switchFollowTest aprsRadioTest aprsRadioMdcTest quadratureTest serialmicTest miclevelTest resampleTest \
++run-core: phase2ReceiveGateTest cwAudioTest radioCoreTest radioCoreTestNoVfoDmr radioCoreTestP25 radioCoreTestP25T radioCoreTestNxdn radioCoreTestNxdnScrambler radioCoreTestP25Nxdn radioCoreTestYsf radioCoreTestM17 radioCoreTestM17Up radioCoreTestAprs radioCoreTestAprsDmr radioFeaturesTest radioFeaturesTestNoDual roamTest radioListenBandsTest radioListenBandsTestMonitor inputTest switchFollowTest aprsRadioTest aprsRadioMdcTest quadratureTest serialmicTest miclevelTest resampleTest \
+           rx2LinkTest keyassignTest powerSwitchTest powerKeyTest boardBandTest batteryTest aesTest voiceCipherTest
++	./phase2ReceiveGateTest
+ 	./cwAudioTest
+ 	./aprsRadioTest
+ 	./aprsRadioMdcTest
+@@ -1449,3 +1454,4 @@
+ # chip (the soft modem is the test's own stand-in: airSoftmodemTest covers the real one)
+ TESTS   += hrc7000AirTest
++hrc7000AirTest: CFLAGS += -I$(ROOT)/platform/hrc7000
+ hrc7000AirTest: hrc7000AirTest.c fuzz.h $(HRC7)/hrc7000_air.c $(HRC7)/hrc7000_air.h $(HRC7)/hrc7000_dmr.c $(HRC7)/hrc7000.c $(ROOT)/hal/hal_air.h $(CORE)/dmr/call/dmr_lc.c
+diff --git a/tests/host/test_tdma_receive.inc b/tests/host/test_tdma_receive.inc
+--- a/tests/host/test_tdma_receive.inc
++++ b/tests/host/test_tdma_receive.inc
+@@ -8,25 +8,29 @@
+ _Static_assert(P2_END_AT_MS * 8u + sizeof p2_end_tail == sizeof p2_fixture, "Phase 2 fixture tail");
+ 
+ static uint32_t p2_test_start_ms, p2_test_pos;
++static uint32_t p2_test_offset_ms, p2_test_delay_ms;
+ static bool p2_test_receiving, p2_test_silent;
+ 
+ static bool p2_test_start(void)
+ {
+-	p2_test_start_ms = now;
+-	p2_test_pos = 0;
++	p2_test_start_ms = now + p2_test_delay_ms;
++	p2_test_pos = p2_test_offset_ms * 8u;
+ 	p2_test_receiving = true;
+ 	return true;
+ }
+ 
+ static void p2_test_stop(void) { p2_test_receiving = false; }
+ static uint32_t p2_test_now_us(void) { return now * 1000u; }
+-static uint32_t p2_test_sample_us(void) { return p2_test_start_ms * 1000u + p2_test_pos * 125u; }
++static uint32_t p2_test_sample_us(void)
++{
++	return p2_test_start_ms * 1000u + (p2_test_pos - p2_test_offset_ms * 8u) * 125u;
++}
+ 
+ static uint16_t p2_test_read(int16_t *pcm, uint16_t max)
+ {
+-	if (p2_test_silent)
++	if (p2_test_silent || (int32_t)(now - p2_test_start_ms) < 0)
+ 		return 0;
+-	uint32_t available = (now - p2_test_start_ms) * 8u;
++	uint32_t available = (now - p2_test_start_ms + p2_test_offset_ms) * 8u;
+ 	if (available > sizeof p2_fixture)
+ 		available = sizeof p2_fixture;
+ 	uint16_t n = 0;
+@@ -49,8 +53,10 @@
+ #include "dmr/ambe/ambeFec.h"
+ #include "p25p2/uplink_session.h"
+ 
+-static void test_p25_tdma_receive(void)
+-{
++static void test_p25_tdma_receive_case(uint32_t offset_ms, uint32_t delay_ms, uint32_t minimum_frames)
++{
++	p2_test_offset_ms = offset_ms;
++	p2_test_delay_ms = delay_ms;
+ 	const radio_p25_view_t *v = &sm.view.p25;
+ 	ambe_voice_stats_t before, after;
+ 	const uint16_t sysid = 0x3A5, tg = 1234;
+@@ -85,18 +91,34 @@
+ 		run(5);
+ 	CHECK(hw.rx_hz == TS_VOICE && p2_test_receiving && !v->phase2);
+ 	site.grant_tg = 0;
+-	run(1200);
++	if (offset_ms) {
++		run(1020);
++		CHECK(p2_test_receiving && v->trunk == RADIO_P25_TRUNK_VOICE && hw.rx_hz == TS_VOICE);
++		CHECK(!(v->flags & RADIO_P25_PLAYED));
++		run(180);
++	} else {
++		run(1200);
++	}
+ 	CHECK(v->phase2 && sm.view.state == RS_RX && v->dst == tg && (v->flags & RADIO_P25_PLAYED));
+-	run(p2_test_start_ms + P2_END_AT_MS + 235u - now);
++	run(p2_test_start_ms + P2_END_AT_MS - offset_ms + 235u - now);
+ 	CHECK(p2_test_receiving && v->trunk == RADIO_P25_TRUNK_VOICE && hw.rx_hz == TS_VOICE);
+ 	run(165);
+ 	ambeVoiceGetStats(&after);
+-	CHECK(after.rx_frames - before.rx_frames >= 70);
++	CHECK(after.rx_frames - before.rx_frames >= minimum_frames);
+ 	CHECK(!v->phase2 && !p2_test_receiving && v->trunk == RADIO_P25_TRUNK_CONTROL && hw.rx_hz == TS_CC1);
+ 	CHECK(hw.tx_calls == 0);
+ 
+ 	req(RREQ_ZONE_POS, 0);
+ 	site.on = false;
++}
++
++static void test_p25_tdma_receive(void)
++{
++	test_p25_tdma_receive_case(0, 0, 70);
++	// Join an active call after its PTT headers, allowing for receiver capture startup.
++	// Its checked group metadata must keep the grant while encryption sync is collected.
++	test_p25_tdma_receive_case(479, 120, 5);
++	p2_test_offset_ms = p2_test_delay_ms = 0;
+ }
+ 
+ static p2_slot_clock p2_test_clock(uint32_t anchor, uint32_t tick)
+diff --git a/tests/host/phase2ReceiveGateTest.c b/tests/host/phase2ReceiveGateTest.c
+new file mode 100644
+--- /dev/null
++++ b/tests/host/phase2ReceiveGateTest.c
+@@ -0,0 +1,127 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Copyright (c) 2026 lyra XE1POC
++// Exercise the radio's actual Phase 2 receive callbacks without a physical modem or speaker.
++#include <stdio.h>
++#include <string.h>
++#include "board.h"
++#include "hal_time.h"
++#include "air/air_session.h"
++#include "dmr/ambe/ambeVoice.h"
++#include "p25/p25_follow.h"
++#include "p25p2/p2_pcm.h"
++
++static unsigned checks, failures, audio_frames;
++static uint32_t clock_ms;
++#define CHECK(c) do { checks++; if (!(c)) { failures++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
++
++uint32_t hal_millis(void) { return clock_ms; }
++static bool capture_start(void) { return true; }
++static void capture_stop(void) {}
++static uint16_t capture_read(int16_t *pcm, uint16_t size) { (void)pcm; (void)size; return 0; }
++static uint32_t capture_time(void) { return clock_ms * 1000u; }
++static const hal_baseband_t capture = {
++	.rx_rate_hz = 8000, .rx_channels = 1,
++	.rx_start = capture_start, .rx_stop = capture_stop, .rx_read = capture_read,
++	.rx_time_us = capture_time,
++};
++const board_t board = { .baseband = &capture };
++
++static void audio_begin(const dmr_caller_t *caller, void *ctx) { (void)caller; (void)ctx; }
++static void audio_frame(const uint8_t *frame, void *ctx) { (void)frame; (void)ctx; audio_frames++; }
++static void audio_end(void *ctx) { (void)ctx; }
++static const dmr_voice_sink_t audio_sink = {
++	.begin = audio_begin, .frame = audio_frame, .end = audio_end,
++};
++const dmr_voice_sink_t *ambeVoiceSink(void) { return &audio_sink; }
++void ambeVoiceStop(void) {}
++
++static air_tx_state_t phase2_tx = AIR_TX_IDLE;
++static bool phase2_uplink_mac(const p2_mac *mac) { (void)mac; return false; }
++static void phase2_resume_capture(uint32_t first_us) { (void)first_us; }
++#include "radio/phase2_radio.inc"
++
++static void begin(p25_follow_t *f, uint8_t slot)
++{
++	static const p25_follow_cfg_t cfg;
++	phase2_stop();
++	memset(&phase2, 0, sizeof phase2);
++	memset(f, 0, sizeof *f);
++	f->cfg = &cfg;
++	f->view.state = P25_FOLLOW_VOICE;
++	f->view.voice_tdma = true;
++	f->view.voice_slot = slot;
++	f->view.tg = 1234;
++	f->view.wacn = 0xBEE00;
++	f->view.sysid = 0x3A5;
++	f->view.nac = 0x293;
++	f->t_good = 100;
++	clock_ms = 200;
++	audio_frames = 0;
++	phase2_start(f, false);
++	phase2_poll();
++}
++
++static void test_active(uint8_t slot)
++{
++	static const struct {
++		uint16_t group;
++		uint8_t service;
++		bool encrypted, other_encrypted, accepted;
++	} cases[] = {
++		{ 1234, 0, false, false, true },
++		{ 1235, 0, false, false, false },
++		{ 1234, P2_SVC_ENCRYPTED, false, false, false },
++		{ 1234, 0, true, false, false },
++		{ 1234, 0, false, true, true },
++	};
++	for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
++		p25_follow_t f;
++		begin(&f, slot);
++		phase2.pcm.rx.ch[slot].encrypted = cases[i].encrypted;
++		phase2.pcm.rx.ch[slot].ess_valid = cases[i].encrypted;
++		phase2.pcm.rx.ch[slot ^ 1u].encrypted = cases[i].other_encrypted;
++		p2_mac mac = {
++			.opcode = P2_MAC_ACTIVE, .user = true, .user_group = cases[i].group,
++			.user_source = 4321, .svc = cases[i].service,
++		};
++		phase2_mac(&f, slot, &mac);
++		CHECK(f.t_good == (cases[i].accepted ? clock_ms : 100u));
++		CHECK(f.voice_heard == cases[i].accepted);
++		CHECK(!phase2.playing && !audio_frames);
++		// Even accepted metadata does not open the speaker before a complete clear ESS.
++		phase2_frame(&f, slot, p2_silence_vcw, cases[i].encrypted);
++		CHECK(!audio_frames);
++		phase2.pcm.rx.ch[slot].ess_valid = true;
++		phase2_frame(&f, slot, p2_silence_vcw, cases[i].encrypted);
++		CHECK(audio_frames == (cases[i].accepted ? 1u : 0u));
++	}
++}
++
++static void test_ptt(uint8_t slot)
++{
++	for (unsigned i = 0; i < 3; i++) {
++		p25_follow_t f;
++		begin(&f, slot);
++		p2_mac mac = {
++			.opcode = P2_MAC_PTT, .source = 4321,
++			.group = i == 1 ? 1235 : 1234,
++			.algid = i == 2 ? 0x84 : P2_ALGID_CLEAR,
++		};
++		phase2_mac(&f, slot, &mac);
++		CHECK(f.t_good == (i == 0 ? clock_ms : 100u));
++		CHECK(!audio_frames);
++		phase2_frame(&f, slot, p2_silence_vcw, i == 2);
++		CHECK(audio_frames == (i == 0 ? 1u : 0u));
++	}
++}
++
++int main(void)
++{
++	for (uint8_t slot = 0; slot < 2; slot++) {
++		test_active(slot);
++		test_ptt(slot);
++	}
++	phase2_stop();
++	printf("# phase2ReceiveGateTest: %u checks, %s\n", checks, failures ? "FAILED" : "PASSED");
++	return failures ? 1 : 0;
++}
+diff --git a/tests/host/hrc7000AirTest.c b/tests/host/hrc7000AirTest.c
+--- a/tests/host/hrc7000AirTest.c
++++ b/tests/host/hrc7000AirTest.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // HR_C7000 air interface provider and receive tap (drivers/modem/hrc7000/hrc7000_air.c; docs/spec/modem-hrc7000.md 10)
+ // on plain arrays standing in for the modem registers and buffers, with a stub soft modem that records what it is fed:
+ // the copy set-up and its undoing, every sample once and in order from the interrupt to the tap and the soft modem,
+@@ -12,4 +13,5 @@
+ #include "modem/hrc7000/hrc7000_air.h"
++#include "p2_modem_link.h"
+ #include "fuzz.h"
+ 
+ static int failures, checks;
+@@ -145,11 +147,11 @@
+ static uint16_t gen;	// the next sample value (15 bits)
+ static uint8_t next_sw = 1;
+ 
+-// The copy fills a half and raises system interrupt bit 14
+-static void copy_half(void)
+-{
+-	now += 32000;
+-	uint32_t t0 = now - (HALF - 1u) * 125u;
++// The ADC fills a half at completed_us; the CPU may service its interrupt later.
++static void copy_half_at(uint32_t completed_us, uint32_t latency_us, bool interrupt)
++{
++	now = completed_us + latency_us;
++	uint32_t t0 = completed_us - (HALF - 1u) * 125u;
+ 	uint32_t base = C7_FM_RX_AUDIO + (next_sw - 1u) * HALF * 2u;
+ 	for (uint32_t i = 0; i < HALF; i++) {
+ 		uint16_t v = gen;
+@@ -161,9 +163,13 @@
+ 	REG(C7_FM_ADDR_SW) = next_sw;
+ 	next_sw = next_sw == 1 ? 2 : 1;
+ 	REG(C7_SYS_INTERP_LIST) = C7_SYS_FM_RX;
+-	hrc7000_air_isr_sys(A);
++	if (interrupt) {
++		hrc7000_air_isr_sys(A);
++	}
+ 	REG(C7_SYS_INTERP_LIST) = 0;
+ }
++
++static void copy_half(void) { copy_half_at(now + 32000u, 0, true); }
+ 
+ static void phy_rdy(void)
+ {
+@@ -377,6 +383,203 @@
+ 	CHECK((REG(C7_AUDIO_CONTROL) & C7_AUDIO_FM_PLAY) == 0);	// the board's DMR entry sets its own audio paths
+ 	copy_half();
+ 	CHECK(hrc7000_air_tap_read(A, out, 600) == 0);
++}
++
++// The Phase 2 consumer restarts if the next block is more than one sample from its
++// expected time. Interrupt latency must not turn continuous ADC samples into gaps.
++static void test_tap_interrupt_jitter(void)
++{
++	static const uint16_t latency[] = { 0, 250, 1000, 500, 0, 750 };
++	for (unsigned wrap = 0; wrap < 2; wrap++) {
++		setup();
++		now = wrap ? UINT32_MAX - 40000u : 1000000u;
++		CHECK(hrc7000_air_tap_start(A));
++		uint32_t completed = now, expected = 0;
++		unsigned discontinuities = 0;
++		bool have_time = false, bounded = true, ordered = true;
++		uint16_t want = 0;
++		int16_t out[64];
++		for (unsigned half = 0; half < 48; half++) {
++			completed += 32000u;
++			copy_half_at(completed, latency[half % (sizeof latency / sizeof latency[0])], true);
++			for (unsigned block = 0; block < HALF / 64u; block++) {
++				uint32_t stamp = hrc7000_air_tap_time(A);
++				uint16_t n = hrc7000_air_tap_read(A, out, 64);
++				CHECK(n == 64);
++				int32_t delta = (int32_t)(stamp - expected);
++				if (have_time && (delta < -125 || delta > 125)) {
++					discontinuities++;
++				}
++				have_time = true;
++				expected = stamp + n * 125u;
++				int32_t error = (int32_t)(stamp - sample_t[(uint16_t)out[0]]);
++				bounded &= error >= -(int32_t)HRC7000_AIR_TIME_US && error <= (int32_t)HRC7000_AIR_TIME_US;
++				for (uint16_t i = 0; i < n; i++) {
++					ordered &= out[i] == (int16_t)want++;
++				}
++			}
++		}
++		CHECK(discontinuities == 0 && bounded && ordered);
++		CHECK(A->st.overruns == 0 && A->st.halves == 48);
++		hrc7000_air_tap_stop(A);
++	}
++}
++
++static void test_tap_sample_gaps(void)
++{
++	setup();
++	CHECK(hrc7000_air_tap_start(A));
++	uint32_t completed = now + 32000u;
++	copy_half_at(completed, 250, true);
++	int16_t out[2 * HALF];
++	uint32_t stamp = hrc7000_air_tap_time(A);
++	CHECK(hrc7000_air_tap_read(A, out, HALF) == HALF);
++	uint32_t expected = stamp + HALF * 125u;
++
++	// A lost interrupt still overwrites the hardware half. Never bridge that loss,
++	// including two missed interrupts, when the half selector alternates as usual.
++	for (unsigned missed = 1; missed <= 2; missed++) {
++		for (unsigned i = 0; i < missed; i++) {
++			completed += 32000u;
++			copy_half_at(completed, 0, false);
++		}
++		completed += 32000u;
++		copy_half_at(completed, 1000, true);
++		stamp = hrc7000_air_tap_time(A);
++		CHECK(hrc7000_air_tap_read(A, out, HALF) == HALF);
++		CHECK((int32_t)(stamp - expected) > 125);
++		CHECK(stamp == sample_t[(uint16_t)out[0]] + 1000u);
++		expected = stamp + HALF * 125u;
++	}
++
++	// A full software ring drops a whole half. The first surviving sample after
++	// it must still carry the gap rather than the previous sample count's time.
++	for (unsigned i = 0; i < 3; i++) {
++		completed += 32000u;
++		copy_half_at(completed, 500, true);
++	}
++	CHECK(A->st.overruns == 1);
++	stamp = hrc7000_air_tap_time(A);
++	CHECK(hrc7000_air_tap_read(A, out, 2 * HALF) == 2 * HALF);
++	expected = stamp + 2 * HALF * 125u;
++	completed += 32000u;
++	copy_half_at(completed, 250, true);
++	stamp = hrc7000_air_tap_time(A);
++	CHECK(hrc7000_air_tap_read(A, out, HALF) == HALF);
++	CHECK((int32_t)(stamp - expected) > 125);
++	CHECK(stamp == sample_t[(uint16_t)out[0]] + 250u);
++	hrc7000_air_tap_stop(A);
++}
++
++static void test_tap_gap_boundary(void)
++{
++	setup();
++	CHECK(hrc7000_air_tap_start(A));
++	int16_t out[2 * HALF];
++	copy_half();
++	copy_half();
++	copy_half();	// full ring: this half is lost
++	CHECK(A->st.overruns == 1);
++	CHECK(hrc7000_air_tap_read(A, out, HALF) == HALF);
++	copy_half();	// one old half and one new half, with a gap between them
++	uint32_t stamp = hrc7000_air_tap_time(A);
++	uint16_t n = hrc7000_air_tap_read(A, out, 2 * HALF);
++	CHECK(n == HALF);	// one timestamp must never describe samples across a gap
++	uint32_t expected = stamp + n * 125u;
++	stamp = hrc7000_air_tap_time(A);
++	CHECK(hrc7000_air_tap_read(A, out, 2 * HALF) == HALF);
++	CHECK((int32_t)(stamp - expected) == (int32_t)(HALF * 125u));
++
++	// An invalid completed-half selector is also a capture discontinuity.
++	REG(C7_FM_ADDR_SW) = 0;
++	REG(C7_SYS_INTERP_LIST) = C7_SYS_FM_RX;
++	hrc7000_air_isr_sys(A);
++	REG(C7_SYS_INTERP_LIST) = 0;
++	CHECK(A->st.no_half == 1 && A->gap);
++	hrc7000_air_tap_stop(A);
++}
++
++static void test_tap_early_jitter(void)
++{
++	setup();
++	CHECK(hrc7000_air_tap_start(A));
++	uint32_t completed = now + 32000u;
++	copy_half_at(completed, 1000, true);
++	int16_t out[HALF];
++	uint32_t stamp = hrc7000_air_tap_time(A);
++	CHECK(hrc7000_air_tap_read(A, out, HALF) == HALF);
++	uint32_t expected = stamp + HALF * 125u;
++
++	// The next half is still filling: the post-uplink path may read its prefix.
++	uint32_t base = C7_FM_RX_AUDIO + (next_sw - 1u) * HALF * 2u;
++	for (unsigned i = 0; i < P2_EARLY_SAMPLES; i++) {
++		uint16_t value = (uint16_t)(gen + i);
++		buf[base + 2u * i] = (uint8_t)(value >> 8);
++		buf[base + 2u * i + 1u] = (uint8_t)value;
++	}
++	now = completed + 6000u;
++	CHECK(hrc7000_air_tap_read_early(A, out, 8, &stamp) == 8);
++	CHECK(stamp == expected && out[0] == HALF);
++	CHECK(hrc7000_air_tap_read_early(A, out, HALF, &stamp) == P2_EARLY_SAMPLES - 8u);
++	CHECK(stamp == expected + 8u * 125u && out[0] == HALF + 8);
++	expected += P2_EARLY_SAMPLES * 125u;
++
++	// The rest of that same half arrives with a different IRQ latency. It must
++	// continue after the returned prefix, with neither a duplicate nor a gap.
++	completed += 32000u;
++	copy_half_at(completed, 250, true);
++	stamp = hrc7000_air_tap_time(A);
++	CHECK(hrc7000_air_tap_read(A, out, HALF) == HALF - P2_EARLY_SAMPLES);
++	CHECK(stamp == expected && out[0] == HALF + P2_EARLY_SAMPLES);
++	CHECK(!A->gap && A->st.halves == 2);
++	hrc7000_air_tap_stop(A);
++}
++
++static void test_tap_capture_restart(void)
++{
++	setup();
++	CHECK(hrc7000_air_tap_start(A));
++	uint32_t completed = now + 32000u;
++	copy_half_at(completed, 250, true);
++	int16_t out[HALF];
++	uint32_t stamp = hrc7000_air_tap_time(A);
++	CHECK(hrc7000_air_tap_read(A, out, HALF) == HALF);
++	uint32_t expected = stamp + HALF * 125u;
++
++	// Local uplink interrupts capture without stopping the ADC. Resume midway
++	// through a hardware half and return only its samples after receive is valid.
++	now = completed + 5000u;
++	hrc7000_air_tap_hold(A, true);
++	completed += 32000u;
++	copy_half_at(completed, 0, true);
++	CHECK(hrc7000_air_tap_read(A, out, HALF) == 0);
++	now = completed + 10000u;
++	hrc7000_air_tap_hold(A, false);
++	uint32_t valid = now;
++	completed += 32000u;
++	copy_half_at(completed, 500, true);
++	stamp = hrc7000_air_tap_time(A);
++	uint16_t n = hrc7000_air_tap_read(A, out, HALF);
++	CHECK(n > 0 && n < HALF && !A->tap_trimming);
++	CHECK((int32_t)(stamp - expected) > 125);
++	CHECK((int32_t)(stamp - valid) >= 0 && stamp - valid < 125u);
++	expected = stamp + n * 125u;
++	completed += 32000u;
++	copy_half_at(completed, 250, true);
++	stamp = hrc7000_air_tap_time(A);
++	CHECK(hrc7000_air_tap_read(A, out, HALF) == HALF && stamp == expected);
++
++	// A stalled copy's watchdog restarts the sample clock at the new capture.
++	expected = stamp + HALF * 125u;
++	now += 201000u;
++	hrc7000_air_poll(A);
++	CHECK(A->st.copy_restarts == 1);
++	copy_half();
++	stamp = hrc7000_air_tap_time(A);
++	CHECK(hrc7000_air_tap_read(A, out, HALF) == HALF);
++	CHECK((int32_t)(stamp - expected) > 125);
++	CHECK(stamp == sample_t[(uint16_t)out[0]]);
++	hrc7000_air_tap_stop(A);
+ }
+ 
+ static void test_rx_session(void)
+@@ -872,6 +1075,11 @@
+ {
+ 	test_pure();
+ 	test_tap();
++	test_tap_interrupt_jitter();
++	test_tap_sample_gaps();
++	test_tap_gap_boundary();
++	test_tap_early_jitter();
++	test_tap_capture_restart();
+ 	test_rx_session();
+ 	test_tx();
+ 	test_underrun_and_end();

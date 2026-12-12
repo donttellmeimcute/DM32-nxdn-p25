@@ -1,0 +1,68 @@
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 32d550e..543b8fb 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -1434,17 +1434,18 @@ void ui_draw_user_splash(const char *board_name, const char *version, const char
+ 	if (draw_user_image())
+ 		return;
+ #endif
+-	ui_draw_splash(board_name, version, line1, line2);
+-}
+-
+-void ui_draw_splash(const char *board_name, const char *version, const char *line1, const char *line2)
+-{
+ #if CONFIG_UI_KAWAII
+-	if (kawaii()) {
++	// The startup photo belongs to the radio, regardless of its saved Home style.
++	if (ui_style_available()) {
+ 		kawaii_boot(board_name, version, line1, line2);
+ 		return;
+ 	}
+ #endif
++	ui_draw_splash(board_name, version, line1, line2);
++}
++
++void ui_draw_splash(const char *board_name, const char *version, const char *line1, const char *line2)
++{
+ 	int w = gfx_width(), h = gfx_height();
+ 	const ui_layout_t *L = &ui_layout;
+ 	gfx_clear(ui_col.bg);
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 6f26d98..258301c 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -4293,7 +4293,7 @@ static bool run_token(char *t, char *err, size_t len)
+ 		}
+ 		char l1[17], l2[17];
+ 		ui_svc_boot_text(l1, l2);
+-		ui_draw_splash(board.name, "a1b2c3d4", l1, l2);
++		ui_draw_user_splash(board.name, "a1b2c3d4", l1, l2);
+ 		return true;
+ 	}
+ 	if (strcmp(t, "offfailed") == 0) {	// the housekeeping task couldn't switch off (the knob holds the supply)
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 0d89ce3..bf51648 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -3195,6 +3195,21 @@ static void bubble_checks(void)
+ 		printf("FAIL Classic pink palette: %s\n", err);
+ 		fails++;
+ 	}
++	const unsigned startup_styles[] = { UI_STYLE_BUBBLE_PINK, UI_STYLE_RADIOFOUNDRY, UI_STYLE_FACTORY, UI_STYLE_BUBBLE_BLUE };
++	for (unsigned g = 0; g < sizeof sizes / sizeof sizes[0]; g++) {
++		for (unsigned i = 0; i < sizeof startup_styles / sizeof startup_styles[0]; i++) {
++			sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
++			ui_svc_setting_set(UI_SET_CLASSIC_STYLE, startup_styles[i]);
++			ui_apply_setting(UI_SET_CLASSIC_STYLE, startup_styles[i]);
++			if (!sim_run("reboot splash expect:hides=Foundry expect:shows=Q0TEST expect:shows=Jamie_Thompson",
++			             err, sizeof err) || gfx_get_pixel((gfx_width() - 192) / 2, 35) != 0xA534u) {
++				printf("FAIL startup photo on %s with style %u: %s\n", sizes[g], startup_styles[i], err);
++				fails++;
++			}
++		}
++	}
++	if (!fails)
++		puts("Startup photo and owner text passed in Bubble and Classic styles");
+ 	if (!fails)
+ 		puts("Ten Bubble styles and Classic Pink passed on both screen geometries");
+ }

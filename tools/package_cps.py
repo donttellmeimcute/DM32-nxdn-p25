@@ -51,6 +51,8 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
         # Keep the pinned editor's release checks while admitting the matching
         # Phase 2 variant's explicit sha-p25p2 version alongside normal presets.
         git("apply", str(ASSETS / "phase2-release-catalog.patch"))
+        # The pinned editor reads a stock DCS word as a decimal number; the stock radio stores BCD nibbles (#338)
+        git("apply", str(ASSETS / "stock-dcs-bcd.patch"))
         for name in ("static/js/codeplug/protected-backup.js", "static/js/editor/protectedpart.js"):
             shutil.copyfile(editor_source / name, tree / name)
         # The matching package uses the same default signal tools as this firmware.

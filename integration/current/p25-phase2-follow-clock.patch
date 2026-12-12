@@ -1,0 +1,71 @@
+diff --git a/core/radio/radio_p25.c b/core/radio/radio_p25.c
+--- a/core/radio/radio_p25.c
++++ b/core/radio/radio_p25.c
+@@ -534,5 +534,4 @@
+ 	static const subtone_t no_tone = { TONE_NONE, 0 };
+ 	p25_trunk_t *t = &m->trunk;
+-	uint32_t now = hal_millis();
+ 
+ 	if (t->done != t->want) {
+@@ -590,4 +589,5 @@
+ 	if (!enter(&t->in_radio, &t->in_prov))
+ 		return;
++	uint32_t now = hal_millis();
+ 	if (t->owed) {
+ 		t->owed = false;
+@@ -614,5 +614,6 @@
+ 	if (t->done == t->want && (phase2_tx == AIR_TX_ON || phase2_tx == AIR_TX_ENDING))
+ 		phase2_uplink_poll(m);
+-	p25_follow_tick(&t->f, now);
++	// TDMA callbacks refresh activity with the current clock while processing bursts.
++	p25_follow_tick(&t->f, hal_millis());
+ 	leave(&t->in_radio);
+ 	// The copy other tasks read (radio_p25_trunk_view); the provider's task may be writing the follower's view, which
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -4405,5 +4405,13 @@
+ // requests go straight into the state machine here instead of through radio_task.c's queue ----
+ 
+-uint32_t hal_millis(void) { return now; }
++uint32_t hal_millis(void)
++{
++#if CONFIG_P25_TRUNK
++	// A timer tick may interrupt the radio task while it is handling a captured burst.
++	if (p2_test_tick_during_read && p2_test_last_read_ms == now)
++		return now + 1u;
++#endif
++	return now;
++}
+ void hal_delay_ms(uint32_t ms) { now += ms; }	// the PA sweep op's wait
+ void radio_get_view(radio_view_t *v) { *v = sm.view; }
+diff --git a/tests/host/test_tdma_receive.inc b/tests/host/test_tdma_receive.inc
+--- a/tests/host/test_tdma_receive.inc
++++ b/tests/host/test_tdma_receive.inc
+@@ -11,4 +11,6 @@
+ static uint32_t p2_test_offset_ms, p2_test_delay_ms;
+ static bool p2_test_receiving, p2_test_silent;
++static bool p2_test_tick_during_read;
++static uint32_t p2_test_last_read_ms;
+ 
+ static bool p2_test_start(void)
+@@ -40,4 +42,6 @@
+ 		pcm[n++] = (int16_t)sample * 256;
+ 	}
++	if (n)
++		p2_test_last_read_ms = now;
+ 	return n;
+ }
+@@ -86,4 +90,6 @@
+ 
+ 	ambeVoiceGetStats(&before);
++	p2_test_last_read_ms = now - 1u;
++	p2_test_tick_during_read = true;
+ 	site.grant_tg = tg;
+ 	site.grant_ch = 0x3014;
+@@ -109,4 +115,5 @@
+ 	CHECK(hw.tx_calls == 0);
+ 
++	p2_test_tick_during_read = false;
+ 	req(RREQ_ZONE_POS, 0);
+ 	site.on = false;
