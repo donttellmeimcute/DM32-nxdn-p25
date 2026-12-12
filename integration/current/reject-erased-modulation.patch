@@ -1,0 +1,78 @@
+diff --git a/drivers/cal/baofeng/baofeng_cal.c b/drivers/cal/baofeng/baofeng_cal.c
+index 9deadd4..afacd61 100644
+--- a/drivers/cal/baofeng/baofeng_cal.c
++++ b/drivers/cal/baofeng/baofeng_cal.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // Baofeng HR_C7000 factory calibration: TX I/Q center, modulation balance and PA drive (docs/spec/hardware-dm32.md 11).
+ // Every Baofeng HR_C7000 radio keeps it in the same page with the same field offsets (hardware-dm1801pro.md 6.4).
+ // bf_cal_tx_byte reads a row the stock firmware's way, at the page's own TX points, not at even steps.
+@@ -202,7 +203,22 @@ uint16_t bf_cal_modcal(uint32_t hz)
+ 		return MODCAL_NONE;
+ 	}
+ 	uint32_t k = rd32(image + (hz > 299999990u ? OFF_K_UHF : OFF_K_VHF));
+-	if (k == 0) {
++	// A page marker or copy header alone does not validate the modulation
++	// table. An erased row can otherwise turn into a saturated K/f or wrap
++	// in the rounding expression. Keep the other band's calibration intact.
++	bool uhf = hz > 299999990u;
++	const uint8_t *row = image + (uhf ? OFF_UHF_MOD : OFF_VHF_MOD);
++	const uint8_t *freq = image + OFF_FREQ_TABLES + (uhf ? 0 : 40);
++	bool erased = true;
++	for (unsigned i = 0; i < 5; i++) {
++		uint32_t point = rd32(freq + 4 * i);
++		// No eight-digit BCD frequency can decode beyond 99,999,999.
++		if (!point || point > 99999999u)
++			return MODCAL_NONE;
++		if (row[i] != 0xFFu)
++			erased = false;
++	}
++	if (erased || !k || k > 999u * 255u) {
+ 		return MODCAL_NONE;
+ 	}
+ 	uint32_t b = (2u * k + f) / (2u * f);	// K / f rounded
+diff --git a/tests/host/baofengCalTest.c b/tests/host/baofengCalTest.c
+index d546144..e6ece19 100644
+--- a/tests/host/baofengCalTest.c
++++ b/tests/host/baofengCalTest.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // The Baofeng factory calibration decoder (drivers/cal/baofeng) on a synthetic factory page in a fake data flash:
+ // page search, the three pieces, BCD frequency tables, K values, modulation balance, PA drive interpolation and
+ // power levels, the L / M / H diagnostics text, and the fallbacks (docs/spec/hardware-dm32.md 11); the DM-1801 Pro's
+@@ -196,6 +197,20 @@ int main(void)
+ 	CHECK(bf_cal_load(&flash, COPY_ADDR) && strcmp(bf_cal_source(), "factory") == 0);
+ 	test_values();
+ 
++	// The page ID can survive an erased VHF row. Keep the UHF values
++	// and PA levels, and use the normal uncalibrated modulation fallback.
++	memset(page + 0xA6, 0xFF, 5);
++	CHECK(bf_cal_load(&flash, COPY_ADDR));
++	CHECK(bf_cal_modcal(146520000u) == 0x4D4D);
++	CHECK(bf_cal_modcal(400000000u) == 0x5454);
++	CHECK(bf_cal_power_level(145500000u, 1) == 336);
++	build_page();
++	memset(page + 0x300, 0xFF, 4);
++	CHECK(bf_cal_load(&flash, COPY_ADDR));
++	CHECK(bf_cal_modcal(400000000u) == 0x4D4D);
++	CHECK(bf_cal_modcal(145000000u) == 0x6B6B);
++	build_page();
++
+ 	// No factory page: the decoded copy, only with the right header
+ 	have_page = false;
+ 	uint8_t img[BF_CAL_LEN];
+@@ -204,6 +219,10 @@ int main(void)
+ 	have_copy = true;
+ 	CHECK(bf_cal_load(&flash, COPY_ADDR) && strcmp(bf_cal_source(), "copy") == 0);
+ 	test_values();
++	memset(copy + 0x16D, 0xFF, 4);
++	CHECK(bf_cal_load(&flash, COPY_ADDR));
++	CHECK(bf_cal_modcal(146520000u) == 0x4D4D);
++	CHECK(bf_cal_modcal(400000000u) == 0x5454);
+ 	copy[1] = 0x41;
+ 	CHECK(!bf_cal_load(&flash, COPY_ADDR) && strcmp(bf_cal_source(), "none") == 0);
+ 

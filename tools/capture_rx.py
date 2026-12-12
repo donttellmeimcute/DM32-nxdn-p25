@@ -81,6 +81,14 @@ def record(link, mode, samples, stream, pause=time.sleep):
             if polarity:
                 head["rx_iq_inverted"] = int(polarity[1])
             break
+    if mode in ("dmr", "t3"):
+        for line in lines:
+            source = re.search(r"\bcal (factory|copy|none) iqinv [01] rf [AB-]$", line)
+            if source:
+                head["calibration"] = source[1]
+            mod = re.fullmatch(r"txc \d+ mod ([0-9A-F]{4}) ([0-9A-F]{4})", line)
+            if mod:
+                head["mod_145"], head["mod_435"] = mod.groups()
     write_record(stream, {"device": head, "mode": mode})
     for i in range(samples):
         view = link.view(SECTIONS[mode])

@@ -10,7 +10,8 @@ class Link:
         return {"board": "DM-32UV", "git": "cafe", "serial": "private"}
 
     def diag(self):
-        return 10, ["flash 852018 cal factory iqinv 0 rf B", "DMR on+cb tk8", "C3 D2 crc7 u1/0", "private diagnostic"]
+        return 10, ["flash 852018 cal factory iqinv 0 rf B", "txc 128 mod 6B6B 4D4D", "txc 128 mod 0000 0000 private",
+                    "DMR on+cb tk8", "C3 D2 crc7 u1/0", "private diagnostic"]
 
     def view(self, sections):
         assert "dmr_stats" in sections
@@ -23,7 +24,8 @@ class CaptureTest(unittest.TestCase):
         delays = []
         record(Link(), "dmr", 2, stream, delays.append)
         head, first, second = map(json.loads, stream.getvalue().splitlines())
-        self.assertEqual(head["device"], {"board": "DM-32UV", "git": "cafe", "rf_setup": "B", "rx_iq_inverted": 0})
+        self.assertEqual(head["device"], {"board": "DM-32UV", "git": "cafe", "rf_setup": "B", "rx_iq_inverted": 0,
+                                          "calibration": "factory", "mod_145": "6B6B", "mod_435": "4D4D"})
         self.assertEqual(first, {"ms": 25, "call.rx_calls": 2, "modem": {
             "ticks": 8, "csbk": 3, "data": 2, "crc_errors": 7, "unusable": 1, "unlocked": 0}})
         self.assertEqual(first, second)

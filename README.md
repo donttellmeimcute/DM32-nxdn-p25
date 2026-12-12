@@ -9,7 +9,12 @@ Unete a mi grupo de telegram <https://t.me/+fGNVb8mR-eliYmMx>
 Firmware abierto para el **Baofeng DM-32UV** con **DMR, P25, NXDN48, NXDN96, M17, YSF y D-STAR**.
 El VFO recibe **FM comercial** desde 87.5 MHz hasta antes de 108 MHz. Para escuchar **105.7 MHz**,
 teclea **1 0 5 7** y pulsa **OK**. Funciona con **RX past bands** desactivado. A 108 MHz comienza la recepción AM.
-De **65 MHz hasta antes de 87.5 MHz** se puede recibir FM analógica con ancho de 12.5 o 25 kHz en VFO y canales guardados. Para escuchar **WFM OIRT de 65.8 a 74 MHz** en el VFO, cambia el ancho de banda en el menú rápido hasta ver **WFM OIRT**. La siguiente pulsación vuelve a 12.5 kHz. Este ajuste se conserva por VFO durante la sesión. Su sensibilidad requiere pruebas en el DM-32UV. Desde el 17 de noviembre de 2026 se compila sobre
+De **65 MHz hasta antes de 87.5 MHz** se puede recibir FM analógica con ancho de 12.5 o 25 kHz en VFO y canales guardados. Para escuchar **WFM OIRT de 65.8 a 74 MHz** en el VFO, cambia el ancho de banda en el menú rápido hasta ver **WFM**. La siguiente pulsación vuelve a 12.5 kHz. Este ajuste se conserva por VFO durante la sesión. Su sensibilidad requiere pruebas en el DM-32UV.
+
+En la pantalla principal de un solo VFO con texto normal, **RDS** muestra el PI, el nombre de la estación (PS) y RadioText cuando los transmite la emisora. Por ahora se muestran los caracteres ASCII imprimibles.
+Para probar la recepción pasiva de **iDAS Type D**, usa NXDN48 convencional en la frecuencia de salida del repetidor, activa DMon y selecciona RAN de recepción 0. La recepción se limita a esa frecuencia. La validación se hizo con tramas simuladas.
+
+Desde el 17 de noviembre de 2026 se compila sobre
 [RadioFoundry](https://github.com/RadioFoundry/RadioFoundry) actual (commit `e89121e9`), que ya trae P25 y NXDN, más
 los cambios de esta rama en [`integration/current/base.patch`](integration/current/base.patch). Deriva de
 [Open25-DM32](https://github.com/tylerwatt12/Open25-DM32) (tylerwatt12). La mantiene **lyra XE1POC**.
