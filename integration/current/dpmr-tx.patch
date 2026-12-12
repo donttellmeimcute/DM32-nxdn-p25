@@ -748,7 +748,7 @@ index 10e4e79..f042da8 100644
  | 7 | M17 stream mode voice | M17 | `CONFIG_M17` and a board whose air interface carries M17 (`radio_m17_fits`) | [m17.md](m17.md) 5 |
  | 8 | NXDN conventional voice scrambler | NXDN-S | `CONFIG_NXDN_SCRAMBLER` and a board whose air interface carries NXDN | [nxdn-codeplug.md](nxdn-codeplug.md) |
 diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
-index 0ea4628..5cfa4fa 100644
+index 0ea4628..afd800f 100644
 --- a/docs/user/07-channels-zones-vfo.md
 +++ b/docs/user/07-channels-zones-vfo.md
 @@ -422,8 +422,12 @@ In the RX field, type **446003125** and press **OK** for channel 1 (446.003125 M
@@ -761,7 +761,7 @@ index 0ea4628..5cfa4fa 100644
 +channel is RX only, with no tone or width rows. Clear **RX only** to transmit: the channel then sends standard dPMR
 +(Mode 1) voice, simplex on its RX frequency, as an all call from your DMR ID taken as a 7-digit dPMR ID (the channel's
 +own ID, else the radio's), with the channel code that follows from the frequency. **Power** and **TOT** rows appear with
-+it. Check the band's rules before transmitting: dPMR446 (446.0–446.2 MHz) is licence free only for type-approved radios
++it. Check the band's rules before transmitting: dPMR446 (446.0–446.2 MHz) is license-free only for type-approved radios
 +with a fixed antenna at 500 mW. A codeplug from a computer can hold dPMR
  channels too. The VFO has no dPMR mode of its own: its **AUTO** mode recognizes dPMR.
  
