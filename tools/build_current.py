@@ -29,7 +29,8 @@ OPTIONAL_MODULES = {
 	'nxdn': 'NXDN', 'p25': 'P25', 'rssi-graph': 'RSSI_GRAPH', 'ysf': 'YSF',
 	**SIGNAL_MODULES,
 }
-EXPERIMENTAL_MODULES = {'monitor-scan': 'MONITOR_SCAN', 'cw': 'CW', 'satellite': 'SATELLITE_TLE', 'dpmr-tx': 'DPMR_TX'}
+EXPERIMENTAL_MODULES = {'monitor-scan': 'MONITOR_SCAN', 'cw': 'CW', 'satellite': 'SATELLITE_TLE', 'dpmr-tx': 'DPMR_TX',
+                        'pocsag': 'POCSAG'}
 PATCHES = (
 	'base.patch', 'channel-aes-ysf.patch', 'vfo-rx-bands.patch', 'ysf-tx-pcm.patch',
 	'ysf-vfo-identity.patch',
@@ -563,6 +564,8 @@ def main():
 	run('git', 'apply', '-C1', '--directory=site', ROOT / 'integration/cps/dpmr446.patch', cwd=tree)
 	# dPMR: Mode 1 voice transmit on dPMR channels with RX only cleared (ETSI TS 102 658)
 	run('git', 'apply', '--binary', PATCH_DIR / 'dpmr-tx.patch', cwd=tree)
+	# POCSAG paging channels: pages to the inbox, messages sent as pages (1200 bit/s on the air interface soft modem)
+	run('git', 'apply', '--binary', PATCH_DIR / 'pocsag.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'night-shift-green.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'ui-bubble-channels.patch', cwd=tree)
 	# WIRES-X acquisition and reply handling on YSF channels and the VFO
