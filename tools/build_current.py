@@ -571,6 +571,9 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'p25-simulcast.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'dtmf-memory-quick-power.patch', cwd=tree)
+	# SmartBeaconing with Kenwood's settings and defaults in mph, the 30 s minimum only for the other triggers, and the
+	# turn reference taken when moving off after a stop (docs/spec/aprs.md 7.1)
+	run('git', 'apply', '--binary', PATCH_DIR / 'smartbeaconing-kenwood.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)

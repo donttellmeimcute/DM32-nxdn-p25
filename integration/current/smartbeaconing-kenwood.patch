@@ -1,0 +1,583 @@
+diff --git a/core/aprs/aprs.c b/core/aprs/aprs.c
+index a66697f1..5514f359 100644
+--- a/core/aprs/aprs.c
++++ b/core/aprs/aprs.c
+@@ -10,7 +10,7 @@
+ #include "board.h"
+ #include "settings/settings.h"
+ 
+-#define AUTO_MIN_S	30		// hard minimum between automatic beacons
++#define AUTO_MIN_S	30		// least time between automatic beacons other than SmartBeaconing's (aprs.md 7)
+ #define PTT_GAP_S	120		// "after PTT" only when the last beacon is older than this
+ 
+ static void nolock(void) {}
+@@ -133,13 +133,7 @@ static void apply_cfg(void)
+ 	b->auto_on = c->tx_on;
+ 	b->interval_s = c->interval_s;
+ 	b->smart = c->smart;
+-	b->fast_kmh = 90;
+-	b->slow_kmh = 5;
+-	b->fast_s = 180;
+-	b->slow_s = 1800;
+-	b->turn_deg = 28;
+-	b->turn_slope = 400;
+-	b->turn_s = 30;
++	b->sb = (aprs_smart_t)APRS_SMART_DEFAULTS;
+ 	b->distance_m = c->distance_m;
+ 	b->after_ptt = c->after_ptt;
+ 	b->ptt_gap_s = PTT_GAP_S;
+@@ -254,6 +248,7 @@ void aprs_tick(const aprs_radio_t *r, uint32_t now_ms)
+ 		bp.speed_kmh = f->speed_kmh;
+ 		bp.course = f->course;
+ 	}
++	aprs_beacon_track(&aprs_s.bc, &aprs_s.bcfg, &bp);
+ 	uint8_t why = aprs_beacon_due(&aprs_s.bc, &aprs_s.bcfg, &bp, now_ms);
+ 	if (why != APRS_WHY_NONE && f != NULL) {
+ 		if (beacon(why, f)) {
+diff --git a/core/aprs/aprs_beacon.c b/core/aprs/aprs_beacon.c
+index 82cef734..6fb88e50 100644
+--- a/core/aprs/aprs_beacon.c
++++ b/core/aprs/aprs_beacon.c
+@@ -30,22 +30,39 @@ void aprs_beacon_ptt_end(aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg, uint32_
+ 	b->ptt_end_ms = now_ms;
+ }
+ 
+-uint16_t aprs_smart_rate_s(const aprs_beacon_cfg_t *cfg, uint16_t speed_kmh)
++// 1 mph = 1.609344 km/h = 25146 / 15625 km/h exactly, so a GPS speed in whole km/h and a setting in whole mph
++// compare exactly in 32 bits as km/h x 15625 against mph x 25146 (no rounding, no division)
++#define KMH(v)	((uint32_t)(v) * 15625u)
++#define MPH(v)	((uint32_t)(v) * 25146u)
++
++bool aprs_smart_slow(const aprs_smart_t *sb, uint16_t speed_kmh)
+ {
+-	if (speed_kmh <= cfg->slow_kmh || speed_kmh == 0) {
+-		return cfg->slow_s;
++	return KMH(speed_kmh) < MPH(sb->low_mph);	// (0 too: the low speed is at least 1 mph)
++}
++
++// Above the high speed the fast rate; between, fast rate x high speed / speed, never longer than the slow rate
++uint16_t aprs_smart_rate_s(const aprs_smart_t *sb, uint16_t speed_kmh)
++{
++	uint32_t v = KMH(speed_kmh), high = MPH(sb->high_mph);
++	if (v < MPH(sb->low_mph)) {
++		return sb->slow_s;
+ 	}
+-	if (speed_kmh >= cfg->fast_kmh) {
+-		return cfg->fast_s;
++	if (v > high) {
++		return sb->fast_s;
+ 	}
+-	uint32_t r = (uint32_t)cfg->fast_s * cfg->fast_kmh / speed_kmh;
+-	return (uint16_t)(r > cfg->slow_s ? cfg->slow_s : r);
++	uint32_t r = (sb->fast_s * high + v / 2u) / v;
++	return (uint16_t)(r > sb->slow_s ? sb->slow_s : r);
+ }
+ 
+-uint16_t aprs_smart_turn_deg(const aprs_beacon_cfg_t *cfg, uint16_t speed_kmh)
++// turn angle + 10 x slope (degree x mph) / speed (mph); 10 mph = 50292 / 3125 km/h
++uint16_t aprs_smart_turn_deg(const aprs_smart_t *sb, uint16_t speed_kmh)
+ {
+-	uint32_t t = cfg->turn_deg + (speed_kmh != 0 ? (uint32_t)cfg->turn_slope / speed_kmh : 180u);
+-	return (uint16_t)(t > 180u ? 180u : t);
++	if (speed_kmh == 0) {
++		return APRS_SB_TURN_CAP_DEG;
++	}
++	uint32_t v = (uint32_t)speed_kmh * 3125u;
++	uint32_t t = sb->turn_deg + (sb->slope_10degmph * 50292u + v / 2u) / v;
++	return (uint16_t)(t > APRS_SB_TURN_CAP_DEG ? APRS_SB_TURN_CAP_DEG : t);
+ }
+ 
+ static uint16_t turn(uint16_t a, uint16_t b)
+@@ -62,7 +79,15 @@ static uint32_t min_ms(const aprs_beacon_cfg_t *cfg)
+ 
+ static bool smart_active(const aprs_beacon_cfg_t *cfg, const aprs_beacon_pos_t *pos)
+ {
+-	return cfg->smart && pos->speed_kmh != 0xFFFFu && cfg->slow_s != 0 && cfg->fast_s != 0;
++	return cfg->smart && pos->speed_kmh != 0xFFFFu;
++}
++
++void aprs_beacon_track(aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg, const aprs_beacon_pos_t *pos)
++{
++	if (b->last_course == 0xFFFFu && pos->valid && pos->course != 0xFFFFu && smart_active(cfg, pos) &&
++	    !aprs_smart_slow(&cfg->sb, pos->speed_kmh)) {
++		b->last_course = pos->course;
++	}
+ }
+ 
+ uint8_t aprs_beacon_due(const aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg, const aprs_beacon_pos_t *pos,
+@@ -78,25 +103,28 @@ uint8_t aprs_beacon_due(const aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg, co
+ 	if (cfg->boot && b->boot_pending && !b->sent_once) {
+ 		return APRS_WHY_BOOT;
+ 	}
+-	if (since < min_ms(cfg)) {
++	// SmartBeaconing's own rate and turn time hold only the floor; the other triggers the minimum too
++	if (since < APRS_MIN_INTERVAL_FLOOR_S * 1000u) {
+ 		return APRS_WHY_NONE;
+ 	}
+-	if (cfg->after_ptt && b->ptt_end && now_ms - b->ptt_end_ms >= PTT_SETTLE_MS) {
++	bool min_ok = since >= min_ms(cfg);
++	if (min_ok && cfg->after_ptt && b->ptt_end && now_ms - b->ptt_end_ms >= PTT_SETTLE_MS) {
+ 		return APRS_WHY_PTT;
+ 	}
+ 	if (smart_active(cfg, pos)) {
+-		if (since >= (uint32_t)aprs_smart_rate_s(cfg, pos->speed_kmh) * 1000u) {
++		const aprs_smart_t *sb = &cfg->sb;
++		if (since >= (uint32_t)aprs_smart_rate_s(sb, pos->speed_kmh) * 1000u) {
+ 			return APRS_WHY_SMART;
+ 		}
+-		if (pos->speed_kmh > cfg->slow_kmh && pos->course != 0xFFFFu && b->last_course != 0xFFFFu &&
+-		    since >= (uint32_t)cfg->turn_s * 1000u &&
+-		    turn(pos->course, b->last_course) > aprs_smart_turn_deg(cfg, pos->speed_kmh)) {
++		if (!aprs_smart_slow(sb, pos->speed_kmh) && pos->course != 0xFFFFu && b->last_course != 0xFFFFu &&
++		    since >= (uint32_t)sb->turn_s * 1000u &&
++		    turn(pos->course, b->last_course) > aprs_smart_turn_deg(sb, pos->speed_kmh)) {
+ 			return APRS_WHY_TURN;
+ 		}
+-	} else if (cfg->interval_s != 0 && since >= (uint32_t)cfg->interval_s * 1000u) {
++	} else if (min_ok && cfg->interval_s != 0 && since >= (uint32_t)cfg->interval_s * 1000u) {
+ 		return APRS_WHY_INTERVAL;
+ 	}
+-	if (cfg->distance_m != 0 && b->have_last_pos &&
++	if (min_ok && cfg->distance_m != 0 && b->have_last_pos &&
+ 	    aprs_distance_m(b->last_lat, b->last_lon, pos->lat, pos->lon) >= cfg->distance_m) {
+ 		return APRS_WHY_DISTANCE;
+ 	}
+@@ -127,15 +155,15 @@ uint16_t aprs_beacon_next_s(const aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg
+ 	if (!cfg->auto_on || !pos->valid) {
+ 		return 0xFFFFu;
+ 	}
+-	uint32_t period;
++	uint32_t period, m = APRS_MIN_INTERVAL_FLOOR_S;
+ 	if (smart_active(cfg, pos)) {
+-		period = aprs_smart_rate_s(cfg, pos->speed_kmh);
++		period = aprs_smart_rate_s(&cfg->sb, pos->speed_kmh);
+ 	} else if (cfg->interval_s != 0) {
+ 		period = cfg->interval_s;
++		m = min_ms(cfg) / 1000u;
+ 	} else {
+ 		return 0xFFFFu;
+ 	}
+-	uint32_t m = min_ms(cfg) / 1000u;
+ 	if (period < m) {
+ 		period = m;
+ 	}
+diff --git a/core/aprs/aprs_beacon.h b/core/aprs/aprs_beacon.h
+index b14c6e5c..97ec3c47 100644
+--- a/core/aprs/aprs_beacon.h
++++ b/core/aprs/aprs_beacon.h
+@@ -7,7 +7,9 @@
+ //
+ // SmartBeaconing is the algorithm Tony Arnerich (KD7TA) and Steve Bragg (KA9MVA) published for the HamHUD tracker
+ // and released for anyone to use: the rate follows the speed between a slow and a fast setting, and a turn sharper
+-// than (min angle + slope / speed) sends at once after a minimum time ("corner pegging").
++// than (min angle + slope / speed) sends at once after a minimum time ("corner pegging"). Its settings are kept in
++// the published (and Kenwood's) units: speeds in whole mph, the slope in 10 degree x mph, rates and times in seconds.
++// Only the GPS speed is converted (km/h to mph, 1 mph = 1.609344 km/h), inside the arithmetic below.
+ #ifndef RFOUNDRY_APRS_BEACON_H
+ #define RFOUNDRY_APRS_BEACON_H
+ 
+@@ -17,6 +19,19 @@
+ #define APRS_MIN_INTERVAL_FLOOR_S	10	// no configuration sends more often than this
+ #define APRS_MANUAL_FLOOR_S		5	// "send now" pressed again sooner is ignored
+ 
++// The SmartBeaconing settings (docs/spec/aprs.md 7.1), with Kenwood's defaults
++typedef struct {
++	uint8_t low_mph;		// below: the slow rate, no turn beacons
++	uint8_t high_mph;		// above: the fast rate
++	uint16_t slow_s;		// the slow rate
++	uint8_t fast_s;			// the fast rate
++	uint8_t turn_deg;		// the smallest turn angle
++	uint8_t slope_10degmph;		// turn slope, 10 degree x mph units (26 = 260 degree x mph)
++	uint8_t turn_s;			// the least time since the last beacon for a turn beacon
++} aprs_smart_t;
++#define APRS_SMART_DEFAULTS	{ 5, 70, 1800, 120, 28, 26, 30 }
++#define APRS_SB_TURN_CAP_DEG	120	// the turn threshold never exceeds this
++
+ typedef enum {
+ 	APRS_WHY_NONE, APRS_WHY_INTERVAL, APRS_WHY_SMART, APRS_WHY_TURN, APRS_WHY_DISTANCE, APRS_WHY_PTT,
+ 	APRS_WHY_MANUAL, APRS_WHY_BOOT, APRS_WHY_COUNT,
+@@ -26,16 +41,12 @@ typedef struct {
+ 	bool auto_on;		// automatic beacons at all (the master "APRS TX" switch; manual works without it)
+ 	uint16_t interval_s;	// fixed interval, 0 = off
+ 	bool smart;		// SmartBeaconing (replaces the interval while a speed is known)
+-	uint16_t fast_kmh, slow_kmh;	// speeds for the fast and slow rates
+-	uint16_t fast_s, slow_s;	// rates at those speeds
+-	uint8_t turn_deg;	// minimum turn angle
+-	uint16_t turn_slope;	// degrees x km/h, divided by the speed and added to it (400 at 20 km/h adds 20 degrees)
+-	uint8_t turn_s;		// minimum time between turn beacons
++	aprs_smart_t sb;	// its settings
+ 	uint16_t distance_m;	// moved this far since the last beacon, 0 = off
+ 	bool after_ptt;		// after our own transmission ends ...
+ 	uint16_t ptt_gap_s;	// ... if the last beacon is at least this old
+ 	bool boot;		// the first valid position after power-up
+-	uint16_t min_s;		// hard minimum between automatic beacons (at least APRS_MIN_INTERVAL_FLOOR_S)
++	uint16_t min_s;		// least time between automatic beacons other than SmartBeaconing's (at least the floor)
+ } aprs_beacon_cfg_t;
+ 
+ typedef struct {
+@@ -59,6 +70,9 @@ typedef struct {
+ } aprs_beacon_t;
+ 
+ void aprs_beacon_init(aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg, uint32_t now_ms);
++// Every tick before aprs_beacon_due: with SmartBeaconing, a last beacon sent without a course (stopped, or none yet)
++// takes the first course while moving as the heading turns are measured from (aprs.md 7.1)
++void aprs_beacon_track(aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg, const aprs_beacon_pos_t *pos);
+ // Events
+ void aprs_beacon_manual(aprs_beacon_t *b, uint32_t now_ms);
+ // Our transmission ended: a beacon follows if after_ptt is set and the last one is at least ptt_gap_s old (else the
+@@ -69,10 +83,12 @@ uint8_t aprs_beacon_due(const aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg, co
+ 			uint32_t now_ms);
+ // The beacon for why went out (or was handed to the radio) from pos
+ void aprs_beacon_sent(aprs_beacon_t *b, uint8_t why, const aprs_beacon_pos_t *pos, uint32_t now_ms);
+-// The SmartBeaconing rate in seconds at a speed (exposed for the tests and the view)
+-uint16_t aprs_smart_rate_s(const aprs_beacon_cfg_t *cfg, uint16_t speed_kmh);
+-// The turn threshold in degrees at a speed
+-uint16_t aprs_smart_turn_deg(const aprs_beacon_cfg_t *cfg, uint16_t speed_kmh);
++// The SmartBeaconing rate in seconds at a GPS speed in km/h (exposed for the tests and the view)
++uint16_t aprs_smart_rate_s(const aprs_smart_t *sb, uint16_t speed_kmh);
++// The turn threshold in degrees at a GPS speed in km/h (at most APRS_SB_TURN_CAP_DEG)
++uint16_t aprs_smart_turn_deg(const aprs_smart_t *sb, uint16_t speed_kmh);
++// Below the low speed (or 0): the slow rate and no turn beacons
++bool aprs_smart_slow(const aprs_smart_t *sb, uint16_t speed_kmh);
+ // Seconds until the next time based beacon (interval or SmartBeaconing rate), 0 = due, 0xFFFF = none planned
+ uint16_t aprs_beacon_next_s(const aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg, const aprs_beacon_pos_t *pos,
+ 			    uint32_t now_ms);
+diff --git a/docs/spec/aprs.md b/docs/spec/aprs.md
+index 29a37efa..9b5f9fed 100644
+--- a/docs/spec/aprs.md
++++ b/docs/spec/aprs.md
+@@ -100,8 +100,9 @@ with the DMR backend alone.
+   Our SSID comes from the APRS settings (7 by default). No callsign: nothing goes out, the page says why.
+ - RF only on amateur frequencies: the APRS frequency must be in 144-148, 222-225, 420-450 or 902-928 MHz and in a
+   band the board transmits in; else the reason is "not amateur" and nothing is keyed.
+-- A hard minimum of 30 s between automatic beacons (`AUTO_MIN_S`), 10 s for any configuration
+-  (`APRS_MIN_INTERVAL_FLOOR_S`), and "send now" pressed again within 5 s is ignored.
++- A minimum of 30 s between automatic beacons other than SmartBeaconing's rate and turn beacons (`AUTO_MIN_S`: the
++  interval, distance and after-PTT triggers), 10 s for any configuration (`APRS_MIN_INTERVAL_FLOOR_S`, SmartBeaconing
++  included), and "send now" pressed again within 5 s is ignored.
+ - Frames from the host (KISS) must carry our callsign (any SSID) as the source and are rate limited: a burst of 3,
+   then one per 10 s.
+ - CSMA before every RF transmission (section 6); our own PTT always wins (an APRS transmission is aborted, the
+@@ -290,12 +291,12 @@ are in Settings > Location and serve DMR GPS Info and LRRP as well. The engine r
+ `position_fix` every tick; GPS and host fixes carry speed and course. Host NMEA (`$GPRMC`, `$GPGGA` with valid
+ checksums) comes from KISS SetHardware 'N' or a bare `$` line on the host port.
+ 
+-Triggers (`aprs_beacon.c`), all under the hard minimum:
++Triggers (`aprs_beacon.c`), all under the 10 s floor and, except SmartBeaconing, the 30 s minimum (section 3):
+ 
+ | Trigger | Default | |
+ |---|---|---|
+ | Interval | 10 min when beacons are on | 0 = none |
+-| SmartBeaconing | on | slow 5 km/h -> 30 min, fast 90 km/h -> 3 min, linear in between; corner pegging: a turn sharper than 28 degrees + 400 / speed sends after 30 s |
++| SmartBeaconing | on | section 7.1 |
+ | Distance | off | after moving N meters |
+ | After PTT | off | after our own transmission (the user's PTT, not a DMR data burst list), if the last beacon is 2 min old |
+ | Manual | | "Send position now" (UI, debug link) |
+@@ -303,6 +304,49 @@ Triggers (`aprs_beacon.c`), all under the hard minimum:
+ 
+ Without a known speed SmartBeaconing falls back to the interval. The defaults are an open decision (section 14).
+ 
++### 7.1 SmartBeaconing
++
++The algorithm Tony Arnerich KD7TA and Steve Bragg KA9MVA published, with Kenwood's (TM-D710, TH-D72) settings,
++units and defaults, kept in these units in `aprs_smart_t` (`aprs_beacon.h`), never in km/h. For now they are fixed at
++Kenwood's defaults (`APRS_SMART_DEFAULTS`); the radio has no page to change them.
++
++| Setting | Unit | Default | |
++|---|---|---|---|
++| Low speed | mph, whole | 5 mph (8.05 km/h) | below it: the slow rate, no turn beacons |
++| High speed | mph, whole | 70 mph (112.65 km/h) | above it: the fast rate |
++| Slow rate | s | 1800 s (30 min) | the rate below the low speed |
++| Fast rate | s | 120 s | the rate above the high speed |
++| Turn angle | degree | 28 | the least turn that sends |
++| Turn slope | 10 degree x mph | 26 (260 degree x mph, 418 degree x km/h) | added to the turn angle, divided by the speed |
++| Turn time | s | 30 | the least time since the last beacon (any) for a turn beacon |
++
++With the speed in mph:
++
++- Below the low speed, or 0: the rate is the slow rate; no corner pegging.
++- Else the rate is the fast rate above the high speed, else fast rate x high speed / speed, never longer than the
++  slow rate.
++- Corner pegging: threshold = turn angle + 10 x turn slope / speed, at most 120 degrees. A turn beacon goes when the
++  heading has changed by more than the threshold since the heading of the last beacon and the last beacon (any kind)
++  is at least the turn time old.
++- A beacon goes when the last one is at least the rate old, or on a turn.
++
++The speed is the GPS's in whole km/h (`position_fix_t.speed_kmh`); the only conversion is that speed's to mph, inside
++the arithmetic. 1 mph is exactly 25146 / 15625 km/h, so a speed and a speed setting compare exactly as km/h x 15625
++against mph x 25146, the rate is fast rate x high speed / speed in those units, and the slope term turn slope x 50292
++/ (3125 x speed in km/h), all in 32-bit integers and rounded.
++So 8 km/h (4.97 mph) is below 5 mph and 9 km/h above it; 112 km/h (69.6 mph) uses the formula and 113 km/h (70.2
++mph) the fast rate; 56 km/h (34.8 mph, the nearest to 35 mph) gives 241 s against 240 s at 35.0 mph; 32 km/h (19.9
++mph) gives 28 + 13 = 41 degrees.
++
++The fast rate and the turn time may be below the 30 s minimum of the other triggers; only the 10 s floor holds them
++(a turn time below 10 s acts as 10 s).
++
++Deviation from the published algorithm: the reference heading. A beacon sent without a course (stopped: the
++position service has no course at speed 0; or none since the start) left the reference unknown, so no turn was seen
++until the next timed beacon. Here, while SmartBeaconing is on and the reference is unknown, the first course with a
++speed not below the low speed becomes the reference (`aprs_beacon_track`, every tick), without sending: the next
++turn counts.
++
+ ## 8. Positions over DMR
+ 
+ Built with `CONFIG_APRS_DMR`. Send via (FM (AFSK) / DMR / Both; DMR always in a build without the AX.25 half): DMR
+@@ -454,7 +498,7 @@ is taken once at the first start-up, unless it is 0: that first time a 0 is mark
+ SSID (a byte no one set would otherwise drop the SSID from every packet). A later CPS write of another SSID is taken.
+ 
+ Defaults: TX off, region N America, SSID 7, symbol `/[`, path WIDE1-1,WIDE2-1, compressed, interval 10 min,
+-SmartBeaconing on, level 50, TX delay 300 ms, via Radio, destination 310999; messaging and RX only on boards with a
++SmartBeaconing on with Kenwood's settings (section 7.1), level 50, TX delay 300 ms, via Radio, destination 310999; messaging and RX only on boards with a
+ receive path.
+ 
+ ## 12. Size
+@@ -466,7 +510,8 @@ AX.25, the tone plan, KISS, messages and the receive path.
+ ## 13. Tests
+ 
+ Host: `make -C tests/host` runs `aprsTest` (spec vectors: AX.25, FCS, stuffing, KISS, every APRS format, NMEA, the
+-triggers, the iGate rules, a modulate / demodulate loop; `--sweep` prints the decode rate against SNR, `--wav DIR`
++triggers; SmartBeaconing against the published formula in mph at every km/h, its boundaries, the turn cap, the turn
++time, the reference heading; the iGate rules, a modulate / demodulate loop; `--sweep` prints the decode rate against SNR, `--wav DIR`
+ writes `aprs_test_44k1.wav` with three frames) and `aprsRadioTest` (the engine with the radio core: beacons on the
+ air decoded back, the minimum interval, CSMA on a busy channel, PTT cutting a transmission, the not-amateur block,
+ manual and after-PTT triggers, KISS and NMEA from the host, messages with acks, the station list, digipeating and
+diff --git a/docs/user/13-aprs.md b/docs/user/13-aprs.md
+index 7ce45f2d..c60fcbea 100644
+--- a/docs/user/13-aprs.md
++++ b/docs/user/13-aprs.md
+@@ -37,7 +37,7 @@ frequency, your position and its source, and when the next beacon goes out. If t
+ | Power | As channel: APRS transmits at the radio's current power level. Or pick a level of its own, for example a low one for a nearby digipeater. Dimmed on radios that can't send APRS over the air |
+ | Path | How far digipeaters pass your packets on: None, WIDE1-1, WIDE1-1,WIDE2-1 (the default), WIDE2-1 or WIDE2-2. See Path below. Dimmed on radios that can't send APRS over the air |
+ | Interval | How often: Off, 1, 2, 5, 10 or 30 minutes |
+-| SmartBeaconing | More often when you move fast, at once after a turn, rarely when you stand still |
++| SmartBeaconing | More often when you move fast, at once after a turn, rarely when you stand still (see SmartBeaconing below) |
+ | Send via | FM (AFSK), DMR, or Both. Both sends over FM and adds a DMR report when the active channel supports DMR transmission and the radio has a DMR ID |
+ | DMR destination | Private destination ID for digital position reports. Press **OK**, type the gateway ID, then press **OK** to save |
+ | KISS on USB | The radio works as a KISS TNC for APRS programs on the computer |
+@@ -121,14 +121,36 @@ works whatever the receive setting. **Stations heard** shows the station and whe
+ 
+ ## Triggers
+ 
+-Automatic beacons go out at the interval, or with SmartBeaconing by speed and turns. Never more often than every
+-30 seconds. The radio waits for a clear APRS frequency before it sends, and gives up after 10 seconds. Pressing PTT
++Automatic beacons go out at the interval, or with SmartBeaconing by speed and turns. The interval, distance and
++after-PTT beacons never go more often than every 30 seconds; SmartBeaconing's own beacons follow its settings, but
++never more often than every 10 seconds. The radio waits for a clear APRS frequency before it sends, and gives up after 10 seconds. Pressing PTT
+ always wins: an APRS transmission in progress stops and your channel comes back.
+ 
+ An FM beacon can interrupt dual watch. It always sends on the APRS frequency you set, then dual watch resumes on the
+ channel it was listening to. A or B selection still controls where PTT transmits; it does not choose the beacon
+ frequency. A zone or VFO scan delays the beacon until the scan stops.
+ 
++## SmartBeaconing
++
++SmartBeaconing (by Tony Arnerich KD7TA and Steve Bragg KA9MVA) sends more often the faster you go, sends at once when
++you turn a corner, and rarely when you stand still. Without a speed from the GPS (a fixed position, no fix) the
++radio uses Interval instead.
++
++It uses Kenwood's settings and defaults (TM-D710, TH-D72). The radio has no page to change them yet:
++
++| Setting | Unit | Default | What it does |
++|---|---|---|---|
++| Low speed | mph | 5 mph (8 km/h) | Below it you count as stopped: a beacon every Slow rate, none for turns |
++| High speed | mph | 70 mph (113 km/h) | At or above it, a beacon every Fast rate |
++| Slow rate | minutes | 30 min | How often when stopped |
++| Fast rate | seconds | 120 s | How often at High speed. Between the two speeds: Fast rate x High speed / your speed (at 35 mph, 240 s) |
++| Turn angle | degrees | 28 | The smallest turn that sends a beacon |
++| Turn slope | 10 degree x mph | 26 | Makes turns at low speed need more angle: the turn must exceed Turn angle + 10 x Turn slope / speed in mph (at 20 mph: 28 + 13 = 41 degrees), at most 120 |
++| Turn time | seconds | 30 | The least time since the last beacon before a turn sends another |
++
++One difference from the original: after a beacon sent while stopped, the radio takes your heading as soon as you
++move off, so the first turn after a stop already sends a beacon.
++
+ ## Position
+ 
+ The position comes from:
+diff --git a/tests/host/aprsTest.c b/tests/host/aprsTest.c
+index 90fb67e5..a8ac195d 100644
+--- a/tests/host/aprsTest.c
++++ b/tests/host/aprsTest.c
+@@ -1024,35 +1024,159 @@ static aprs_beacon_cfg_t cfg_default(void)
+ 	c.auto_on = true;
+ 	c.interval_s = 600;
+ 	c.smart = true;
+-	c.fast_kmh = 90;
+-	c.slow_kmh = 5;
+-	c.fast_s = 180;
+-	c.slow_s = 1800;
+-	c.turn_deg = 28;
+-	c.turn_slope = 400;
+-	c.turn_s = 30;
++	c.sb = (aprs_smart_t)APRS_SMART_DEFAULTS;
+ 	c.min_s = 30;
+ 	c.ptt_gap_s = 300;
+ 	return c;
+ }
+ 
++#define KMH_PER_MPH	1.609344
++
++// SmartBeaconing as published, in mph (the reference the integer code in km/h must match)
++static double ref_rate_s(const aprs_smart_t *sb, double mph)
++{
++	if (mph < sb->low_mph) {
++		return sb->slow_s;
++	}
++	double r = mph > sb->high_mph ? sb->fast_s : sb->fast_s * (double)sb->high_mph / mph;
++	return r > sb->slow_s ? sb->slow_s : r;
++}
++
++static double ref_turn_deg(const aprs_smart_t *sb, double mph)
++{
++	double t = sb->turn_deg + 10.0 * sb->slope_10degmph / mph;
++	return t > 120.0 ? 120.0 : t;
++}
++
++static double absd(double x) { return x < 0 ? -x : x; }
++
++// Kenwood's settings and units, and the km/h to mph conversion at each boundary (aprs.md 7.1)
++static void test_smart_kenwood(void)
++{
++	aprs_smart_t sb = APRS_SMART_DEFAULTS;
++	CHECK(sb.low_mph == 5 && sb.high_mph == 70 && sb.slow_s == 1800 && sb.fast_s == 120 && sb.turn_deg == 28 &&
++	      sb.slope_10degmph == 26 && sb.turn_s == 30, "Kenwood defaults");
++	// The rate at 0, 4, 5, 10, 35, 70, 80 mph, given as the nearest whole km/h the GPS reports
++	static const struct { uint16_t kmh; uint16_t want_s; } rates[] = {
++		{ 0, 1800 }, { 6, 1800 },	// 0 and 4 mph (6.4 km/h): below the low speed
++		{ 8, 1800 },			// 8 km/h = 4.97 mph: below 5 mph (8.05 km/h)
++		{ 9, 1502 },			// 9 km/h = 5.59 mph: 120 x 70 / 5.59
++		{ 16, 845 },			// 10 mph (16.1 km/h): 16 km/h = 9.94 mph
++		{ 56, 241 },			// 35 mph (56.3 km/h): 56 km/h = 34.80 mph, 241.4 s (240 at 35.0 mph)
++		{ 112, 121 },			// 112 km/h = 69.59 mph: still the formula
++		{ 113, 120 },			// 113 km/h = 70.21 mph: above 70 mph (112.65 km/h), the fast rate
++		{ 129, 120 },			// 80 mph
++	};
++	for (size_t i = 0; i < sizeof rates / sizeof rates[0]; i++) {
++		uint16_t r = aprs_smart_rate_s(&sb, rates[i].kmh);
++		CHECK(r == rates[i].want_s, "rate at %u km/h: %u", rates[i].kmh, r);
++	}
++	CHECK(aprs_smart_slow(&sb, 8) && !aprs_smart_slow(&sb, 9) && aprs_smart_slow(&sb, 0), "low speed 5 mph");
++	CHECK(absd(aprs_smart_rate_s(&sb, 56) - 240.0) <= 1.5, "35 mph about 240 s");
++	// Every speed: the published formula in mph, to the second
++	for (uint16_t kmh = 0; kmh <= 200; kmh++) {
++		double want = kmh == 0 ? sb.slow_s : ref_rate_s(&sb, kmh / KMH_PER_MPH);
++		CHECK(absd(aprs_smart_rate_s(&sb, kmh) - want) <= 0.51, "rate at %u km/h", kmh);
++		if (kmh > 0) {
++			double t = ref_turn_deg(&sb, kmh / KMH_PER_MPH);
++			CHECK(absd(aprs_smart_turn_deg(&sb, kmh) - t) <= 0.51, "turn at %u km/h", kmh);
++		}
++	}
++	// The threshold: 20 mph (32.2 km/h) is 28 + 260 / 20 = 41 degrees; capped at 120
++	CHECK(aprs_smart_turn_deg(&sb, 32) == 41, "turn at 20 mph %u", aprs_smart_turn_deg(&sb, 32));
++	CHECK(aprs_smart_turn_deg(&sb, 9) == 74, "turn at 5.6 mph %u", aprs_smart_turn_deg(&sb, 9));
++	aprs_smart_t steep = sb;
++	steep.slope_10degmph = 255;	// 28 + 2550 / 5.59 = 484
++	CHECK(aprs_smart_turn_deg(&steep, 9) == 120 && aprs_smart_turn_deg(&steep, 0) == 120, "120 cap");
++	CHECK(aprs_smart_turn_deg(&steep, 113) == 28 + 36, "steep at 70 mph %u", aprs_smart_turn_deg(&steep, 113));
++	// The rate is never longer than the slow rate
++	aprs_smart_t far = sb;
++	far.fast_s = 180;
++	far.high_mph = 90;
++	far.slow_s = 600;
++	CHECK(aprs_smart_rate_s(&far, 9) == 600, "capped at slow");
++
++	// Corner pegging and the turn time; FAST RATE and TURN TIME below the 30 s minimum of the plain interval
++	aprs_beacon_cfg_t c = cfg_default();
++	aprs_beacon_t b;
++	aprs_beacon_pos_t pos = { true, 400000000, -740000000, 150, 90 };	// 93 mph
++	c.sb.fast_s = 10;
++	c.sb.turn_s = 5;
++	uint32_t t = 1000;
++	aprs_beacon_init(&b, &c, t);
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 9000) == APRS_WHY_NONE, "fast 10 s: not at 9");
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 10000) == APRS_WHY_SMART, "fast 10 s");
++	CHECK(aprs_beacon_next_s(&b, &c, &pos, t + 4000) == 6, "next in %u", aprs_beacon_next_s(&b, &c, &pos, t + 4000));
++	t += 10000;
++	aprs_beacon_sent(&b, APRS_WHY_SMART, &pos, t);
++	c.sb.fast_s = 120;
++	pos.course = 180;	// 90 degrees, threshold 28 + 260 / 93 = 31
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 9000) == APRS_WHY_NONE, "turn time 5 s: the 10 s floor holds");
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 10000) == APRS_WHY_TURN, "turn after 10 s");
++	c.sb.turn_s = 15;
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 14000) == APRS_WHY_NONE, "turn time 15 s: not at 14");
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 15000) == APRS_WHY_TURN, "turn time 15 s");
++	pos.course = 120;	// 30 degrees: under the threshold
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 60000) == APRS_WHY_NONE, "30 deg at 93 mph is no turn");
++	pos.course = 122;	// 32 degrees: over it
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 60000) == APRS_WHY_TURN, "32 deg at 93 mph");
++	// Below the low speed: no corner pegging, whatever the turn
++	pos.speed_kmh = 8;
++	pos.course = 270;
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 600000) == APRS_WHY_NONE, "below low: no turn");
++	pos.speed_kmh = 9;
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 600000) == APRS_WHY_TURN, "just above low: turn");
++	// The plain interval keeps its 30 s minimum
++	c.smart = false;
++	c.interval_s = 10;
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 29000) == APRS_WHY_NONE, "interval: 30 s minimum");
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 30000) == APRS_WHY_INTERVAL, "interval after 30 s");
++
++	// The reference heading (a deviation, aprs.md 7.1): a beacon sent stopped has no course; the first course while
++	// moving becomes the reference, so the next turn counts
++	c = cfg_default();
++	t = 1000;
++	aprs_beacon_init(&b, &c, t);
++	aprs_beacon_pos_t stop = { true, 400000000, -740000000, 0, 0xFFFF };
++	aprs_beacon_sent(&b, APRS_WHY_SMART, &stop, t);
++	CHECK(b.last_course == 0xFFFF, "stopped: no course");
++	pos.speed_kmh = 50;
++	pos.course = 90;
++	aprs_beacon_t old = b;	// without the fix: no turn is seen until the next timed beacon
++	old.last_course = 0xFFFF;
++	aprs_beacon_pos_t slow = pos;
++	slow.speed_kmh = 6;
++	aprs_beacon_track(&b, &c, &slow);
++	CHECK(b.last_course == 0xFFFF, "below the low speed: not taken");
++	aprs_beacon_track(&b, &c, &pos);
++	CHECK(b.last_course == 90, "moving: course taken");
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 31000) == APRS_WHY_NONE, "taking it sends nothing");
++	aprs_beacon_track(&b, &c, &(aprs_beacon_pos_t){ true, 0, 0, 50, 200 });
++	CHECK(b.last_course == 90, "kept once set");
++	pos.course = 180;
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 31000) == APRS_WHY_TURN, "the next turn counts");
++	CHECK(aprs_beacon_due(&old, &c, &pos, t + 31000) == APRS_WHY_NONE, "without a reference: none");
++	c.smart = false;
++	aprs_beacon_track(&old, &c, &pos);
++	CHECK(old.last_course == 0xFFFF, "SmartBeaconing off: not taken");
++}
++
+ static void test_beacon(void)
+ {
+ 	aprs_beacon_cfg_t c = cfg_default();
+-	CHECK(aprs_smart_rate_s(&c, 0) == 1800 && aprs_smart_rate_s(&c, 5) == 1800, "slow");
+-	CHECK(aprs_smart_rate_s(&c, 90) == 180 && aprs_smart_rate_s(&c, 130) == 180, "fast");
+-	CHECK(aprs_smart_rate_s(&c, 45) == 360, "45 km/h %u", aprs_smart_rate_s(&c, 45));
+-	CHECK(aprs_smart_turn_deg(&c, 20) == 48, "turn at 20 %u", aprs_smart_turn_deg(&c, 20));
++	// 45 km/h = 27.96 mph: 120 x 70 / 27.96 = 300 s; threshold 28 + 260 / 27.96 = 37 degrees
++	CHECK(aprs_smart_rate_s(&c.sb, 45) == 300, "45 km/h %u", aprs_smart_rate_s(&c.sb, 45));
++	CHECK(aprs_smart_turn_deg(&c.sb, 45) == 37, "turn at 45 %u", aprs_smart_turn_deg(&c.sb, 45));
+ 
+ 	aprs_beacon_t b;
+ 	aprs_beacon_pos_t pos = { true, 400000000, -740000000, 45, 90 };
+ 	uint32_t t = 1000;
+ 	aprs_beacon_init(&b, &c, t);
+-	CHECK(aprs_beacon_due(&b, &c, &pos, t + 300000) == APRS_WHY_NONE, "not yet at 300 s");
+-	CHECK(aprs_beacon_due(&b, &c, &pos, t + 360000) == APRS_WHY_SMART, "smart at 360 s");
+-	t += 360000;
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 299000) == APRS_WHY_NONE, "not yet at 299 s");
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 300000) == APRS_WHY_SMART, "smart at 300 s");
++	t += 300000;
+ 	aprs_beacon_sent(&b, APRS_WHY_SMART, &pos, t);
+-	// a 60 degree turn at 45 km/h (threshold 28 + 400 / 45 = 36), after the turn time
++	// a 60 degree turn at 45 km/h (threshold 37), after the turn time
+ 	pos.course = 150;
+ 	CHECK(aprs_beacon_due(&b, &c, &pos, t + 20000) == APRS_WHY_NONE, "turn too soon (min 30 s)");
+ 	CHECK(aprs_beacon_due(&b, &c, &pos, t + 31000) == APRS_WHY_TURN, "turn");
+@@ -1495,6 +1619,7 @@ int main(int argc, char **argv)
+ 	test_nmea_sky();
+ 	test_kiss();
+ 	test_beacon();
++	test_smart_kenwood();
+ 	test_igate();
+ 	test_digi();
+ 
