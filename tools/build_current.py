@@ -491,7 +491,7 @@ def main():
 	                help='dedicated build directory (must be empty on first use)')
 	ap.add_argument('--cross', default=os.environ.get('CROSS', str(ROOT / 'toolchain/bin/csky-elf-')))
 	ap.add_argument('--extension', action='append', default=[], choices=(
-		'units', 'saver', 'p25-gps', 'p25-alias', 'dstar-gps', 'ysf-gps', 'm17-gps', 'networks', 'repeaters'),
+		'units', 'saver', 'p25-gps', 'p25-alias', 'dstar-gps', 'ysf-gps', 'm17-gps', 'networks', 'repeaters', 'link'),
 		help='opt-in feature for a custom image, repeatable within the same family')
 	ap.add_argument('--lto', action='store_true', help='enable link-time optimization for the firmware image')
 	ap.add_argument('--jobs', type=int, default=min(os.cpu_count() or 2, 8))
@@ -557,8 +557,10 @@ def main():
 	if default_lang != 'en':
 		languages.add(LANGUAGES[default_lang])
 	extra = set(args.extension)
+	if 'link' in extra:
+		extra.add('networks')	# Link for YSF and M17, and Parrot, build on the networks overlay's Link screen
 	caller = extra & {'p25-gps', 'p25-alias', 'dstar-gps', 'ysf-gps', 'm17-gps'}
-	directory = extra & {'networks', 'repeaters'}
+	directory = extra & {'networks', 'repeaters', 'link'}
 	if sum((bool(caller), bool(directory), 'units' in extra)) > 1:
 		ap.error('caller metadata, networks/repeaters and display units use separate source overlays')
 	for feature in sorted(caller):
@@ -631,6 +633,10 @@ def main():
 	if directory:
 		for patch in ('repeater-networks.patch', 'repeater-list.patch'):
 			run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
+	if 'link' in extra:
+		# Wires-X on a YSF channel's Link screen (in place of the fork's own Wires-X screens), the M17 gateway's
+		# commands, and Parrot (echo test) on every mode's Link
+		run('git', 'apply', '--binary', PATCH_DIR / 'link-ysf-m17.patch', cwd=tree)
 	if 'units' in extra:
 		run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'units-setting.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
@@ -680,6 +686,8 @@ def main():
 		options['DMR_NETWORKS'] = 'y'
 	if 'repeaters' in extra:
 		options['REPEATER_LIST'] = 'y'
+	if 'link' in extra and 'ysf' not in disabled:
+		options['YSF_WIRESX'] = 'y'
 	lto_options = ('LTO=1',) if args.lto else ()
 	run('make', '-j%d' % args.jobs, 'BOARD=dm32', 'CROSS=' + args.cross, 'GITVERSION=' + version,
 	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options, *lto_options,

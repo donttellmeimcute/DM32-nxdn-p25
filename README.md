@@ -477,6 +477,7 @@ Usa `--extension NOMBRE` para probar funciones adicionales. Dentro de cada grupo
 
 - `p25-gps`, `p25-alias`, `dstar-gps`, `ysf-gps` y `m17-gps` muestran información recibida de la estación. El envío de Soft ID en P25 requiere activar Talker alias en el canal convencional.
 - `networks` y `repeaters` permiten definir redes y buscar repetidores. La acción Link puede iniciar una transmisión breve. Comprueba el destino y la autorización de tu canal antes de usarla.
+- `link` añade a `networks` la pantalla Link en YSF (Wires-X: estado, salas, conectar, desconectar, favoritas) y en M17 (comandos del gateway), y Loro (prueba de eco) en el Link de cada modo. Sustituye las pantallas Wires-X propias del firmware.
 - `units` permite seleccionar unidades métricas o imperiales.
 
 La opción `--extension saver` amplía los intervalos de ahorro de batería en FM. No cambia el valor guardado. Las funciones adicionales requieren espacio en flash y RAM. Si una combinación excede la capacidad, la compilación falla sin retirar otros modos automáticamente. Las pruebas de estos extras son de simulación y faltan pruebas en el equipo.
