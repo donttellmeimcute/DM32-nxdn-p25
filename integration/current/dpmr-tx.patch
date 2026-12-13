@@ -1,3 +1,32 @@
+diff --git a/config/features.mk b/config/features.mk
+index a05f3e5..e51cd1a 100644
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -342,6 +342,8 @@ CONFIG_YSF ?= $(CONFIG_DMR)
+ CONFIG_M17 ?= n
+ # Experimental D-STAR DV (4800 baud GMSK; requires the software MBE voice core).
+ CONFIG_DSTAR ?= n
++# dPMR Mode 1 voice transmit (core/nxdn/dpmr_frame.c) on dPMR channels with RX only cleared; off by default (flash)
++CONFIG_DPMR_TX ?= n
+ # Selectable transmit microphone tone shaping before the D-STAR encoder; Normal bypasses it.
+ CONFIG_DSTAR_TX_EQ ?= $(CONFIG_DSTAR)
+ CONFIG_DSTAR_TX_GMSK ?= $(CONFIG_DSTAR)
+@@ -390,6 +392,7 @@ FEATURES += SIG_TONES TALKAROUND
+ # tables copied to RAM), within the arena M17 already reserves. Needs M17; on with it
+ CONFIG_M17_HIFI_DEC ?= $(CONFIG_M17)
+ FEATURES += M17_HIFI_DEC
++FEATURES += DPMR_TX
+ FEATURES += DSTAR_TX_EQ DSTAR_TX_GMSK
+ 
+ # The 9x18 font is drawn only in the 220 px and wider display class (core/ui/ui_screens.c), so a narrower panel can't
+@@ -498,6 +501,7 @@ $(if $(and $(call feature_on,P25_TRUNK),$(if $(call feature_on,P25),,x)),$(error
+ $(if $(and $(call feature_on,P25),$(if $(call feature_on,DMR),,x)),$(error CONFIG_P25=y needs CONFIG_DMR=y (its talk groups are the codeplug's contacts)))
+ $(if $(and $(call feature_on,NXDN),$(if $(call feature_on,DMR),,x)),$(error CONFIG_NXDN=y needs CONFIG_DMR=y (its voice is the DMR vocoder's)))
+ $(if $(and $(call feature_on,M17_HIFI_DEC),$(if $(call feature_on,M17),,x)),$(error CONFIG_M17_HIFI_DEC=y needs CONFIG_M17=y))
++$(if $(and $(call feature_on,DPMR_TX),$(if $(call feature_on,NXDN),,x)),$(error CONFIG_DPMR_TX=y needs CONFIG_NXDN=y))
+ $(if $(and $(call feature_on,NXDN_SCRAMBLER),$(if $(call feature_on,NXDN),,x)),$(error CONFIG_NXDN_SCRAMBLER=y needs CONFIG_NXDN=y))
+ $(if $(and $(call feature_on,YSF),$(if $(call feature_on,DMR),,x)),$(error CONFIG_YSF=y needs CONFIG_DMR=y (its voice is the DMR vocoder's)))
+ $(if $(and $(call feature_on,M17),$(if $(call feature_on,AIR),,x)),$(error CONFIG_M17=y needs CONFIG_P25=y, CONFIG_NXDN=y or CONFIG_YSF=y (the air interface it runs on)))
 diff --git a/core/codeplug/codeplug_tag.h b/core/codeplug/codeplug_tag.h
 index e223f83..e1bf202 100644
 --- a/core/codeplug/codeplug_tag.h
@@ -12,6 +41,21 @@ index e223f83..e1bf202 100644
  #define CODEPLUG_TAG_RX_5HZ	0x10u
  static inline bool codeplug_tag_fine_rx(uint8_t kind)
  {
+diff --git a/core/config.h b/core/config.h
+index d1de82b..2907879 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -365,6 +365,10 @@
+ #ifndef CONFIG_NXDN
+ #define CONFIG_NXDN			0
+ #endif
++// dPMR Mode 1 voice transmit on dPMR channels (core/nxdn/dpmr_frame.h)
++#ifndef CONFIG_DPMR_TX
++#define CONFIG_DPMR_TX			0
++#endif
+ #ifndef CONFIG_NXDN_SCRAMBLER
+ #define CONFIG_NXDN_SCRAMBLER		0
+ #endif
 diff --git a/core/nxdn/dpmr_frame.c b/core/nxdn/dpmr_frame.c
 new file mode 100644
 index 0000000..84f1969
@@ -486,13 +530,14 @@ index 0000000..dda9c80
 +
 +#endif
 diff --git a/core/nxdn/nxdn_engine.c b/core/nxdn/nxdn_engine.c
-index 394935d..078c375 100644
+index 394935d..d1fcedf 100644
 --- a/core/nxdn/nxdn_engine.c
 +++ b/core/nxdn/nxdn_engine.c
-@@ -220,6 +220,48 @@ const air_mode_t dpmr_rx_mode = {
+@@ -220,6 +220,50 @@ const air_mode_t dpmr_rx_mode = {
  static const nxdn_call_sink_t sink = { on_start, on_update, on_voice, on_end };
  
  // ── Transmit ──
++#if CONFIG_DPMR_TX
 +// dPMR: the same loop on the dPMR call (dpmr_frame.h); the vocoder's frames are TCH as they are
 +static void dpmr_fill(nxdn_engine_t *e, uint16_t lead)
 +{
@@ -534,22 +579,25 @@ index 394935d..078c375 100644
 +		dpmr_tx_sent(&e->dtx, n);
 +	}
 +}
++#endif
 +
  // Symbols to the session while its queue has room. A voice frame the encoder has not made yet is waited for as
  // long as the air can spare: once less than the provider's lead plus one more chunk is queued, silence goes instead
  static void tx_fill(void *ctx)
-@@ -232,6 +274,10 @@ static void tx_fill(void *ctx)
+@@ -232,6 +276,12 @@ static void tx_fill(void *ctx)
  		rate *= 2;
  	uint16_t lead = (uint16_t)(air->tx_lead_ms * rate / 1000 + air->tx_chunk_syms);
  
++#if CONFIG_DPMR_TX
 +	if (e->cfg.dpmr_rx) {
 +		dpmr_fill(e, lead);
 +		return;
 +	}
++#endif
  	for (;;) {
  		uint16_t first, n = nxdn_call_tx_ready(&e->tx, &first), space;
  
-@@ -340,8 +386,16 @@ void nxdn_engine_set(nxdn_engine_t *e, const nxdn_engine_cfg_t *cfg)
+@@ -340,8 +390,20 @@ void nxdn_engine_set(nxdn_engine_t *e, const nxdn_engine_cfg_t *cfg)
  
  bool nxdn_engine_tx_prepare(nxdn_engine_t *e)
  {
@@ -557,18 +605,22 @@ index 394935d..078c375 100644
 +	if (!air_session_is_open(&e->session) || !(e->session.fit & AIR_FIT_TX) || !e->cfg.silence)
  		return false;
 +	if (e->cfg.dpmr_rx) {
++#if !CONFIG_DPMR_TX
++		return false;	// receive only
++#else
 +		// dPMR Mode 1 (ETSI TS 102 658 10.1.2): a Communications_Start header, superframes, an End frame
 +		if (air_session_tx_state(&e->session) == AIR_TX_IDLE) {
 +			e->tx_stop = e->tx_ended = false;
 +			dpmr_tx_begin(&e->dtx, &e->cfg.dpmr);
 +		}
 +		return air_session_tx_prime(&e->session);
++#endif
 +	}
  	if (air_session_tx_state(&e->session) == AIR_TX_IDLE) {
  		nxdn_vcall_t v = {
  			.msg = NXDN_MSG_VCALL,
 diff --git a/core/nxdn/nxdn_engine.h b/core/nxdn/nxdn_engine.h
-index 4e3d70a..5e6cdff 100644
+index 4e3d70a..08205f9 100644
 --- a/core/nxdn/nxdn_engine.h
 +++ b/core/nxdn/nxdn_engine.h
 @@ -11,6 +11,7 @@
@@ -579,26 +631,30 @@ index 4e3d70a..5e6cdff 100644
  
  typedef struct {
  	// Receive, from the provider's task. start: a call we take began (its fields may still fill in: update). voice:
-@@ -38,7 +39,8 @@ typedef struct {
+@@ -38,7 +39,10 @@ typedef struct {
  
  typedef struct {
  	bool type_d;			// monitor outbound RTCH2 on the selected frequency
 -	bool dpmr_rx;		// standard dPMR conventional voice on a dedicated receive-only memory
 +	bool dpmr_rx;		// standard dPMR (Mode 1) conventional voice instead of NXDN
++#if CONFIG_DPMR_TX
 +	dpmr_tx_cfg_t dpmr;	// ... what a dPMR call sends: called and own IDs, channel code
++#endif
  	bool rate9600;		// 9600 bit/s, 12.5 kHz (EHR voice); else 4800 bit/s, 6.25 kHz
  	uint8_t rx_ran;		// NXDN_RAN_ANY: every system's calls
  	uint8_t tx_ran;
-@@ -78,6 +80,7 @@ typedef struct {
+@@ -78,6 +82,9 @@ typedef struct {
  	const air_mode_t *mode;
  	nxdn_call_rx_t rx;
  	nxdn_call_tx_t tx;
++#if CONFIG_DPMR_TX
 +	dpmr_tx_t dtx;			// a dPMR call (cfg.dpmr_rx)
++#endif
  	nxdn_engine_cfg_t cfg;
  	nxdn_engine_hooks_t hooks;
  #if CONFIG_AIR_AES
 diff --git a/core/radio/radio_nxdn.c b/core/radio/radio_nxdn.c
-index 896de05..1e5a07b 100644
+index 896de05..1747833 100644
 --- a/core/radio/radio_nxdn.c
 +++ b/core/radio/radio_nxdn.c
 @@ -20,6 +20,7 @@
@@ -609,10 +665,11 @@ index 896de05..1e5a07b 100644
  #include "crypto/air_nonce.h"
  #include "nxdn/nxdn_aes.h"
  #include "hal_time.h"
-@@ -326,6 +327,28 @@ static void params_quick(nxdn_engine_cfg_t *c, bool follow_group)
+@@ -326,6 +327,30 @@ static void params_quick(nxdn_engine_cfg_t *c, bool follow_group)
  	}
  }
  
++#if CONFIG_DPMR_TX
 +// dPMR Mode 1 (dpmr_frame.h): our ID is the channel's DMR ID, else the radio's, as a 7-digit dialled number (annex
 +// A.1.2: 2130035 -> its B2 air interface ID); the call goes to all (ID10) and the channel code follows the frequency
 +// (clause 6.1.5.1: none is programmed). No ID that maps: nothing is sent (dpmr.calling stays 0)
@@ -634,30 +691,46 @@ index 896de05..1e5a07b 100644
 +	}
 +	c->dpmr.cc = dpmr_cc_from_hz(ch->tx_hz, ch->tx_hz % 6250u != 0u);
 +}
++#endif
 +
  static void params_channel(const channel_t *ch, uint16_t number, nxdn_engine_cfg_t *c)
  {
  	nxdn_conv_cfg_t cc;
-@@ -333,6 +356,7 @@ static void params_channel(const channel_t *ch, uint16_t number, nxdn_engine_cfg
+@@ -333,6 +358,9 @@ static void params_channel(const channel_t *ch, uint16_t number, nxdn_engine_cfg
  	memset(c, 0, sizeof(*c));
  	if (ch->kind == CODEPLUG_KIND_DPMR) {
  		c->dpmr_rx = true;
++#if CONFIG_DPMR_TX
 +		dpmr_params(ch, c);
++#endif
  		return;
  	}
  	c->silence = dmr_ambe_silence;
-@@ -830,7 +854,8 @@ bool radio_nxdn_poll(radio_nxdn_view_t *v)
+@@ -827,10 +855,21 @@ bool radio_nxdn_poll(radio_nxdn_view_t *v)
+ 	return changed;
+ }
+ 
++// dPMR: no own ID that maps to a dPMR address, or no dPMR transmit in this build
++static bool dpmr_no_id(void)
++{
++#if CONFIG_DPMR_TX
++	return eng->cfg.dpmr.calling == 0;
++#else
++	return true;
++#endif
++}
++
  // A trunked channel transmits only with its follower's transmit side (nxdn-trunking.md 4)
  static bool nxdn_no_tx(void)
  {
 -	return eng != NULL && (eng->cfg.dpmr_rx || (eng->session.fit & AIR_FIT_TX) == 0 || (trunked && !trunk.cfg.tx));
-+	return eng != NULL && ((eng->cfg.dpmr_rx && eng->cfg.dpmr.calling == 0) || (eng->session.fit & AIR_FIT_TX) == 0 ||
++	return eng != NULL && ((eng->cfg.dpmr_rx && (!CONFIG_DPMR_TX || dpmr_no_id())) || (eng->session.fit & AIR_FIT_TX) == 0 ||
 +			       (trunked && !trunk.cfg.tx));
  }
  
  bool radio_nxdn_trunked(void)
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index 05b03a1..a8543d1 100644
+index 4c7f36b..c55ec3b 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
 @@ -3502,7 +3502,7 @@ static void ced_cm_set(channel_t *c, uint8_t m)
@@ -669,27 +742,28 @@ index 05b03a1..a8543d1 100644
  		c->mode = RADIO_MODE_NXDN;
  		c->rx_only = true;
  		break;
-@@ -3574,7 +3574,7 @@ static void ced_build(void)
+@@ -3574,7 +3574,8 @@ static void ced_build(void)
  	bool dstar = ced_is_dstar(&ced_ch);
  	bool air = p25 || nxdn || ysf || m17 || dstar;
  	bool am = ced_ch.kind == CODEPLUG_KIND_AM;	// receive only AM (radio_am.h): no sub-audio, VOX or burst; its record is a DMR stand-in
 -	bool dpmr = ced_ch.kind == CODEPLUG_KIND_DPMR;	// receive only dPMR: as AM's rows, and no FM width
 +	bool dpmr = ced_ch.kind == CODEPLUG_KIND_DPMR;	// dPMR: as AM's rows, no FM width; simplex TX when not RX only
++	bool dpmr_tx = CONFIG_DPMR_TX && dpmr;
  	am = am || dpmr;
  	bool dmr = CONFIG_DMR && ced_ch.mode == RADIO_MODE_DMR && !listen && !air && !am;
  	bool edit = CONFIG_CHANNEL_EDIT;
-@@ -3636,8 +3636,8 @@ static void ced_build(void)
+@@ -3636,8 +3637,8 @@ static void ced_build(void)
  		if (dpmr && r == CE_BW)
  			continue;
  		if (!air_row && ((fm_only && dmr) || (tone && listen && !nfm) || (dmr_only && !dmr) ||
 -				 (am && (tone || r == CE_VOX || r == CE_BURST || r == CE_TX || r == CE_RX_ONLY || r == CE_POWER ||
 -					 r == CE_TOT))))
 +				 (am && (tone || r == CE_VOX || r == CE_BURST || r == CE_TX ||
-+					 (!dpmr && r == CE_RX_ONLY) || ((!dpmr || ced_ch.rx_only) && (r == CE_POWER || r == CE_TOT))))))
++					 (!dpmr_tx && r == CE_RX_ONLY) || ((!dpmr_tx || ced_ch.rx_only) && (r == CE_POWER || r == CE_TOT))))))
  			continue;
  		if (r >= CE_ANI && r <= CE_ANI_DECODE &&
  		    (!CONFIG_MDC1200 || ced_ch.mode != RADIO_MODE_FM || ced_ch.kind != CODEPLUG_KIND_NONE ||
-@@ -4992,7 +4992,10 @@ static void chinfo_select(uint16_t i, bool hold)
+@@ -4992,7 +4993,10 @@ static void chinfo_select(uint16_t i, bool hold)
  		ced_edit = r;
  		ced_val = c->power < board.power_count ? c->power : board.power_count;
  		break;
@@ -702,7 +776,7 @@ index 05b03a1..a8543d1 100644
  	case CE_RX_TONE:
  	case CE_TX_TONE:
 diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
-index 4abbdbc..0a30dba 100644
+index bded2da..cf7237f 100644
 --- a/core/ui/ui_svc_storage.c
 +++ b/core/ui/ui_svc_storage.c
 @@ -1720,7 +1720,7 @@ static bool air_conv_save(uint16_t number, uint16_t from, const channel_t *ch, c
@@ -720,13 +794,13 @@ index 4abbdbc..0a30dba 100644
  	job_ch.tx_hz = job_ch.rx_hz;
 -	codeplug_tag_t t = { .kind = ch->kind, .system = CODEPLUG_SYSTEM_NONE, .flags = codeplug_tag_rx_flags(ch, 0) };
 +	// dPMR may transmit, simplex on its receive frequency: the tag's TX flag says so (the base record never does)
-+	uint8_t tx = ch->kind == CODEPLUG_KIND_DPMR && !ch->rx_only ? CODEPLUG_TAG_TX : 0u;
++	uint8_t tx = CONFIG_DPMR_TX && ch->kind == CODEPLUG_KIND_DPMR && !ch->rx_only ? CODEPLUG_TAG_TX : 0u;
 +	codeplug_tag_t t = { .kind = ch->kind, .system = CODEPLUG_SYSTEM_NONE, .flags = codeplug_tag_rx_flags(ch, tx) };
  	(void)from;
  	return codeplug_set_channel(number, &job_ch) &&
  	       (codeplug_tag_rewrite(number, job_ch.name, &t, NULL, 0) || codeplug_tag_write(number, job_ch.name, &t, NULL, 0));
 diff --git a/docs/spec/channel-modes.md b/docs/spec/channel-modes.md
-index 10e4e79..f042da8 100644
+index 10e4e79..150f624 100644
 --- a/docs/spec/channel-modes.md
 +++ b/docs/spec/channel-modes.md
 @@ -62,7 +62,7 @@ Key 0x0400 + channel - 1, one per channel number (1-1024).
@@ -743,22 +817,23 @@ index 10e4e79..f042da8 100644
  | 4 | NXDN conventional | NXDN | `CONFIG_NXDN` and a board whose air interface carries NXDN (`radio_nxdn_fits`) | [nxdn-codeplug.md](nxdn-codeplug.md) |
  | 5 | AM, receive only, on any frequency the receiver tunes | AM | `CONFIG_AM_RX`; a board whose receiver does not do AM parks the channel | [airband-and-broadcast.md](airband-and-broadcast.md) 3.1 |
 -| 10 | dPMR conventional voice reception | dPMR | `CONFIG_NXDN` and a 2400-symbol/s receiver | ETSI TS 102 658 standard voice with or without slow data, no parameters, receive only. The channel editor offers it where the receiver takes dPMR (`radio_dpmr_fits`) and saves it as AM's: the DMR stand-in record, receive only, and the tag. |
-+| 10 | dPMR conventional voice reception | dPMR | `CONFIG_NXDN` and a 2400-symbol/s receiver | ETSI TS 102 658 standard voice with or without slow data, no parameters. Receive only unless the tag's TX flag (bit 0) is set: then Mode 1 voice, simplex, an all call (ID10) from the own DMR ID read as a 7-digit dial string (annex A.1.2), channel code from the frequency (6.1.5.1). The channel editor offers it where the receiver takes dPMR (`radio_dpmr_fits`) and saves it as AM's: the DMR stand-in record, receive only, and the tag, with TX when RX only is cleared. |
++| 10 | dPMR conventional voice reception | dPMR | `CONFIG_NXDN` and a 2400-symbol/s receiver | ETSI TS 102 658 standard voice with or without slow data, no parameters. Receive only unless `CONFIG_DPMR_TX` and the tag's TX flag (bit 0) is set: then Mode 1 voice, simplex, an all call (ID10) from the own DMR ID read as a 7-digit dial string (annex A.1.2), channel code from the frequency (6.1.5.1). The channel editor offers it where the receiver takes dPMR (`radio_dpmr_fits`) and saves it as AM's: the DMR stand-in record, receive only, and the tag, with TX when RX only is cleared. |
  | 6 | YSF conventional | YSF | `CONFIG_YSF` and a board whose air interface carries YSF (`radio_ysf_fits`) | [ysf-codeplug.md](ysf-codeplug.md) |
  | 7 | M17 stream mode voice | M17 | `CONFIG_M17` and a board whose air interface carries M17 (`radio_m17_fits`) | [m17.md](m17.md) 5 |
  | 8 | NXDN conventional voice scrambler | NXDN-S | `CONFIG_NXDN_SCRAMBLER` and a board whose air interface carries NXDN | [nxdn-codeplug.md](nxdn-codeplug.md) |
 diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
-index 0ea4628..afd800f 100644
+index 0ea4628..7faf01e 100644
 --- a/docs/user/07-channels-zones-vfo.md
 +++ b/docs/user/07-channels-zones-vfo.md
-@@ -422,8 +422,12 @@ In the RX field, type **446003125** and press **OK** for channel 1 (446.003125 M
+@@ -422,8 +422,13 @@ In the RX field, type **446003125** and press **OK** for channel 1 (446.003125 M
  hold **OK** to save. Channel 32 is **446196875**. The VFO accepts the same digits in AUTO. The display and
  dPMR or AUTO memory retain the nominal frequency. The receiver tunes to its hardware resolution.
  
 -dPMR is receive only. On a radio whose receiver takes dPMR, **OK** on a channel's Mode steps to **dPMR** after the NXDN
 -rates; save the channel and it is RX only, with no tone, power or width rows. A codeplug from a computer can hold dPMR
 +On a radio whose receiver takes dPMR, **OK** on a channel's Mode steps to **dPMR** after the NXDN rates. A new dPMR
-+channel is RX only, with no tone or width rows. Clear **RX only** to transmit: the channel then sends standard dPMR
++channel is RX only, with no tone or width rows. In a firmware built with dPMR transmit (`--with dpmr-tx`,
++`CONFIG_DPMR_TX=y`; off by default to save flash), clear **RX only** to transmit: the channel then sends standard dPMR
 +(Mode 1) voice, simplex on its RX frequency, as an all call from your DMR ID taken as a 7-digit dPMR ID (the channel's
 +own ID, else the radio's), with the channel code that follows from the frequency. **Power** and **TOT** rows appear with
 +it. Check the band's rules before transmitting: dPMR446 (446.0–446.2 MHz) is license-free only for type-approved radios
@@ -767,7 +842,7 @@ index 0ea4628..afd800f 100644
  
  ### YSF in the VFO
 diff --git a/tests/host/Makefile b/tests/host/Makefile
-index 1daf6f5..61fda1a 100644
+index a6b0c80..7171814 100644
 --- a/tests/host/Makefile
 +++ b/tests/host/Makefile
 @@ -129,7 +129,7 @@ p25EngineTestDes: p25EngineTest.c $(CORE)/p25/p25_engine.c $(CORE)/p25/p25_engin
@@ -779,23 +854,58 @@ index 1daf6f5..61fda1a 100644
             $(CORE)/nxdn/nxdn_trunk.c
  TESTS   += nxdnTest nxdnEngineTest nxdnTrunkTest
  # NXDN Type-C trunking: the follower of the control channel's assignments (docs/spec/nxdn-trunking.md)
+@@ -138,11 +138,11 @@ nxdnTrunkTest: nxdnTrunkTest.c $(CORE)/nxdn/nxdn_trunk.c $(wildcard $(CORE)/nxdn
+ nxdnTest: nxdnTest.c $(NXDN) $(wildcard $(CORE)/nxdn/*.h) $(CORE)/air/air_framer.c $(FEC) $(CORE)/dmr/ambe/ambeFec.c
+ 	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -o $@ nxdnTest.c $(NXDN) $(CORE)/air/air_framer.c $(FEC) $(CORE)/dmr/ambe/ambeFec.c
+ nxdnEngineTest: nxdnEngineTest.c $(CORE)/nxdn/nxdn_engine.c $(NXDN) $(wildcard $(CORE)/nxdn/*.h) $(CORE)/air/air_session.c $(CORE)/air/air_framer.c $(CORE)/air/air_softmodem.c $(FEC)
+-	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -o $@ nxdnEngineTest.c $(CORE)/nxdn/nxdn_engine.c $(NXDN) $(CORE)/air/air_session.c $(CORE)/air/air_framer.c $(CORE)/air/air_softmodem.c $(FEC) -lm
++	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_DPMR_TX=1 -o $@ nxdnEngineTest.c $(CORE)/nxdn/nxdn_engine.c $(NXDN) $(CORE)/air/air_session.c $(CORE)/air/air_framer.c $(CORE)/air/air_softmodem.c $(FEC) -lm
+ # The same with the AES-256 voice encryption on (CONFIG_AIR_AES)
+ TESTS   += nxdnEngineTestAes
+ nxdnEngineTestAes: nxdnEngineTest.c $(CORE)/nxdn/nxdn_engine.c $(NXDN) $(wildcard $(CORE)/nxdn/*.h) $(CORE)/air/air_session.c $(CORE)/air/air_framer.c $(CORE)/air/air_softmodem.c $(FEC)
+-	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_NXDN=1 -DCONFIG_AIR_AES=1 -o $@ nxdnEngineTest.c $(CORE)/nxdn/nxdn_engine.c $(NXDN) $(CORE)/dmr/ambe/ambeFec.c $(CORE)/air/air_session.c $(CORE)/air/air_framer.c $(CORE)/air/air_softmodem.c $(FEC) -lm
++	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_DPMR_TX=1 -DCONFIG_NXDN=1 -DCONFIG_AIR_AES=1 -o $@ nxdnEngineTest.c $(CORE)/nxdn/nxdn_engine.c $(NXDN) $(CORE)/dmr/ambe/ambeFec.c $(CORE)/air/air_session.c $(CORE)/air/air_framer.c $(CORE)/air/air_softmodem.c $(FEC) -lm
+ 
+ # The 15-bit NXDN conventional voice scrambler, checked alongside existing AES support.
+ SCRAMBLE := $(CORE)/nxdn/nxdn_scramble.c $(CORE)/dmr/ambe/ambeFec.c
+@@ -150,7 +150,7 @@ TESTS   += nxdnScrambleTest nxdnEngineTestScramble
+ nxdnScrambleTest: nxdnScrambleTest.c $(SCRAMBLE) $(wildcard $(CORE)/nxdn/*.h)
+ 	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_NXDN=1 -DCONFIG_NXDN_SCRAMBLER=1 -o $@ nxdnScrambleTest.c $(SCRAMBLE)
+ nxdnEngineTestScramble: nxdnEngineTest.c $(CORE)/nxdn/nxdn_engine.c $(NXDN) $(SCRAMBLE) $(wildcard $(CORE)/nxdn/*.h) $(CORE)/air/air_session.c $(CORE)/air/air_framer.c $(CORE)/air/air_softmodem.c $(FEC)
+-	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_NXDN=1 -DCONFIG_AIR_AES=1 -DCONFIG_NXDN_SCRAMBLER=1 -o $@ nxdnEngineTest.c $(CORE)/nxdn/nxdn_engine.c $(NXDN) $(SCRAMBLE) $(CORE)/air/air_session.c $(CORE)/air/air_framer.c $(CORE)/air/air_softmodem.c $(FEC) -lm
++	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_DPMR_TX=1 -DCONFIG_NXDN=1 -DCONFIG_AIR_AES=1 -DCONFIG_NXDN_SCRAMBLER=1 -o $@ nxdnEngineTest.c $(CORE)/nxdn/nxdn_engine.c $(NXDN) $(SCRAMBLE) $(CORE)/air/air_session.c $(CORE)/air/air_framer.c $(CORE)/air/air_softmodem.c $(FEC) -lm
+ 
+ # YSF frames, their FEC and voice, and the engine on two made-up providers (core/ysf)
+ YSF     := $(CORE)/ysf/ysf_frame.c $(CORE)/ysf/ysf_voice.c $(CORE)/ysf/ysf_rx.c $(CORE)/ysf/ysf_tx.c $(CORE)/ysf/ysf_wiresx.c $(CORE)/dmr/ambe/ambeFec.c
+@@ -891,6 +891,7 @@ UIFLAGS := -std=gnu99 -Wall -Wextra -Wno-unused-parameter -Wshadow -g $(COVFLAGS
+            '-DGFX_FB_BYTES=(320u*320u*2u)' -DGFX_MAX_ROWS=320 -DCONFIG_FONT_XL=1 -DFONT_BOTH -DGFX_INDEXED=1 -DGFX_FIT_TRACE
+ UIDEPS  := $(UIAPP) $(ABOUT_H) $(LANG_H) $(wildcard $(CORE)/ui/*.h $(CORE)/ui/fonts/*.inc sim/ui_sim.h)
+ uiFlowTest: UIFLAGS += -DCONFIG_M17=1
++uiFlowTest: UIFLAGS += -DCONFIG_DPMR_TX=1
+ TESTS   += uiFlowTest uiFlowTestNoColor uiFlowTestNxdnScrambler uiSim
+ 
+ # Explicit target: built after the optional radio API patches are loaded, without RF hardware.
 diff --git a/tests/host/nxdnEngineTest.c b/tests/host/nxdnEngineTest.c
-index d50a142..ea0f181 100644
+index d50a142..f23dfd1 100644
 --- a/tests/host/nxdnEngineTest.c
 +++ b/tests/host/nxdnEngineTest.c
-@@ -1075,7 +1075,7 @@ static void testDpmrReceive(void)
+@@ -1075,7 +1075,10 @@ static void testDpmrReceive(void)
  	nxdn_engine_cfg_t cfg = base_cfg(false);
  	cfg.dpmr_rx = true;
  	begin(0, &cfg, &hooks);
 -	CHECK(!nxdn_engine_tx_prepare(&r[0].e) && !nxdn_engine_tx_burst(&r[0].e, NULL), "dPMR receive only");
 +	CHECK(!nxdn_engine_tx_burst(&r[0].e, NULL), "dPMR has no control channel burst");
++#if !CONFIG_DPMR_TX
++	CHECK(!nxdn_engine_tx_prepare(&r[0].e), "dPMR receive only");
++#endif
  	for (unsigned half = 0; half < 4; half++) {
  		uint8_t frame[48] = {0x5F, 0xF7, 0x7D};
  		if (half & 1u)
-@@ -1094,6 +1094,35 @@ static void testDpmrReceive(void)
+@@ -1094,6 +1097,37 @@ static void testDpmrReceive(void)
  	nxdn_engine_end(&r[0].e);
  }
  
++#if CONFIG_DPMR_TX
 +// dPMR Mode 1 transmit (dpmr_frame.h) heard by the engine's own dPMR receiver: header, whole superframes, End
 +static void testDpmrCall(void)
 +{
@@ -824,23 +934,26 @@ index d50a142..ea0f181 100644
 +	nxdn_engine_end(&r[0].e);
 +	nxdn_engine_end(&r[1].e);
 +}
++#endif
 +
  int main(int argc, char **argv)
  {
  	if (argc == 2) {
-@@ -1102,6 +1131,7 @@ int main(int argc, char **argv)
+@@ -1102,6 +1136,9 @@ int main(int argc, char **argv)
  		return failures ? 1 : 0;
  	}
  	testDpmrReceive();
++#if CONFIG_DPMR_TX
 +	testDpmrCall();
++#endif
  	testCall(false);
  	testCall(true);
  	testDoubledTxLead();
 diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
-index ae333ff..4b42da7 100644
+index 5f78f39..a5079c6 100644
 --- a/tests/host/sim/ui_sim.c
 +++ b/tests/host/sim/ui_sim.c
-@@ -3492,6 +3492,10 @@ static bool check(const char *kv, char *err, size_t len)
+@@ -3495,6 +3495,10 @@ static bool check(const char *kv, char *err, size_t len)
  		const channel_t *saved = n_edits ? &sim_edits[n_edits - 1].ch : NULL;
  		snprintf(got, sizeof got, "%u", saved != NULL ? (unsigned)saved->kind : 0u);
  	}
@@ -852,19 +965,21 @@ index ae333ff..4b42da7 100644
  		const channel_t *saved = n_edits ? &sim_edits[n_edits - 1].ch : NULL;
  		snprintf(got, sizeof got, "%u", saved != NULL && saved->rx_only ? (unsigned)saved->rx_hz : 0);
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 1f9d30d..48b746e 100644
+index 0882c01..761c39d 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
-@@ -279,6 +279,12 @@ static const flow_t flows[] = {
+@@ -279,6 +279,14 @@ static const flow_t flows[] = {
  	  "4 4 6 0 0 3 1 2 5 ok long:ok", "writes=1 saved_kind=10 saved_rxonly_hz=446003125", 11, true },
  	{ "dPMR channel: saved receive only", "p25 dpmr dlmode:nxdn ok 5 up up up ok down down ok", "long:ok",
  	  "writes=1 saved_kind=10", 1, true },
++#if CONFIG_DPMR_TX
 +	{ "dPMR channel: RX only shown, Power hidden", "p25 dpmr dlmode:nxdn ok 5 up up up ok down down ok", "",
 +	  "shows=RX_only hides=Power", 0, false },
 +	{ "dPMR channel: RX only cleared shows Power", "p25 dpmr dlmode:nxdn ok 5 up up up ok down down ok", "down down ok",
 +	  "shows=Power", 3, false },
 +	{ "dPMR channel: saved transmitting", "p25 dpmr dlmode:nxdn ok 5 up up up ok down down ok", "down down ok long:ok",
 +	  "writes=1 saved_kind=10 saved_rxonly=0", 4, true },
++#endif
  	{ "stored NXDN channel as FM: Save asks", "chkind:3,nxdn ok 5 ok down down ok", "long:ok",
  	  "screen=discard shows=Save_as_FM? shows=NXDN_settings_will_be shows=removed writes=0", 1, false },
  #endif
