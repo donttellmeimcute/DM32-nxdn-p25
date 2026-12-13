@@ -1,0 +1,411 @@
+diff --git a/Makefile b/Makefile
+index 11abc8a..904ea34 100644
+--- a/Makefile
++++ b/Makefile
+@@ -162,6 +162,9 @@ endif
+ ifneq ($(CONFIG_CW),y)
+ APP_SRC := $(filter-out core/radio/cw_rx.c core/radio/cw_audio.c,$(APP_SRC))
+ endif
++ifneq ($(CONFIG_MONITOR_SCAN),y)
++APP_SRC := $(filter-out core/radio/freq_copy.c,$(APP_SRC))
++endif
+ ifeq ($(filter y,$(CONFIG_HOTSPOT) $(CONFIG_SFR_CWID) $(CONFIG_CW)),)
+ APP_SRC := $(filter-out core/radio/morse.c,$(APP_SRC))
+ endif
+diff --git a/core/radio/freq_copy.c b/core/radio/freq_copy.c
+new file mode 100644
+index 0000000..81f30d6
+--- /dev/null
++++ b/core/radio/freq_copy.c
+@@ -0,0 +1,144 @@
++// SPDX-License-Identifier: MIT
++// Pure hardware-assisted Frequency Copy stabilization & grid-snapping engine.
++#include <stddef.h>
++#include <string.h>
++#include "freq_copy.h"
++
++bool freq_copy_in_band(uint32_t hz, freq_copy_band_t band)
++{
++	if (band == FREQ_COPY_BAND_VHF)
++		return hz >= FREQ_COPY_VHF_LO_HZ && hz <= FREQ_COPY_VHF_HI_HZ;
++	if (band == FREQ_COPY_BAND_UHF)
++		return hz >= FREQ_COPY_UHF_LO_HZ && hz <= FREQ_COPY_UHF_HI_HZ;
++	return false;
++}
++
++bool freq_copy_in_any_band(uint32_t hz)
++{
++	return freq_copy_in_band(hz, FREQ_COPY_BAND_VHF) || freq_copy_in_band(hz, FREQ_COPY_BAND_UHF);
++}
++
++uint32_t freq_copy_anchor_hz(freq_copy_band_t band)
++{
++	return band == FREQ_COPY_BAND_VHF ? FREQ_COPY_VHF_ANCHOR_HZ : FREQ_COPY_UHF_ANCHOR_HZ;
++}
++
++freq_copy_band_t freq_copy_band_for_hz(uint32_t hz)
++{
++	return hz < 300000000u ? FREQ_COPY_BAND_VHF : FREQ_COPY_BAND_UHF;
++}
++
++static bool snap_to_step(uint32_t raw_hz, uint32_t step_hz, uint32_t tol_hz, uint32_t *out_hz, int32_t *delta_hz)
++{
++	uint32_t rem = raw_hz % step_hz;
++	uint32_t nearest = rem * 2u >= step_hz ? raw_hz + (step_hz - rem) : raw_hz - rem;
++	uint32_t dist = nearest >= raw_hz ? nearest - raw_hz : raw_hz - nearest;
++	if (dist > tol_hz)
++		return false;
++	*out_hz = nearest;
++	if (delta_hz)
++		*delta_hz = (int32_t)raw_hz - (int32_t)nearest;
++	return true;
++}
++
++uint32_t freq_copy_snap(uint32_t raw_hz, int32_t *delta_hz, bool *snapped)
++{
++	uint32_t out = raw_hz;
++	int32_t delta = 0;
++	bool did = false;
++
++	// 12.5 kHz raster includes all 25 kHz channels; 6.25 kHz covers PMR446/dPMR446.
++	// With +/-3000 Hz tolerance (< 3125 Hz half-spacing), the two sets never overlap.
++	if (snap_to_step(raw_hz, 12500u, FREQ_COPY_SNAP_TOL_HZ, &out, &delta) ||
++	    snap_to_step(raw_hz, 6250u, FREQ_COPY_SNAP_TOL_HZ, &out, &delta)) {
++		did = true;
++	}
++	if (delta_hz)
++		*delta_hz = delta;
++	if (snapped)
++		*snapped = did;
++	return out;
++}
++
++void freq_copy_init(freq_copy_t *fc, freq_copy_band_t band)
++{
++	memset(fc, 0, sizeof *fc);
++	fc->band = (uint8_t)band;
++}
++
++void freq_copy_reset(freq_copy_t *fc)
++{
++	uint8_t band = fc->band;
++	memset(fc, 0, sizeof *fc);
++	fc->band = band;
++}
++
++static void sort_u32(uint32_t *a, uint8_t n)
++{
++	for (uint8_t i = 1; i < n; ++i) {
++		uint32_t v = a[i];
++		uint8_t j = i;
++		while (j > 0 && a[j - 1] > v) {
++			a[j] = a[j - 1];
++			--j;
++		}
++		a[j] = v;
++	}
++}
++
++bool freq_copy_push(freq_copy_t *fc, uint32_t hz, uint32_t now_ms)
++{
++	if (!fc)
++		return false;
++	if (fc->locked)
++		return true;
++	if (!freq_copy_in_band(hz, (freq_copy_band_t)fc->band)) {
++		if (fc->count > 0 && now_ms - fc->last_ms > FREQ_COPY_STALE_MS)
++			freq_copy_reset(fc);
++		return false;
++	}
++	if (fc->count > 0 && now_ms - fc->last_ms > FREQ_COPY_STALE_MS)
++		freq_copy_reset(fc);
++
++	fc->samples[fc->head] = hz;
++	fc->head = (uint8_t)((fc->head + 1u) % FREQ_COPY_BUF_MAX);
++	if (fc->count < FREQ_COPY_BUF_MAX)
++		fc->count++;
++	fc->last_ms = now_ms;
++
++	if (fc->count < FREQ_COPY_WINDOW_SAMPLES)
++		return false;
++
++	uint32_t sorted[FREQ_COPY_BUF_MAX];
++	for (uint8_t i = 0; i < fc->count; ++i)
++		sorted[i] = fc->samples[i];
++	sort_u32(sorted, fc->count);
++
++	uint32_t best_spread = UINT32_MAX;
++	uint8_t best_idx = 0;
++	for (uint8_t i = 0; i + FREQ_COPY_WINDOW_SAMPLES <= fc->count; ++i) {
++		uint32_t spread = sorted[i + FREQ_COPY_WINDOW_SAMPLES - 1u] - sorted[i];
++		if (spread < best_spread) {
++			best_spread = spread;
++			best_idx = i;
++		}
++	}
++	if (best_spread > FREQ_COPY_MAX_SPREAD_HZ)
++		return false;
++
++	uint32_t median = sorted[best_idx + (FREQ_COPY_WINDOW_SAMPLES / 2u)];
++	int32_t delta = 0;
++	bool snapped = false;
++	uint32_t final_hz = freq_copy_snap(median, &delta, &snapped);
++	if (!freq_copy_in_band(final_hz, (freq_copy_band_t)fc->band)) {
++		final_hz = median;
++		delta = 0;
++		snapped = false;
++	}
++	fc->raw_hz = median;
++	fc->snapped_hz = final_hz;
++	fc->delta_hz = delta;
++	fc->snapped = snapped;
++	fc->locked = true;
++	return true;
++}
+diff --git a/core/radio/freq_copy.h b/core/radio/freq_copy.h
+new file mode 100644
+index 0000000..372c373
+--- /dev/null
++++ b/core/radio/freq_copy.h
+@@ -0,0 +1,60 @@
++// SPDX-License-Identifier: MIT
++// Hardware-assisted Frequency Copy pure engine: strict VHF/UHF band guard, coherent median stabilization
++// window for +/-2.5 kHz FM deviation/counter jitter, and +/-3 kHz channel grid snapping (12.5/25/6.25 kHz).
++#ifndef FREQ_COPY_H
++#define FREQ_COPY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define FREQ_COPY_VHF_LO_HZ		136000000u
++#define FREQ_COPY_VHF_HI_HZ		174000000u
++#define FREQ_COPY_VHF_ANCHOR_HZ		145000000u
++
++#define FREQ_COPY_UHF_LO_HZ		400000000u
++#define FREQ_COPY_UHF_HI_HZ		480000000u
++#define FREQ_COPY_UHF_ANCHOR_HZ		435000000u
++
++#define FREQ_COPY_WINDOW_SAMPLES	5u	// coherent samples required for median lock (~250 ms at 50 ms poll)
++#define FREQ_COPY_BUF_MAX		7u	// sliding ring capacity to absorb 1-2 PTT/spike outliers
++#define FREQ_COPY_MAX_SPREAD_HZ		6000u	// max (max-min) across coherent cluster (+/-2.5 kHz FM + jitter)
++#define FREQ_COPY_SNAP_TOL_HZ		3000u	// +/-3 kHz grid snapping tolerance
++#define FREQ_COPY_STALE_MS		350u	// gap after which buffered samples expire
++
++typedef enum {
++	FREQ_COPY_BAND_VHF = 0,
++	FREQ_COPY_BAND_UHF = 1,
++} freq_copy_band_t;
++
++typedef struct {
++	uint32_t samples[FREQ_COPY_BUF_MAX];
++	uint32_t last_ms;
++	uint32_t raw_hz;	// stabilized median before grid snapping
++	uint32_t snapped_hz;	// final snapped frequency (or raw_hz if outside +/-3 kHz of grid)
++	int32_t delta_hz;	// raw_hz - snapped_hz (signed diagnostic offset)
++	uint8_t count;		// valid entries in samples[] (0..FREQ_COPY_BUF_MAX)
++	uint8_t head;		// next ring write index
++	uint8_t band;		// freq_copy_band_t
++	bool locked;
++	bool snapped;
++} freq_copy_t;
++
++// Strict VHF (136-174 MHz) and UHF (400-480 MHz) guards; never admits harmonics/spurious outside band.
++bool freq_copy_in_band(uint32_t hz, freq_copy_band_t band);
++bool freq_copy_in_any_band(uint32_t hz);
++uint32_t freq_copy_anchor_hz(freq_copy_band_t band);
++freq_copy_band_t freq_copy_band_for_hz(uint32_t hz);
++
++// Snap raw_hz to 12.5 kHz (includes 25 kHz) or 6.25 kHz grid within +/-FREQ_COPY_SNAP_TOL_HZ.
++// Sets *delta_hz = (int32_t)(raw_hz - snapped_hz) and *snapped = true if snapped.
++uint32_t freq_copy_snap(uint32_t raw_hz, int32_t *delta_hz, bool *snapped);
++
++// Initialize or reset the stabilization state machine for the selected band.
++void freq_copy_init(freq_copy_t *fc, freq_copy_band_t band);
++void freq_copy_reset(freq_copy_t *fc);
++
++// Feed one raw hardware counter reading (Hz) at timestamp now_ms.
++// Returns true once a coherent median cluster locks; fc->snapped_hz, fc->raw_hz, fc->delta_hz are populated.
++bool freq_copy_push(freq_copy_t *fc, uint32_t hz, uint32_t now_ms);
++
++#endif
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 6ba50a7..b867ec9 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -415,6 +415,11 @@ TESTS += cwAudioTest
+ cwAudioTest: cwAudioTest.c $(CORE)/radio/cw_audio.c $(CORE)/radio/cw_rx.c $(CORE)/radio/morse.c
+ 	$(CC) $(CFLAGS) -DCONFIG_CW=1 -o $@ $^ -lm
+ 
++# Hardware-assisted Frequency Copy pure stabilization, band guard, and grid snapping engine.
++TESTS += freqCopyTest
++freqCopyTest: freqCopyTest.c $(CORE)/radio/freq_copy.c $(CORE)/radio/freq_copy.h
++	$(CC) $(CFLAGS) -Wshadow -o $@ freqCopyTest.c $(CORE)/radio/freq_copy.c
++
+ # The same with the DMR VFO off (CONFIG_VFO_DMR=0): the VFO stays analog and nothing about it changes
+ TESTS   += radioCoreTestNoVfoDmr
+ radioCoreTestNoVfoDmr: $(RCORE) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/dmr/call/*.h) $(CORE)/dmr/dmrDataService.h \
+diff --git a/tests/host/freqCopyTest.c b/tests/host/freqCopyTest.c
+new file mode 100644
+index 0000000..d61dc0d
+--- /dev/null
++++ b/tests/host/freqCopyTest.c
+@@ -0,0 +1,159 @@
++// SPDX-License-Identifier: MIT
++// Host unit tests for pure Frequency Copy engine (stabilization window, band guard, grid snapping, empirical cases).
++#include <stdio.h>
++#include <stdint.h>
++#include <stdbool.h>
++#include "radio/freq_copy.h"
++
++static unsigned failures;
++
++#define CHECK(cond) do { \
++	if (!(cond)) { \
++		fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
++		++failures; \
++	} \
++} while (0)
++
++static void run_empirical_case(freq_copy_band_t band, const uint32_t *samples, unsigned n,
++			       uint32_t expected_snapped, int32_t expected_delta)
++{
++	freq_copy_t fc;
++	freq_copy_init(&fc, band);
++	bool locked = false;
++	for (unsigned i = 0; i < n; ++i) {
++		locked = freq_copy_push(&fc, samples[i], 100u + i * 50u);
++		if (i + 1u < FREQ_COPY_WINDOW_SAMPLES)
++			CHECK(!locked);
++	}
++	CHECK(locked && fc.locked && fc.snapped);
++	CHECK(fc.snapped_hz == expected_snapped);
++	CHECK(fc.delta_hz == expected_delta);
++	CHECK((int32_t)fc.raw_hz - (int32_t)fc.snapped_hz == fc.delta_hz);
++}
++
++static void test_five_empirical_cases(void)
++{
++	// 1. Laboral 1: 470.22500 MHz (exact, CTCSS 67.0 Hz)
++	const uint32_t c1[] = { 470225000u, 470225000u, 470225000u, 470225000u, 470225000u };
++	run_empirical_case(FREQ_COPY_BAND_UHF, c1, 5, 470225000u, 0);
++
++	// 2. Laboral 2: 475.24875 MHz -> 475.25000 MHz (-1250 Hz, CTCSS 88.5 Hz)
++	const uint32_t c2[] = { 475248750u, 475248750u, 475248750u, 475248750u, 475248750u };
++	run_empirical_case(FREQ_COPY_BAND_UHF, c2, 5, 475250000u, -1250);
++
++	// 3a. Talkabout CH1 reading A: 462.54875 MHz -> 462.55000 MHz (-1250 Hz, NONE)
++	const uint32_t c3a[] = { 462548750u, 462548750u, 462548750u, 462548750u, 462548750u };
++	run_empirical_case(FREQ_COPY_BAND_UHF, c3a, 5, 462550000u, -1250);
++
++	// 3b. Talkabout CH1 reading B: 462.54750 MHz -> 462.55000 MHz (-2500 Hz, NONE)
++	const uint32_t c3b[] = { 462547500u, 462547500u, 462547500u, 462547500u, 462547500u };
++	run_empirical_case(FREQ_COPY_BAND_UHF, c3b, 5, 462550000u, -2500);
++
++	// 3c. Talkabout CH1 mixed jitter (-1.25 kHz / -2.50 kHz / 0 Hz) -> median -1250 Hz -> 462.55000 MHz
++	const uint32_t c3mix[] = { 462547500u, 462548750u, 462547500u, 462548750u, 462550000u };
++	run_empirical_case(FREQ_COPY_BAND_UHF, c3mix, 5, 462550000u, -1250);
++
++	// 4. Talkabout CH2: 462.56125 MHz -> 462.56250 MHz (-1250 Hz, CTCSS 67.0 Hz)
++	const uint32_t c4[] = { 462561250u, 462561250u, 462561250u, 462561250u, 462561250u };
++	run_empirical_case(FREQ_COPY_BAND_UHF, c4, 5, 462562500u, -1250);
++
++	// 5. Talkabout CH3: 462.57500 MHz (exact, CTCSS 67.0 Hz)
++	const uint32_t c5[] = { 462575000u, 462575000u, 462575000u, 462575000u, 462575000u };
++	run_empirical_case(FREQ_COPY_BAND_UHF, c5, 5, 462575000u, 0);
++}
++
++static void test_grid_snapping_and_rasters(void)
++{
++	int32_t delta = 0;
++	bool snapped = false;
++
++	// 6.25 kHz channel (PMR446 CH1) exact and with +/-2.5 kHz jitter
++	CHECK(freq_copy_snap(446006250u, &delta, &snapped) == 446006250u && snapped && delta == 0);
++	CHECK(freq_copy_snap(446005000u, &delta, &snapped) == 446006250u && snapped && delta == -1250);
++	CHECK(freq_copy_snap(446008750u, &delta, &snapped) == 446006250u && snapped && delta == 2500);
++
++	// 25 kHz / 12.5 kHz VHF channel with +2.5 kHz offset
++	CHECK(freq_copy_snap(146522500u, &delta, &snapped) == 146525000u && snapped && delta == -2500);
++	CHECK(freq_copy_snap(146527500u, &delta, &snapped) == 146525000u && snapped && delta == 2500);
++
++	// Tolerance boundary +/-3000 Hz snaps; +/-3125 Hz deadzone stays raw
++	CHECK(freq_copy_snap(462547000u, &delta, &snapped) == 462550000u && snapped && delta == -3000);
++	CHECK(freq_copy_snap(462553000u, &delta, &snapped) == 462550000u && snapped && delta == 3000);
++	CHECK(freq_copy_snap(462553125u, &delta, &snapped) == 462553125u && !snapped && delta == 0);
++}
++
++static void test_band_guards_and_spurious_rejection(void)
++{
++	CHECK(freq_copy_in_band(136000000u, FREQ_COPY_BAND_VHF));
++	CHECK(freq_copy_in_band(174000000u, FREQ_COPY_BAND_VHF));
++	CHECK(!freq_copy_in_band(135999990u, FREQ_COPY_BAND_VHF));
++	CHECK(!freq_copy_in_band(174000010u, FREQ_COPY_BAND_VHF));
++	CHECK(freq_copy_in_band(400000000u, FREQ_COPY_BAND_UHF));
++	CHECK(freq_copy_in_band(480000000u, FREQ_COPY_BAND_UHF));
++	CHECK(!freq_copy_in_band(399999990u, FREQ_COPY_BAND_UHF));
++	CHECK(!freq_copy_in_band(480000010u, FREQ_COPY_BAND_UHF));
++	CHECK(!freq_copy_in_any_band(88100000u));
++	CHECK(!freq_copy_in_any_band(225000000u));
++	CHECK(!freq_copy_in_any_band(350000000u));
++	CHECK(!freq_copy_in_any_band(520000000u));
++	CHECK(!freq_copy_in_any_band(925100000u));
++
++	// Feed harmonics, broadcast FM, wrong-band signals: must never lock.
++	freq_copy_t fc;
++	freq_copy_init(&fc, FREQ_COPY_BAND_UHF);
++	const uint32_t bad[] = {
++		0u, 88100000u, 146520000u, 223500000u, 399990000u, 480010000u, 925100000u,
++	};
++	for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; ++i)
++		CHECK(!freq_copy_push(&fc, bad[i], 100u + i * 50u));
++	CHECK(!fc.locked && fc.count == 0);
++}
++
++static void test_outlier_transient_and_reset(void)
++{
++	freq_copy_t fc;
++	freq_copy_init(&fc, FREQ_COPY_BAND_UHF);
++
++	// 2 PTT transient glitches followed by 5 coherent samples around 462.550 MHz -> locks on sample #7
++	CHECK(!freq_copy_push(&fc, 412000000u, 100u));
++	CHECK(!freq_copy_push(&fc, 451000000u, 150u));
++	CHECK(!freq_copy_push(&fc, 462547500u, 200u));
++	CHECK(!freq_copy_push(&fc, 462548750u, 250u));
++	CHECK(!freq_copy_push(&fc, 462548750u, 300u));
++	CHECK(!freq_copy_push(&fc, 462547500u, 350u));
++	CHECK(freq_copy_push(&fc, 462548750u, 400u));
++	CHECK(fc.locked && fc.snapped_hz == 462550000u && fc.delta_hz == -1250);
++
++	// Reset clears lock and preserves band.
++	freq_copy_reset(&fc);
++	CHECK(!fc.locked && fc.count == 0 && fc.band == FREQ_COPY_BAND_UHF);
++
++	// Stale gap (> 350 ms) drops earlier samples so two unrelated bursts don't merge.
++	CHECK(!freq_copy_push(&fc, 470225000u, 1000u));
++	CHECK(!freq_copy_push(&fc, 470225000u, 1050u));
++	CHECK(!freq_copy_push(&fc, 470225000u, 1100u));
++	CHECK(!freq_copy_push(&fc, 470225000u, 1150u));
++	CHECK(!freq_copy_push(&fc, 470225000u, 2000u)); // stale reset -> count becomes 1
++	CHECK(!fc.locked && fc.count == 1);
++
++	// Band switch to VHF works cleanly.
++	freq_copy_init(&fc, FREQ_COPY_BAND_VHF);
++	const uint32_t vhf[] = { 146523750u, 146525000u, 146523750u, 146523750u, 146525000u };
++	for (unsigned i = 0; i < 5; ++i)
++		(void)freq_copy_push(&fc, vhf[i], 100u + i * 50u);
++	CHECK(fc.locked && fc.snapped_hz == 146525000u && fc.delta_hz == -1250);
++	CHECK(freq_copy_anchor_hz(FREQ_COPY_BAND_VHF) == 145000000u);
++	CHECK(freq_copy_anchor_hz(FREQ_COPY_BAND_UHF) == 435000000u);
++}
++
++int main(void)
++{
++	test_five_empirical_cases();
++	test_grid_snapping_and_rasters();
++	test_band_guards_and_spurious_rejection();
++	test_outlier_transient_and_reset();
++	if (failures)
++		return 1;
++	puts("freqCopyTest: all passed");
++	return 0;
++}
