@@ -510,6 +510,9 @@ def main():
 		disabled.add('dstar')
 	if 'satellite' in args.with_modules:
 		disabled.update(('dstar', 'm17'))
+	# dPMR transmit and POCSAG take the flash M17 leaves (docs: dpmr-tx, pocsag)
+	if {'dpmr-tx', 'pocsag'} & set(args.with_modules):
+		disabled.add('m17')
 	if args.no_m17 or args.variant != 'full' or {'p25', 'nxdn', 'ysf'} <= disabled:
 		disabled.add('m17')
 	if args.no_mdc1200 or 'aprs' in disabled:

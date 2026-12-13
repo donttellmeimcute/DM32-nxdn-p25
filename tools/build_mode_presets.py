@@ -15,6 +15,9 @@ from build_current import EXPERIMENTAL_MODULES, SIGNAL_MODULES
 MODES = ("p25", "nxdn", "ysf", "m17", "dstar")
 PREBUILT = {frozenset(MODES), frozenset(MODES[:3]), frozenset()}
 SWITCHES = {**{mode: mode.upper() for mode in MODES}, **EXPERIMENTAL_MODULES}
+# Opt-in modes that need the flash M17 leaves: built only on the curated bases below, never combined freely
+FLASH_OPT_IN = tuple(module for module in ("dpmr-tx", "pocsag") if module in EXPERIMENTAL_MODULES)
+FLASH_OPT_IN_BASES = (("p25", "nxdn", "ysf"), ("p25", "nxdn", "ysf", "dstar"))
 
 
 def mode_variants():
@@ -33,13 +36,18 @@ def mode_variants():
 def experimental_variants():
     # Keep the named single-tool variants for existing custom installations.
     # Standard presets and digital-mode combinations already include both tools.
-    modules = tuple(module for module in EXPERIMENTAL_MODULES if module != "satellite")
+    modules = tuple(module for module in EXPERIMENTAL_MODULES if module != "satellite" and module not in FLASH_OPT_IN)
     yield "modes-p25-nxdn-ysf-satellite", frozenset((*MODES[:3], "satellite", *SIGNAL_MODULES))
     for modes in ((), MODES[:3], MODES):
         for count in range(1, len(modules) + 1):
             for extra in itertools.combinations(modules, count):
                 selected = modes + extra
                 yield "modes-" + "-".join(selected), frozenset(selected)
+    # Multimode, and Full without M17, with each flash opt-in mode and with all of them (the two signal tools on)
+    for base in FLASH_OPT_IN_BASES:
+        for count in range(1, len(FLASH_OPT_IN) + 1):
+            for extra in itertools.combinations(FLASH_OPT_IN, count):
+                yield "modes-" + "-".join(base + extra), frozenset((*base, *extra, *SIGNAL_MODULES))
 
 
 def main():

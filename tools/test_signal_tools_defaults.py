@@ -63,5 +63,25 @@ class SignalToolsDefaultsTest(unittest.TestCase):
         self.assertTrue({"monitor-scan", "cw", "satellite"} <= variants["modes-p25-nxdn-ysf-satellite"])
 
 
+    def test_flash_opt_in_modes_only_on_curated_bases(self):
+        variants = dict(build_mode_presets.experimental_variants())
+        for name, enabled in variants.items():
+            extra = enabled & set(build_mode_presets.FLASH_OPT_IN)
+            if not extra:
+                continue
+            with self.subTest(variant=name):
+                self.assertNotIn("m17", enabled)
+                self.assertIn(tuple(m for m in build_mode_presets.MODES if m in enabled), build_mode_presets.FLASH_OPT_IN_BASES)
+                self.assertTrue({"monitor-scan", "cw"} <= enabled)
+        count = len(build_mode_presets.FLASH_OPT_IN)
+        self.assertEqual(sum(1 for e in variants.values() if e & set(build_mode_presets.FLASH_OPT_IN)),
+                         len(build_mode_presets.FLASH_OPT_IN_BASES) * (2 ** count - 1))
+
+    def test_flash_opt_in_turns_m17_off(self):
+        for module in build_mode_presets.FLASH_OPT_IN:
+            with self.subTest(module=module):
+                self.assertIn("CONFIG_M17=n", self.command("--with", module))
+
+
 if __name__ == "__main__":
     unittest.main()
