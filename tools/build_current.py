@@ -619,6 +619,8 @@ def main():
 	if args.weak_uhf_rx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'upper-uhf-headroom.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'fd6818-dcs-turnoff.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-airband-unmute.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'dcs-qualified-release.patch', cwd=tree)
 	# Factory Centered is a selectable display style; keep all RF and codec options unchanged.
 	for patch in ('factory-centered-scroll.patch', 'factory-centered-scroll-tests.patch', 'factory-centered-scroll-ci.patch'):
 		run('git', 'apply', '--binary', '-C1', PATCH_DIR / patch, cwd=tree)
