@@ -1,0 +1,876 @@
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index 235f89b..2574aaf 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -459,14 +459,17 @@ typedef struct {
+ #include "radio/monitor_cw.h"
+ 
+ enum { MONITOR_DMR_NO_CONTROL, MONITOR_DMR_CONTROL, MONITOR_DMR_TSCC };
+-enum { RADIO_MONITOR_STOP, RADIO_MONITOR_PAUSE, RADIO_MONITOR_RESUME, RADIO_MONITOR_SKIP };
++enum { RADIO_MONITOR_STOP, RADIO_MONITOR_PAUSE, RADIO_MONITOR_RESUME, RADIO_MONITOR_SKIP,
++       RADIO_MONITOR_BAND_TOGGLE, RADIO_MONITOR_TO_VFO };
+ typedef struct {
+ 	uint32_t hz, tg;		// tg = UINT32_MAX when unavailable; private IDs are omitted
++	int32_t copy_delta_hz;		// Frequency Copy raw median - snapped Hz (diagnostic)
+ 	int16_t rssi_dbm;
+ 	uint16_t id;		// NAC, RAN, DG-ID or CAN; UINT16_MAX when unavailable
+ 	uint8_t state, mode;	// MC_* scan state and evidence
+ 	uint8_t cc, ts;		// CC = UINT8_MAX, TS = 0 when unavailable
+ 	bool restore_fault, auto_digital, control, manual_audio;
++	bool freq_copy, copy_uhf, copy_snapped;
+ 	uint32_t voice_hz, network, source_id;
+ 	uint16_t system_id, site, missing;
+ 	uint8_t dmr_control;	// CRC-verified control block or Tier III control-channel signalling
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 909e464..5713b18 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -10400,9 +10400,14 @@ static void monitor_view_update(radio_sm_t *sm)
+ 	const struct mc_session *s = &sm->monitor_session;
+ 	const struct mc_scan *scan = &s->scan;
+ 	radio_monitor_view_t *v = &sm->view.monitor_scan;
++	bool is_copy = s->owns_rx && scan->cfg.filter == MC_FREQ_COPY;
+ 	v->state = scan->state;
+ 	v->mode = scan->mode;
+-	v->hz = s->owns_rx && (scan->cfg.filter != MC_FREQ_COPY || scan->state != MC_SETTLE) ? scan->hz : 0;
++	v->freq_copy = is_copy;
++	v->copy_uhf = is_copy && sm->freq_copy.band == FREQ_COPY_BAND_UHF;
++	v->copy_snapped = is_copy && sm->freq_copy.locked && sm->freq_copy.snapped;
++	v->copy_delta_hz = is_copy && sm->freq_copy.locked ? sm->freq_copy.delta_hz : 0;
++	v->hz = s->owns_rx && (!is_copy || scan->state != MC_SETTLE) ? scan->hz : 0;
+ 	v->restore_fault = s->restore_fault;
+ 	v->auto_digital = s->owns_rx && scan->cfg.auto_digital;
+ 	if (scan->peak > -160)
+@@ -10662,12 +10667,18 @@ static void monitor_audio(radio_sm_t *sm, bool on)
+ #if CONFIG_BCAST_FM
+ 	bcast = sm->view.bcast;
+ 	if (sm->bcast_on) {
+-		sm->bcast_audio_out = (int8_t)(on && bcast);
+-		board.bcast->audio(on && bcast);
++		int8_t bcast_want = (int8_t)(on && bcast);
++		if (sm->bcast_audio_out != bcast_want) {
++			sm->bcast_audio_out = bcast_want;
++			board.bcast->audio(bcast_want != 0);
++		}
+ 	}
+ #endif
+-	sm->audio_out = (int8_t)(on && !bcast);
+-	board.radio->audio(on && !bcast);
++	int8_t want = (int8_t)(on && !bcast);
++	if (sm->audio_out != want) {
++		sm->audio_out = want;
++		board.radio->audio(want != 0);
++	}
+ }
+ 
+ static bool monitor_tune_profile(radio_sm_t *sm, uint32_t hz, const monitor_probe_t *profile)
+@@ -10733,8 +10744,10 @@ static bool monitor_tune_rx(void *ctx, uint32_t hz, uint32_t generation)
+ 		sm->monitor_session.scan.state = MC_VERIFY;
+ 		return monitor_pick_probe(sm);
+ 	}
+-	if (sm->monitor_session.scan.cfg.filter == MC_FREQ_COPY)
++	if (sm->monitor_session.scan.cfg.filter == MC_FREQ_COPY) {
++		freq_copy_init(&sm->freq_copy, freq_copy_band_for_hz(hz));
+ 		board.radio->frequency_copy(false);
++	}
+ 	if (!monitor_tune_profile(sm, hz, NULL))
+ 		return false;
+ 	sm->monitor_session.scan.since = sm->monitor_probe_ms;
+@@ -10894,6 +10907,51 @@ static void monitor_command(radio_sm_t *sm, int32_t cmd, uint32_t now_ms)
+ 			mc_session_pause(s);
+ 		monitor_close_audio(sm);
+ 		(void)mc_session_resume(s, now_ms, &monitor_ops, sm);
++	} else if (cmd == RADIO_MONITOR_BAND_TOGGLE && s->scan.cfg.filter == MC_FREQ_COPY) {
++		freq_copy_band_t next = sm->freq_copy.band == FREQ_COPY_BAND_UHF ?
++			FREQ_COPY_BAND_VHF : FREQ_COPY_BAND_UHF;
++		uint32_t anchor = freq_copy_anchor_hz(next);
++		s->scan.cfg.lo = anchor;
++		s->scan.cfg.hi = anchor;
++		monitor_close_audio(sm);
++		monitor_audio(sm, false);
++		mc_session_pause(s);
++		(void)mc_session_resume(s, now_ms, &monitor_ops, sm);
++	} else if (cmd == RADIO_MONITOR_TO_VFO && s->scan.cfg.filter == MC_FREQ_COPY) {
++		bool valid = s->scan.state == MC_HELD && freq_copy_in_any_band(s->scan.hz) &&
++			     !radio_listen_band(s->scan.hz);
++		uint32_t hz = s->scan.hz;
++		subtone_t tone = sm->view.monitor_scan.copied_tone;
++		if (!monitor_stop(sm, now_ms))
++			return;
++		if (!valid)
++			return;
++#if CONFIG_VFO_FM
++#if CONFIG_KEY_ASSIGN && CONFIG_BCAST_FM && CONFIG_VFO_FM
++		bcast_key_release(sm);
++#endif
++		channel_t *v = &sm->vfo_ch;
++		v->rx_hz = hz;
++		v->tx_hz = hz;
++		v->mode = RADIO_MODE_FM;
++		v->bw = RADIO_BW_12K5;
++		v->power = board.power_default < board.power_count ? board.power_default : 0u;
++		v->rx_only = false;
++		v->rx_tone = tone;
++		v->tx_tone = tone;
++		v->kind = CODEPLUG_KIND_NONE;
++#if CONFIG_AM_RX
++		sm->vfo_am_mask &= (uint8_t)~(1u << sm->view.vfo_index);
++#endif
++		vfo_sfr_set(v, 0);
++		sm->vfo_seeded = true;
++		enter_vfo(sm, now_ms);
++		persist(sm, now_ms);
++#else
++		(void)hz;
++		(void)tone;
++#endif
++		return;
+ 	}
+ 	monitor_view_update(sm);
+ }
+@@ -11102,18 +11160,24 @@ static uint8_t monitor_evidence(radio_sm_t *sm, const radio_status_t *st, uint32
+ static void monitor_copy_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
+ 	struct mc_scan *scan = &sm->monitor_session.scan;
+-	if (scan->state == MC_HELD || now_ms - sm->monitor_clock < 50u)
++	if (now_ms - sm->monitor_clock < 50u)
+ 		return;
+ 	sm->monitor_clock = now_ms;
+ 	uint32_t age = now_ms - scan->since;
+ 	if (scan->state == MC_SETTLE) {
+ 		if (age < 200u)
+ 			return;
+-		uint32_t hz = board.radio->frequency_copy_hz();
+-		bool matching_band = scan->cfg.lo < 300000000u ? hz >= 136000000u && hz <= 174000000u :
+-								hz >= 400000000u && hz <= 480000000u;
+-		if (!matching_band || !monitor_allowed(hz, NULL)) {
+-			if (age >= 1000u)
++		uint32_t raw = board.radio->frequency_copy_hz();
++		if (!freq_copy_push(&sm->freq_copy, raw, now_ms)) {
++			if (age >= 1500u && sm->freq_copy.count == 0)
++				monitor_command(sm, RADIO_MONITOR_SKIP, now_ms);
++			return;
++		}
++		uint32_t hz = sm->freq_copy.snapped_hz;
++		if (!freq_copy_in_band(hz, (freq_copy_band_t)sm->freq_copy.band) ||
++		    radio_listen_band(hz) || !monitor_allowed(hz, NULL)) {
++			freq_copy_reset(&sm->freq_copy);
++			if (age >= 1500u)
+ 				monitor_command(sm, RADIO_MONITOR_SKIP, now_ms);
+ 			return;
+ 		}
+@@ -11129,24 +11193,49 @@ static void monitor_copy_tick(radio_sm_t *sm, uint32_t now_ms)
+ 		monitor_view_update(sm);
+ 		return;
+ 	}
+-	if (age < 250u)
+-		return;
+-	radio_status_t st;
++	radio_status_t st = { .rssi_dbm = -160 };
+ 	board.radio->status(&st);
+-	if (st.rssi_dbm < 0 && st.rssi_dbm > scan->peak)
++	// Near-field transmitters on DM-32UV read 0..+95 dBm uncalibrated; only -160 means no reading.
++	bool peak_changed = false;
++	if (st.rssi_dbm > -160 && st.rssi_dbm > scan->peak) {
+ 		scan->peak = st.rssi_dbm;
++		peak_changed = true;
++	}
++	bool present = st.rssi_dbm > -160 && st.rssi_dbm >= scan->cfg.threshold;
++	if (scan->state == MC_HELD) {
++		// Stay permanently locked on the captured frequency; gate audio on carrier and
++		// passively fill in CTCSS/DCS on a follow-up key-up if none decoded yet.
++		monitor_audio(sm, present);
++		if (present && sm->view.monitor_scan.copied_tone.type == TONE_NONE) {
++			subtone_t tone = board.radio->frequency_copy_tone(false);
++			if (tone.type != TONE_NONE) {
++				sm->view.monitor_scan.copied_tone = tone;
++				board.radio->frequency_copy(false);
++				peak_changed = true;
++			}
++		}
++		if (peak_changed)
++			monitor_view_update(sm);
++		return;
++	}
++	if (age < 250u)
++		return;
+ 	if (scan->peak < scan->cfg.threshold) {
+ 		if (age >= 1000u)
+ 			monitor_command(sm, RADIO_MONITOR_SKIP, now_ms);
+ 		return;
+ 	}
+ 	subtone_t tone = board.radio->frequency_copy_tone(false);
+-	if (tone.type == TONE_NONE && age < 1000u)
++	// Hold immediately once a tone decodes, once the carrier drops after confirmation,
++	// or once the 1500 ms tone-search window finishes.
++	if (tone.type == TONE_NONE && present && age < 1500u)
+ 		return;
+ 	sm->view.monitor_scan.copied_tone = tone;
++	if (tone.type != TONE_NONE)
++		board.radio->frequency_copy(false);
+ 	scan->mode = MC_FM;
+ 	scan->state = MC_HELD;
+-	monitor_audio(sm, true);
++	monitor_audio(sm, present);
+ 	monitor_view_update(sm);
+ }
+ 
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 1a5b888..9106767 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -12,6 +12,7 @@
+ #if CONFIG_MONITOR_SCAN
+ #include "radio/monitor_session.h"
+ #include "radio/auto_channels.h"
++#include "radio/freq_copy.h"
+ #if CONFIG_CW
+ #include "radio/cw_rx.h"
+ #endif
+@@ -343,6 +344,7 @@ typedef struct {
+ 	radio_view_t view;
+ #if CONFIG_MONITOR_SCAN
+ 	struct mc_session monitor_session;
++	freq_copy_t freq_copy;
+ 	channel_t monitor_saved_ch;
+ 	uint32_t monitor_probe_ms, monitor_clock;
+ 	uint32_t monitor_hold_clear_ms;
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 3bbbece..9c23aec 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -2632,6 +2632,10 @@ static void list_draw(const ui_scr_def_t *d)
+ 	ui_list_t l;
+ 	memset(&l, 0, sizeof l);
+ 	l.prefix = tr(d->prefix);	// a screen definition's text is a key (TRN): translated here
++#if CONFIG_MONITOR_SCAN
++	if (f->scr == SCR_MONITOR_SCAN && view->monitor_scan.freq_copy)
++		l.prefix = TR(MSCAN_COPY_PREFIX, "Copy");
++#endif
+ 	l.name = list_title_name(d);
+ 	l.count = d->count();
+ 	l.focus = f->focus;
+@@ -3210,6 +3214,9 @@ void ui_app_key(const input_event_t *ev)
+ 			stack[sp].scr != SCR_DIAG && stack[sp].scr != SCR_HOME && !typing &&
+ #if CONFIG_CHANNEL_EDIT
+ 			!(stack[sp].scr == SCR_CHANNEL && ui_channel_wants_star()) &&	// * types the row's key
++#endif
++#if CONFIG_MONITOR_SCAN
++			!(stack[sp].scr == SCR_MONITOR_SCAN && ui_view()->monitor_scan.freq_copy) && // * toggles UHF/VHF band
+ #endif
+ 			!ON_BL_TEST()) {	// * steps the rate in the backlight tests
+ 		ui_push(SCR_QUICK, 0);
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index b851643..b75a06c 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -8207,8 +8207,11 @@ static void tools_select(uint16_t row, bool hold)
+ 	case T_FREQ_COPY: {
+ 		const radio_view_t *v = ui_view();
+ 		uint32_t hz = v->ch.rx_hz < 300000000u ? 145000000u : 435000000u;
+-		if (v->monitor_scan.state == MC_OFF && v->state == RS_IDLE && !v->scan && !v->hotspot &&
+-		    radio_req_monitor_scan_start(hz, hz, 6250, -100, MC_FREQ_COPY))
++		bool idle = v->monitor_scan.state == MC_OFF && v->state == RS_IDLE && !v->scan && !v->hotspot;
++#if CONFIG_CW
++		idle = idle && !v->cw.active && !v->cw.preview && !v->cw.key_armed;
++#endif
++		if (idle && radio_req_monitor_scan_start(hz, hz, 6250, -55, MC_FREQ_COPY))
+ 			ui_push(SCR_MONITOR_SCAN, 0);
+ 		else
+ 			ui_toast(TR(MSCAN_START_FAILED, "Sweep couldn't start"));
+@@ -8276,6 +8279,8 @@ static const ui_scr_def_t tools_screen = {
+ enum { MS_START, MS_BAND, MS_LO, MS_HI, MS_STEP, MS_RSSI, MS_FILTER, MS_CONFIG_COUNT };
+ enum { MS_PAUSE, MS_SKIP, MS_SAVE, MS_STOP, MS_FREQ, MS_SIGNAL, MS_MODE, MS_CC, MS_TS, MS_TG, MS_ID,
+        MS_SOURCE, MS_VOICE, MS_NET, MS_SYS, MS_SITE, MS_UNMAPPED, MS_SRC_ID, MS_ACTIVE_COUNT };
++enum { MCOPY_TO_VFO, MCOPY_BAND, MCOPY_SAVE, MCOPY_STOP, MCOPY_RETRY,
++       MCOPY_FREQ, MCOPY_TONE, MCOPY_DELTA, MCOPY_SIGNAL, MCOPY_COUNT };
+ static const uint32_t monitor_steps[] = { 6250, 12500, 25000, 50000, 100000 };
+ static uint32_t monitor_lo, monitor_hi;
+ #define MONITOR_ALL_BANDS UINT8_MAX
+@@ -8283,6 +8288,7 @@ static uint8_t monitor_band = MONITOR_ALL_BANDS, monitor_step = 1, monitor_filte
+ static uint32_t monitor_band_lo, monitor_band_hi;
+ static int16_t monitor_threshold = -75;
+ static char monitor_digits[UI_ENTRY_MAX + 1u];
++static bool monitor_leaving_to_vfo;
+ 
+ static bool monitor_supported_band(uint8_t i)
+ {
+@@ -8344,6 +8350,8 @@ static const char *monitor_mode(const radio_monitor_view_t *m)
+ {
+ 	switch (m->mode) {
+ 	case MC_FM:
++		if (m->freq_copy)
++			return "FM";
+ #if CONFIG_AM_RX
+ 		if (radio_am_tx_refused(m->hz))
+ 			return "AM?";
+@@ -8393,6 +8401,18 @@ static const char *monitor_body(void)
+ 	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
+ 	if (m->restore_fault)
+ 		return TR(MSCAN_RESTORE_FAULT, "Restore failed. TX locked.");
++	if (m->freq_copy) {
++		switch (m->state) {
++		case MC_HELD: return TR(MSCAN_COPY_HELD, "Copied. TX locked.");
++		case MC_PAUSED: return TR(MSCAN_PAUSED, "Paused. TX locked.");
++		case MC_VERIFY: return TR(MSCAN_VERIFYING, "Checking the signal");
++		case MC_LISTEN:
++		case MC_SETTLE: return m->copy_uhf ?
++			TR(MSCAN_COPY_UHF, "UHF 400-480 (* band)") :
++			TR(MSCAN_COPY_VHF, "VHF 137-174 (* band)");
++		default: return NULL;
++		}
++	}
+ 	if (m->manual_audio)
+ 		return TR(MSCAN_MANUAL_FM, "Listening in analog");
+ 	switch (m->state) {
+@@ -8407,7 +8427,12 @@ static const char *monitor_body(void)
+ 
+ static uint16_t monitor_count(void)
+ {
+-	return monitor_active() ? (ui_view()->monitor_scan.auto_digital ? MS_ACTIVE_COUNT : MS_VOICE) : MS_CONFIG_COUNT;
++	if (!monitor_active())
++		return MS_CONFIG_COUNT;
++	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
++	if (m->freq_copy)
++		return MCOPY_COUNT;
++	return m->auto_digital ? MS_ACTIVE_COUNT : MS_VOICE;
+ }
+ 
+ static void monitor_config_item(uint16_t i, ui_item_t *it)
+@@ -8466,6 +8491,65 @@ static void monitor_item(uint16_t i, ui_item_t *it)
+ 	sbuf_t b;
+ 	sb_init(&b, it->value, sizeof it->value);
+ 	const char *label;
++	if (m->freq_copy) {
++		bool held = m->hz != 0 && m->state == MC_HELD;
++		bool ready = held || (m->hz != 0 && m->state == MC_VERIFY);
++		switch (i) {
++		case MCOPY_TO_VFO:
++			label = TR(MSCAN_COPY_TO_VFO, "Send to VFO");
++			if (!held)
++				it->flags |= UI_ITEM_DIM;
++			break;
++		case MCOPY_BAND:
++			label = TR(MSCAN_COPY_BAND, "Band (*)");
++			sb_str(&b, m->copy_uhf ? "UHF 435" : "VHF 145");
++			break;
++		case MCOPY_SAVE:
++			label = TR(MSCAN_COPY_SAVE, "Save channel");
++			if (!ready)
++				it->flags |= UI_ITEM_DIM;
++			break;
++		case MCOPY_STOP:
++			label = TR(MSCAN_COPY_STOP, "Stop");
++			break;
++		case MCOPY_RETRY:
++			label = m->state == MC_PAUSED || m->state == MC_HELD ?
++				TR(MSCAN_COPY_RETRY, "Retry") : TR(MSCAN_PAUSE, "Pause");
++			break;
++		case MCOPY_FREQ:
++			label = TR(APRS_LABEL_FREQUENCY, "Frequency");
++			if (m->hz)
++				sb_freq(&b, m->hz);
++			break;
++		case MCOPY_TONE:
++			label = TR(CHAN_LABEL_RX_TONE, "RX CTCSS/DCS");
++			if (m->state == MC_HELD || m->copied_tone.type != TONE_NONE)
++				sb_tone(&b, &m->copied_tone);
++			break;
++		case MCOPY_DELTA:
++			label = TR(MSCAN_COPY_DELTA, "Delta");
++			if (m->hz) {
++				if (m->copy_delta_hz > 0)
++					sb_chr(&b, '+');
++				sb_i32(&b, m->copy_delta_hz);
++				sb_str(&b, " Hz");
++			}
++			break;
++		default:
++			label = "RSSI";
++			if (m->rssi_dbm >= -150 && m->rssi_dbm <= 100) {
++				sb_i32(&b, m->rssi_dbm);
++				sb_str(&b, " dBm");
++			}
++			break;
++		}
++		str_copy(it->label, sizeof it->label, label);
++		if (i >= MCOPY_FREQ)
++			it->flags |= UI_ITEM_DIM;
++		if (m->restore_fault && i != MCOPY_STOP)
++			it->flags |= UI_ITEM_DIM;
++		return;
++	}
+ 	switch (i) {
+ 	case MS_PAUSE:
+ 		label = m->state == MC_PAUSED || m->state == MC_HELD ? TR(MSCAN_CONTINUE, "Continue") : TR(MSCAN_PAUSE, "Pause");
+@@ -8606,7 +8690,8 @@ static bool monitor_post_saved(uint16_t slot, const radio_monitor_view_t *m, cha
+ static void monitor_save(void)
+ {
+ 	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
+-	if (m->state != MC_HELD)
++	bool ready = m->state == MC_HELD || (m->freq_copy && m->state == MC_VERIFY && m->hz != 0);
++	if (!ready)
+ 		return;
+ 	uint16_t slot = codeplug_free_channel();
+ 	if (slot == 0) {
+@@ -8615,6 +8700,15 @@ static void monitor_save(void)
+ 	}
+ 	channel_t ch = { .rx_hz = m->hz, .tx_hz = m->hz, .rx_only = true, .bw = RADIO_BW_12K5,
+ 			 .power = CODEPLUG_POWER_DEFAULT, .system = CODEPLUG_SYSTEM_NONE, .rx_tone = m->copied_tone };
++	if (m->freq_copy) {
++		ch.rx_only = !board_in_band(m->hz, true)
++#if CONFIG_AM_RX
++			|| radio_am_tx_refused(m->hz)
++#endif
++			;
++		ch.power = board.power_default < board.power_count ? board.power_default : CODEPLUG_POWER_DEFAULT;
++		ch.tx_tone = m->copied_tone;
++	}
+ 	sbuf_t b;
+ 	sb_init(&b, ch.name, sizeof ch.name);
+ 	sb_freq(&b, m->hz);
+@@ -8623,7 +8717,8 @@ static void monitor_save(void)
+ 		ch.contact = codeplug_contact_find_index(m->tg, true, NULL);
+ #endif
+ 	if (monitor_post_saved(slot, m, &ch))
+-		ui_toast(TR(MSCAN_SAVE_POSTED, "Saving RX-only channel"));
++		ui_toast(ch.rx_only ? TR(MSCAN_SAVE_POSTED, "Saving RX-only channel") :
++			 TR(MSCAN_COPY_SAVE_POSTED, "Saving channel"));
+ 	else
+ 		ui_toast(TR(TOAST_SAVE_FAILED, "Couldn't save: try again"));
+ }
+@@ -8646,6 +8741,27 @@ static void monitor_select(uint16_t i, bool hold)
+ 	(void)hold;
+ 	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
+ 	if (monitor_active()) {
++		if (m->freq_copy) {
++			if (i == MCOPY_STOP) {
++				if (m->restore_fault) {
++					radio_req_monitor_scan(RADIO_MONITOR_STOP);
++				} else {
++					ui_pop();
++				}
++			} else if (!m->restore_fault && i == MCOPY_TO_VFO && m->hz != 0 && m->state == MC_HELD) {
++				monitor_leaving_to_vfo = true;
++				radio_req_monitor_scan(RADIO_MONITOR_TO_VFO);
++				ui_go_home();
++			} else if (!m->restore_fault && i == MCOPY_BAND) {
++				radio_req_monitor_scan(RADIO_MONITOR_BAND_TOGGLE);
++			} else if (!m->restore_fault && i == MCOPY_SAVE) {
++				monitor_save();
++			} else if (!m->restore_fault && i == MCOPY_RETRY) {
++				radio_req_monitor_scan(m->state == MC_PAUSED || m->state == MC_HELD ?
++					RADIO_MONITOR_RESUME : RADIO_MONITOR_PAUSE);
++			}
++			return;
++		}
+ 		if (i == MS_STOP) {
+ 			radio_req_monitor_scan(RADIO_MONITOR_STOP);
+ 			ui_frame()->focus = 0;
+@@ -8723,6 +8839,12 @@ static void monitor_adjust(int direction)
+ 
+ static bool monitor_key(const input_event_t *ev)
+ {
++	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
++	if (monitor_active() && m->freq_copy && !m->restore_fault &&
++	    ev->gesture == GESTURE_PRESS && ev->action == ACT_QUICK) {
++		radio_req_monitor_scan(RADIO_MONITOR_BAND_TOGGLE);
++		return true;
++	}
+ 	if (monitor_edit == 0 || monitor_active())
+ 		return false;
+ 	bool frequency = monitor_edit == MS_LO || monitor_edit == MS_HI;
+@@ -8764,8 +8886,10 @@ static const char *monitor_title(void)
+ {
+ 	static char title[25];
+ 	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
+-	if (!monitor_active() || m->hz == 0)
++	if (!monitor_active())
+ 		return NULL;
++	if (m->hz == 0)
++		return m->freq_copy ? (m->copy_uhf ? "UHF" : "VHF") : NULL;
+ 	sbuf_t b;
+ 	sb_init(&b, title, sizeof title);
+ 	sb_freq(&b, m->hz);
+@@ -8778,8 +8902,9 @@ static const char *monitor_title(void)
+ 
+ static void monitor_leave(void)
+ {
+-	if (!ui_view()->monitor_scan.auto_digital)
++	if (!monitor_leaving_to_vfo && !ui_view()->monitor_scan.auto_digital)
+ 		radio_req_monitor_scan(RADIO_MONITOR_STOP);
++	monitor_leaving_to_vfo = false;
+ 	monitor_edit = 0;
+ }
+ 
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index eafd636..085d54a 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -369,7 +369,7 @@ T3RADIO := $(CORE)/radio/radio_trunk.c $(CORE)/radio/radio_trunk_cp.c $(CORE)/co
+            $(CORE)/dmr/trunk/t3_ms.c $(CORE)/dmr/trunk/t3_pdu.c $(CORE)/dmr/trunk/t3_sys.c \
+            $(CORE)/dmr/trunk/t3_plan.c sim/codeplug_copy_stub.c
+ # With the DMR call stack, the AMBE voice glue and the simulated modem behind board.dmr
+-RFEAT   := $(CORE)/radio/scan.c $(CORE)/radio/beep.c $(CORE)/radio/sigtone.c $(CORE)/radio/battery.c $(CORE)/radio/roam.c $(CORE)/radio/radio_am.c $(CORE)/radio/radio_bcast.c \
++RFEAT   := $(CORE)/radio/scan.c $(CORE)/radio/beep.c $(CORE)/radio/sigtone.c $(CORE)/radio/battery.c $(CORE)/radio/roam.c $(CORE)/radio/radio_am.c $(CORE)/radio/radio_bcast.c $(CORE)/radio/freq_copy.c \
+            $(CORE)/radio/vibe.c $(CORE)/radio/mic_gain.c $(CORE)/radio/ref_trim.c $(CORE)/radio/pa_keyup.c $(CORE)/codeplug/codeplug_talk.c $(CORE)/codeplug/zone_shift.c \
+            $(CORE)/codeplug/zone_settle.c \
+            $(CORE)/radio/radio_sfr.c $(CORE)/radio/radio_cwid.c $(CORE)/radio/tx_limit.c $(T3RADIO)
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 3d84cc3..0d7b324 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -79,6 +79,7 @@ static struct {
+ 	int tx_off_calls;
+ 	bool keyed;		// between tx() and tx_off()
+ 	bool audio;
++	int audio_calls;
+ 	bool led[2];
+ 	radio_status_t st;
+ } hw;
+@@ -159,7 +160,7 @@ static void r_status(radio_status_t *st)
+ 		st->rssi_dbm = here ? -80 : -125;
+ 	}
+ }
+-static void r_audio(bool on) { hw.audio = on; }
++static void r_audio(bool on) { hw.audio = on; hw.audio_calls++; }
+ // FM TX tone and its Morse keying (the hotspot's CW ID): every change logged with the time
+ static struct {
+ 	uint16_t hz;		// tx_tone now, 0 = the microphone
+@@ -14446,11 +14447,16 @@ static void test_frequency_copy(void)
+ 	setup_codeplug();
+ 	start();
+ 	uint32_t saved = hw.rx_hz;
+-	copy_result_hz = 146520000u; // reject a reading outside the chosen hardware band
++	rx_ext_on = true; // even with RX past bands enabled, out-of-band spurious must be rejected
++	copy_result_hz = 520000000u;
+ 	copy_result_tone = (subtone_t){ TONE_CTCSS, 885 };
+ 	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
+ 	CHECK(scan_hw_rx_only && copy_searching && hw.rx_hz == band);
+-	run(300);
++	CHECK(sm.view.monitor_scan.freq_copy && sm.view.monitor_scan.copy_uhf);
++	run(400);
++	CHECK(sm.view.monitor_scan.state == MC_SETTLE && sm.view.monitor_scan.hz == 0);
++	copy_result_hz = 146520000u; // wrong band while in UHF mode
++	run(400);
+ 	CHECK(sm.view.monitor_scan.state == MC_SETTLE && sm.view.monitor_scan.hz == 0);
+ 	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_PAUSE);
+ 	CHECK(!copy_searching && scan_hw_rx_only && !hw.audio);
+@@ -14458,7 +14464,7 @@ static void test_frequency_copy(void)
+ 	CHECK(copy_searching && scan_hw_rx_only);
+ 	copy_result_hz = captured;
+ 	hw.st.rssi_dbm = -62;
+-	run(300);
++	run(500);
+ 	CHECK(hw.rx_hz == captured && sm.view.monitor_scan.state == MC_VERIFY && copy_tones_on && !copy_searching);
+ 	req(RREQ_PTT, 1);
+ 	req(RREQ_PTT, 0);
+@@ -14466,12 +14472,164 @@ static void test_frequency_copy(void)
+ 	CHECK(scan_hw_rx_only && !hw.tx_calls && !sim.tx_begins);
+ 	CHECK(sm.view.monitor_scan.state == MC_HELD && sm.view.monitor_scan.hz == captured && hw.audio);
+ 	CHECK(sm.view.monitor_scan.copied_tone.type == TONE_CTCSS && sm.view.monitor_scan.copied_tone.value == 885);
++
++	// Toggle UHF (435 MHz) -> VHF (145 MHz) -> UHF (435 MHz) under TX lock.
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_BAND_TOGGLE);
++	CHECK(scan_hw_rx_only && copy_searching && !hw.audio && hw.rx_hz == 145000000u);
++	CHECK(sm.view.monitor_scan.freq_copy && !sm.view.monitor_scan.copy_uhf);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_BAND_TOGGLE);
++	CHECK(scan_hw_rx_only && copy_searching && hw.rx_hz == 435000000u && sm.view.monitor_scan.copy_uhf);
++
++	// Synthetic UHF 12.5 kHz / 25 kHz grid capture matrix with 0, -1250, and -2500 Hz offsets.
++	const struct {
++		uint32_t raw_hz;
++		uint32_t snapped_hz;
++		int32_t delta_hz;
++		subtone_t tone;
++	} cases[] = {
++		{ 432100000u, 432100000u,     0, { TONE_CTCSS, 670 } },
++		{ 476498750u, 476500000u, -1250, { TONE_CTCSS, 885 } },
++		{ 433498750u, 433500000u, -1250, { TONE_NONE,    0 } },
++		{ 433497500u, 433500000u, -2500, { TONE_NONE,    0 } },
++		{ 435011250u, 435012500u, -1250, { TONE_CTCSS, 1000 } },
++		{ 472100000u, 472100000u,     0, { TONE_CTCSS, 1230 } },
++	};
++	for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
++		if (i > 0)
++			req(RREQ_MONITOR_SCAN, RADIO_MONITOR_RESUME);
++		copy_result_hz = cases[i].raw_hz;
++		copy_result_tone = cases[i].tone;
++		run(cases[i].tone.type == TONE_NONE ? 2100 : 900);
++		CHECK(sm.view.monitor_scan.state == MC_HELD);
++		CHECK(sm.view.monitor_scan.hz == cases[i].snapped_hz);
++		CHECK(sm.view.monitor_scan.copy_delta_hz == cases[i].delta_hz);
++		CHECK(sm.view.monitor_scan.copied_tone.type == cases[i].tone.type &&
++		      sm.view.monitor_scan.copied_tone.value == cases[i].tone.value);
++		CHECK(hw.rx_hz == cases[i].snapped_hz && hw.audio && scan_hw_rx_only);
++	}
++
++	// Abort/Stop restores original channel, stops counter/tone scan, closes audio and releases TX lock.
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++	CHECK(!copy_searching && !copy_tones_on && !scan_hw_rx_only && hw.rx_hz == saved && !hw.audio);
++
++	// Send to VFO on 476.49875 -> 476.50000 / CTCSS 88.5 Hz with saturated near-field RSSI (+24 dBm >= 0).
++	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
++	hw.st.rssi_dbm = 24;
++	copy_result_hz = 476498750u;
++	copy_result_tone = (subtone_t){ TONE_CTCSS, 885 };
++	run(800);
++	CHECK(sm.view.monitor_scan.state == MC_HELD && sm.view.monitor_scan.hz == 476500000u);
++	CHECK(sm.view.monitor_scan.rssi_dbm == 24);
++	CHECK(sm.view.monitor_scan.copied_tone.type == TONE_CTCSS && sm.view.monitor_scan.copied_tone.value == 885);
++	// Tone scan must be disabled once a non-NONE tone is captured, and steady MC_HELD must not spam audio().
++	CHECK(!copy_tones_on);
++	int audio_before = hw.audio_calls;
++	run(500);
++	CHECK(hw.audio_calls == audio_before);
++
++	// Releasing PTT on target radio silences speaker while staying permanently locked on 476.50000 MHz.
++	hw.st.rssi_dbm = -125;
++	copy_result_hz = 433920000u;
++	run(2000);
++	CHECK(sm.view.monitor_scan.state == MC_HELD && sm.view.monitor_scan.hz == 476500000u && !hw.audio);
++
++	// Early PTT release during MC_VERIFY (no tone yet) still holds frequency, and a second key-up fills tone live
++	// and updates peak RSSI in the UI view, then disables broadband tone scan.
+ 	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_RESUME);
++	hw.st.rssi_dbm = 15;
++	copy_result_hz = 472111250u;
+ 	copy_result_tone = (subtone_t){0};
+-	run(1500);
++	run(500); // locks 472.11250 and samples peak RSSI +15 dBm in MC_VERIFY
++	CHECK(sm.view.monitor_scan.state == MC_VERIFY);
++	hw.st.rssi_dbm = -125; // target transmitter releases PTT early
++	run(300);
++	CHECK(sm.view.monitor_scan.state == MC_HELD && sm.view.monitor_scan.hz == 472112500u && !hw.audio);
++	CHECK(sm.view.monitor_scan.rssi_dbm == 15 && sm.view.monitor_scan.copied_tone.type == TONE_NONE);
++	CHECK(copy_tones_on);
++	hw.st.rssi_dbm = 18;
++	copy_result_tone = (subtone_t){ TONE_CTCSS, 1000 };
++	run(150);
++	CHECK(sm.view.monitor_scan.state == MC_HELD && sm.view.monitor_scan.hz == 472112500u && hw.audio);
++	CHECK(sm.view.monitor_scan.rssi_dbm == 18);
++	CHECK(sm.view.monitor_scan.copied_tone.type == TONE_CTCSS && sm.view.monitor_scan.copied_tone.value == 1000);
++	CHECK(!copy_tones_on);
++
++	// Stronger follow-up TX after tone capture still updates MC_HELD peak RSSI in the UI view.
++	hw.st.rssi_dbm = 26;
++	run(100);
++	CHECK(sm.view.monitor_scan.rssi_dbm == 26);
++
++	// Send to VFO configures FM 12.5K + Low power + RX/TX tone + TX-capable (in 400-480 MHz),
++	// releases any active Broadcast FM shortcut, and persists across reboot.
++#if CONFIG_KEY_ASSIGN && CONFIG_BCAST_FM && CONFIG_VFO_FM
++	sm.bcast_key.active = true;
++	sm.bcast_key.idx = sm.vfo_idx;
++	sm.bcast_key.saved = sm.vfo_ch;
++	sm.bcast_key.seeded = sm.vfo_seeded;
++#endif
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_TO_VFO);
++#if CONFIG_KEY_ASSIGN && CONFIG_BCAST_FM && CONFIG_VFO_FM
++	CHECK(!sm.bcast_key.active);
++#endif
++	CHECK(!copy_searching && !copy_tones_on && !scan_hw_rx_only && sm.view.monitor_scan.state == MC_OFF);
++	CHECK(sm.view.vfo && sm.view.ch.mode == RADIO_MODE_FM && sm.view.ch.bw == RADIO_BW_12K5);
++	CHECK(sm.view.ch.rx_hz == 472112500u && sm.view.ch.tx_hz == 472112500u && !sm.view.ch.rx_only);
++	CHECK(sm.view.power == board.power_default);
++	CHECK(sm.view.ch.rx_tone.type == TONE_CTCSS && sm.view.ch.rx_tone.value == 1000);
++	CHECK(sm.view.ch.tx_tone.type == TONE_CTCSS && sm.view.ch.tx_tone.value == 1000);
++	boot();
++	CHECK(sm.view.vfo && sm.view.ch.rx_hz == 472112500u && sm.view.ch.bw == RADIO_BW_12K5);
++	CHECK(sm.view.ch.rx_tone.type == TONE_CTCSS && sm.view.ch.rx_tone.value == 1000);
++
++	// Regression: RADIO_MONITOR_TO_VFO racing with MC_VERIFY 1000 ms peak timeout -> MC_SETTLE must STILL stop and release TX lock.
++	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
++	hw.st.rssi_dbm = -125;
++	copy_result_hz = 432100000u;
++	run(500); // enters MC_VERIFY with weak RSSI
++	CHECK(sm.view.monitor_scan.state == MC_VERIFY);
++	run(700); // still within 1000 ms RF-B peak verification window
++	CHECK(sm.view.monitor_scan.state == MC_VERIFY);
++	run(400); // >= 1000 ms timeout returns to MC_SETTLE
++	CHECK(sm.view.monitor_scan.state == MC_SETTLE);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_TO_VFO);
++	CHECK(!copy_searching && !copy_tones_on && !scan_hw_rx_only && sm.view.monitor_scan.state == MC_OFF);
++	CHECK(sm.view.ch.rx_hz == 472112500u);
++
++	// Regression: MC_VERIFY holds tone search open for full 1500 ms RF-B warmup window before holding TONE_NONE.
++	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
++	hw.st.rssi_dbm = -40;
++	copy_result_hz = 432100000u;
++	copy_result_tone = (subtone_t){0};
++	run(500); // enters MC_VERIFY
++	CHECK(sm.view.monitor_scan.state == MC_VERIFY);
++	run(1100); // still waiting inside 1500 ms RF-B tone window
++	CHECK(sm.view.monitor_scan.state == MC_VERIFY);
++	run(500); // >= 1500 ms finishes tone window -> MC_HELD with TONE_NONE
+ 	CHECK(sm.view.monitor_scan.state == MC_HELD && sm.view.monitor_scan.copied_tone.type == TONE_NONE);
+ 	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
+-	CHECK(!copy_searching && !copy_tones_on && !scan_hw_rx_only && hw.rx_hz == saved && !hw.audio);
++	CHECK(!scan_hw_rx_only && sm.view.monitor_scan.state == MC_OFF);
++
++	// Regression: MC_SETTLE 1500 ms auto-skip must NOT wipe mid-collection samples at 1400..1550 ms.
++	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
++	copy_result_hz = 0;
++	run(1400);
++	CHECK(sm.view.monitor_scan.state == MC_SETTLE && sm.freq_copy.count == 0);
++	copy_result_hz = 432100000u;
++	hw.st.rssi_dbm = -40;
++	run(150); // 3 samples across the 1500 ms boundary: must NOT be wiped
++	CHECK(sm.view.monitor_scan.state == MC_SETTLE && sm.freq_copy.count >= 2);
++	run(150); // finishes 5 samples and transitions to MC_VERIFY
++	CHECK(sm.view.monitor_scan.state == MC_VERIFY && sm.view.monitor_scan.hz == 432100000u);
++
++	// Regression: VHF airband overlap 136.000-136.999 MHz must be rejected in VHF mode.
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_BAND_TOGGLE);
++	CHECK(!sm.view.monitor_scan.copy_uhf && hw.rx_hz == 145000000u);
++	copy_result_hz = 136500000u;
++	run(400);
++	CHECK(sm.view.monitor_scan.state == MC_SETTLE && sm.view.monitor_scan.hz == 0);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++	CHECK(!scan_hw_rx_only && sm.view.monitor_scan.state == MC_OFF);
++	rx_ext_on = false;
+ }
+ 
+ static void test_auto_leaves_unsynchronized_dmr(void)
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 7b49069..963b6cd 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -1832,9 +1832,11 @@ bool radio_req_monitor_scan_start(uint32_t lo, uint32_t hi, uint32_t step, int16
+ {
+ 	if (lo > hi || step == 0 || !filter || threshold < -150 || threshold > -30 || view.state == RS_TX || view.scan)
+ 		return false;
++	bool is_copy = filter == MC_FREQ_COPY;
+ 	view.monitor_scan = (radio_monitor_view_t){
+ 		.hz = lo, .state = MC_LISTEN, .rssi_dbm = -160,
+ 		.id = UINT16_MAX, .tg = UINT32_MAX, .cc = UINT8_MAX,
++		.freq_copy = is_copy, .copy_uhf = is_copy && lo >= 300000000u,
+ 	};
+ 	sim_monitor_hi = hi;
+ 	sim_monitor_step = step;
+@@ -1853,7 +1855,7 @@ void radio_req_monitor_scan(uint8_t command)
+ 	if (m->state == MC_OFF)
+ 		return;
+ 	switch (command) {
+-	case RADIO_MONITOR_STOP: m->state = MC_OFF; break;
++	case RADIO_MONITOR_STOP: m->state = MC_OFF; m->freq_copy = false; break;
+ 	case RADIO_MONITOR_PAUSE: m->state = MC_PAUSED; break;
+ 	case RADIO_MONITOR_SKIP:
+ 	case RADIO_MONITOR_RESUME:
+@@ -1861,6 +1863,39 @@ void radio_req_monitor_scan(uint8_t command)
+ 		m->mode = MC_UNKNOWN;
+ 		m->hz = sim_monitor_hi - m->hz >= sim_monitor_step ? m->hz + sim_monitor_step : sim_monitor_hi;
+ 		break;
++	case RADIO_MONITOR_BAND_TOGGLE:
++		if (m->freq_copy) {
++			m->copy_uhf = !m->copy_uhf;
++			m->hz = m->copy_uhf ? 435000000u : 145000000u;
++			sim_monitor_hi = m->hz;
++			m->state = MC_LISTEN;
++			m->mode = MC_UNKNOWN;
++			m->copy_delta_hz = 0;
++			m->copy_snapped = false;
++			m->copied_tone = (subtone_t){0};
++		}
++		break;
++	case RADIO_MONITOR_TO_VFO:
++		if (m->freq_copy) {
++			bool valid = m->state == MC_HELD && m->hz != 0;
++			uint32_t hz = m->hz;
++			subtone_t tone = m->copied_tone;
++			m->state = MC_OFF;
++			m->freq_copy = false;
++			if (valid) {
++				vfo_rx_hz = hz;
++				vfo_tx_hz = hz;
++				vfo_mode = RADIO_MODE_FM;
++				vfo_bw = RADIO_BW_12K5;
++				vfo_rx_tone = tone;
++				vfo_tx_tone = tone;
++				sim_vfo(true);
++				view.ch.power = board.power_default < board.power_count ? board.power_default : 0u;
++				view.power = view.ch.power;
++				view.ch.rx_only = false;
++			}
++		}
++		break;
+ 	default: break;
+ 	}
+ 	changed();
+diff --git a/tests/host/uiSignalToolsTest.c b/tests/host/uiSignalToolsTest.c
+index b82d971..8fa9915 100644
+--- a/tests/host/uiSignalToolsTest.c
++++ b/tests/host/uiSignalToolsTest.c
+@@ -268,18 +268,67 @@ static void frequency_copy_test(const sim_geom_t *screen)
+ 	CHECK(row < tools->count());
+ 	if (row < tools->count()) {
+ 		uint32_t anchor = sim_view()->ch.rx_hz < 300000000u ? 145000000u : 435000000u;
++		bool start_uhf = anchor >= 300000000u;
+ 		tools->select(row, false);
+ 		CHECK(run("expect:screen=monitor-scan"));
+-		CHECK(sim_view()->monitor_scan.hz == anchor);
++		CHECK(sim_view()->monitor_scan.freq_copy && sim_view()->monitor_scan.hz == anchor);
++		CHECK(sim_view()->monitor_scan.copy_uhf == start_uhf);
++		// * (ACT_QUICK) toggles UHF (435 MHz) <-> VHF (145 MHz) without opening Quick Settings.
++		CHECK(run("quick expect:screen=monitor-scan"));
++		CHECK(sim_view()->monitor_scan.copy_uhf == !start_uhf);
++		CHECK(sim_view()->monitor_scan.hz == (start_uhf ? 145000000u : 435000000u));
++		// Toggle to UHF for UHF capture verification.
++		if (!sim_view()->monitor_scan.copy_uhf)
++			CHECK(run("quick expect:screen=monitor-scan"));
++		CHECK(sim_view()->monitor_scan.copy_uhf && sim_view()->monitor_scan.hz == 435000000u);
++		// Send to VFO must be rejected during MC_VERIFY (only allowed once MC_HELD).
+ 		radio_monitor_view_t *result = (radio_monitor_view_t *)&sim_view()->monitor_scan;
++		result->state = MC_VERIFY;
++		result->hz = 476500000u;
++		ui_scr[SCR_MONITOR_SCAN]->select(0, false);
++		CHECK(run("expect:screen=monitor-scan"));
++		CHECK(sim_view()->monitor_scan.state == MC_VERIFY);
++		// Stop row (row 3) pops cleanly back to Tools and stops Frequency Copy instead of morphing into Scan setup.
++		ui_scr[SCR_MONITOR_SCAN]->select(3, false);
++		CHECK(run("expect:screen=tools"));
++		CHECK(sim_view()->monitor_scan.state == MC_OFF && !sim_view()->monitor_scan.freq_copy);
++#if CONFIG_CW
++		// Active CW tool must block T_FREQ_COPY start and stay on Tools.
++		((radio_view_t *)sim_view())->cw.active = true;
++		tools->select(row, false);
++		CHECK(run("expect:screen=tools"));
++		CHECK(sim_view()->monitor_scan.state == MC_OFF);
++		((radio_view_t *)sim_view())->cw.active = false;
++#endif
++		// Re-enter Frequency Copy for full Save + Send to VFO verification.
++		tools->select(row, false);
++		CHECK(run("expect:screen=monitor-scan"));
++		result = (radio_monitor_view_t *)&sim_view()->monitor_scan;
+ 		result->state = MC_HELD;
+ 		result->mode = MC_FM;
+-		result->hz = 146525000u;
+-		result->copied_tone = (subtone_t){ TONE_DCS_INV, 023 };
++		result->hz = 476500000u;
++		result->rssi_dbm = 24;
++		result->copy_delta_hz = -1250;
++		result->copy_snapped = true;
++		result->copied_tone = (subtone_t){ TONE_CTCSS, 885 };
++		monitor_value(7, "-1250 Hz");
++		monitor_value(8, "24 dBm");
++		// Row 2 saves FM 12.5K + Low power + RX/TX tone + TX-capable in 400-480 MHz.
+ 		ui_scr[SCR_MONITOR_SCAN]->select(2, false);
+ 		channel_t saved;
+-		CHECK(codeplug_channel(41, &saved) && saved.rx_only && saved.mode == RADIO_MODE_FM &&
+-		      saved.rx_hz == result->hz && saved.rx_tone.type == TONE_DCS_INV && saved.rx_tone.value == 023);
++		CHECK(codeplug_channel(41, &saved) && !saved.rx_only && saved.mode == RADIO_MODE_FM &&
++		      saved.bw == RADIO_BW_12K5 && saved.power == board.power_default &&
++		      saved.rx_hz == result->hz && saved.tx_hz == result->hz &&
++		      saved.rx_tone.type == TONE_CTCSS && saved.rx_tone.value == 885 &&
++		      saved.tx_tone.type == TONE_CTCSS && saved.tx_tone.value == 885);
++		// Row 0 sends captured channel to VFO (12.5K + Low + tone) and returns Home.
++		ui_scr[SCR_MONITOR_SCAN]->select(0, false);
++		CHECK(run("expect:screen=home"));
++		CHECK(sim_view()->vfo && sim_view()->ch.mode == RADIO_MODE_FM && sim_view()->ch.bw == RADIO_BW_12K5);
++		CHECK(sim_view()->ch.rx_hz == 476500000u && sim_view()->ch.tx_hz == 476500000u && !sim_view()->ch.rx_only);
++		CHECK(sim_view()->ch.power == board.power_default);
++		CHECK(sim_view()->ch.rx_tone.type == TONE_CTCSS && sim_view()->ch.rx_tone.value == 885);
++		CHECK(sim_view()->ch.tx_tone.type == TONE_CTCSS && sim_view()->ch.tx_tone.value == 885);
+ 	}
+ 	board.radio = original;
+ }
