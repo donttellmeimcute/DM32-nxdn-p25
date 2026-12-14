@@ -46,6 +46,10 @@ class BuildTreeGuards(unittest.TestCase):
                                 applied.index('freq-copy-engine.patch'))
                 self.assertLess(applied.index('freq-copy-engine.patch'),
                                 applied.index('freq-copy-ui-vfo.patch'))
+                p2_guard = 'freq-copy-p25-phase2-guard.patch'
+                self.assertEqual(applied.count(p2_guard), int(bool(options)))
+                if options:
+                    self.assertLess(applied.index('freq-copy-ui-vfo.patch'), applied.index(p2_guard))
                 tracking = 'p25-phase2-rx-tracking.patch'
                 self.assertEqual(applied.count(tracking), int(bool(options)))
                 if options:

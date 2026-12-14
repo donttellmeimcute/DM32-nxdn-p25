@@ -1,0 +1,73 @@
+diff --git a/boards/dm32/p2_modem_probe.inc b/boards/dm32/p2_modem_probe.inc
+index 81bd090..ae8948c 100644
+--- a/boards/dm32/p2_modem_probe.inc
++++ b/boards/dm32/p2_modem_probe.inc
+@@ -20,6 +20,10 @@ bool dm32_p2_rf_tune(uint32_t hz)
+ 
+ bool dm32_p2_modem_probe(p2_modem_link_result *out)
+ {
++#if CONFIG_MONITOR_SCAN
++    if (monitor_tx_blocked())
++        return false;
++#endif
+     if (mode != RADIO_MODE_FM || transmitting || !have_rx || rf_unlocked)
+         return false;
+     wake();
+@@ -55,6 +59,10 @@ bool dm32_p2_modem_probe(p2_modem_link_result *out)
+ #ifdef P2_CAL_BENCH
+ bool dm32_p2_modem_cal(const p2_cal_request *request, p2_modem_link_result *out)
+ {
++#if CONFIG_MONITOR_SCAN
++    if (monitor_tx_blocked())
++        return false;
++#endif
+     uint32_t hz = request->profile.low_hz;
+     if (mode != RADIO_MODE_FM || transmitting || !have_rx || rx_hz != hz || fd6818_am_on(&fd) ||
+         rf_unlocked || !board_in_band(hz, true) || board_manual_fm_tx_only(hz) || !bf_cal_valid())
+diff --git a/boards/dm32/p2_pll_board.inc b/boards/dm32/p2_pll_board.inc
+index 4444b5d..a426a37 100644
+--- a/boards/dm32/p2_pll_board.inc
++++ b/boards/dm32/p2_pll_board.inc
+@@ -53,6 +53,10 @@ static bool pll_probe_retune(uint32_t hz, p2_pll_step *out)
+ 
+ bool dm32_p2_pll_probe(bool uhf, p2_pll_result *out)
+ {
++#if CONFIG_MONITOR_SCAN
++	if (monitor_tx_blocked())
++		return false;
++#endif
+ 	if (mode != RADIO_MODE_FM || transmitting || !have_rx || rf_unlocked)
+ 		return false;
+ 	wake();
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+index eaaf461..d1cdb03 100644
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -204,6 +204,10 @@ static void lna(uint32_t hz, bool on)
+ 
+ static uint32_t p2_probe_prepare(void)
+ {
++#if CONFIG_MONITOR_SCAN
++    if (monitor_tx_blocked())
++        return P2_RAM_REFUSE_RADIO;
++#endif
+     if (mode != RADIO_MODE_FM || transmitting || !have_rx || asleep)
+         return P2_RAM_REFUSE_RADIO;
+     pa_off();
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 10480ef..6482876 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -13493,7 +13493,11 @@ void radio_sm_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
+ #if CONFIG_P25_TRUNK
+ 	radio_p25_selftest_service(sm->view.ch.mode == RADIO_MODE_FM && sm->view.state == RS_IDLE &&
+-				   !sm->ptt && !sm->hotspot && !sm->standby && !sm->view.scan, now_ms);
++				   !sm->ptt && !sm->hotspot && !sm->standby && !sm->view.scan
++#if CONFIG_MONITOR_SCAN
++				   && !sm->monitor_session.owns_rx
++#endif
++				   , now_ms);
+ #endif
+ #if CONFIG_MONITOR_SCAN
+ 	if (sm->monitor_session.owns_rx) {
