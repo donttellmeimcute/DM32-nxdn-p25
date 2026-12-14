@@ -60,15 +60,17 @@ def discriminator(path, cutoff, invert, fir):
     return np.clip(np.rint(filtered), -32768, 32767).astype("<i2")
 
 
-def replay_dm32(capture, cutoff, invert, deviation):
+def replay_dm32(capture, cutoff, invert, deviation, data_fr_output):
     host = ROOT / "build/current/tests/host"
     subprocess.run(["make", "-C", host, "airSoftmodemTest"], check=True)
     pcm = discriminator(capture, cutoff, invert, fir=None)
     with tempfile.TemporaryDirectory(prefix="dm32-ysf-iq-") as output:
         samples = Path(output) / "discriminator.s16le"
         pcm.tofile(samples)
-        subprocess.run([host / "airSoftmodemTest", "--ysf-pcm", deviation, samples],
-                       check=True, timeout=30)
+        command = [host / "airSoftmodemTest", "--ysf-pcm", deviation, samples]
+        if data_fr_output is not None:
+            command.append(data_fr_output)
+        subprocess.run(command, check=True, timeout=30)
 
 
 def main():
@@ -80,12 +82,16 @@ def main():
     parser.add_argument("--cutoff", type=int, default=7200, help="RF channel filter half-width, in Hz")
     parser.add_argument("--dm32", choices=("wide", "narrow"),
                         help="replay into the DM32 host receiver at 8 kHz instead of MMDVM")
+    parser.add_argument("--data-fr-output", type=Path, metavar="NEW_FILE",
+                        help="save Data FR with valid FICH as 120-byte frames (requires --dm32)")
     args = parser.parse_args()
     if args.dm32:
         if args.mode != "ysf":
             parser.error("--dm32 only supports YSF")
-        replay_dm32(args.capture, args.cutoff, args.invert, args.dm32)
+        replay_dm32(args.capture, args.cutoff, args.invert, args.dm32, args.data_fr_output)
         return
+    if args.data_fr_output is not None:
+        parser.error("--data-fr-output requires --dm32")
     sources = [reference(args.references.resolve() / name, *source) for name, source in REFERENCES.items()]
     filter_name = "GAUSSIAN_0_5_FILTER" if args.mode == "dstar" else "RRC_0_2_FILTER"
     fir = read_filter(sources[0] / "IO.cpp", filter_name)

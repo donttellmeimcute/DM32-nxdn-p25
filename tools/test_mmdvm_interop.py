@@ -92,10 +92,13 @@ def check_wiresx(directory, tree, gateway, discovery_captures):
 
 def check_wiresx_downlink(directory, modem):
     """Feed the gateway's actual Data FR replies into the firmware RX modem."""
-    def replay(frames):
+    def replay(frames, capture=None):
         pcm = frames.with_suffix(".s16le")
         subprocess.run([modem, "--ysf-frame-pcm", frames, pcm], check=True, timeout=30)
-        return subprocess.check_output([modem, "--ysf-pcm", "wide", pcm], text=True, timeout=30)
+        command = [modem, "--ysf-pcm", "wide", pcm]
+        if capture is not None:
+            command.append(capture)
+        return subprocess.check_output(command, text=True, timeout=30)
 
     def expect_reply(frames, command, status, room):
         output = replay(frames)
@@ -123,9 +126,15 @@ def check_wiresx_downlink(directory, modem):
         bad_reply[offset:offset + 9] = bytes(9)
     damaged = directory / "wiresx-reply-bad-dch2.ysf"
     damaged.write_bytes(bad_reply)
-    output = replay(damaged)
+    capture = directory / "wiresx-reply-observed.ysf"
+    output = replay(damaged, capture)
     if "WIRES-X RX:" in output or not any(line.endswith("DCH rejects=1") for line in output.splitlines()):
         raise SystemExit(f"WIRES-X: RX accepted a damaged DX payload or missed the DCH failure\n{output}")
+    observed = [line for line in output.splitlines() if line.startswith("Data FR:")]
+    if not any("FN/FT 1/4" in line and line.endswith("DCH2=invalid") for line in observed):
+        raise SystemExit(f"WIRES-X: observation missed the damaged payload frame\n{output}")
+    if capture.stat().st_size != len(observed) * frame_size:
+        raise SystemExit("WIRES-X: saved Data FR frames do not match the observation log")
     print("WIRES-X downlink: 8 kHz modem recovered DX, link, unlink and headerless DX, rejected bad DCH2")
 
 

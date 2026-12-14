@@ -1,0 +1,167 @@
+diff --git a/tests/host/airSoftmodemTest.c b/tests/host/airSoftmodemTest.c
+index 0cf4cc00ce4f2e1ec739e4c5795518d40e3dd65c..9e28058fed39cbc4779469790cc3b05a1e1d0400 100644
+--- a/tests/host/airSoftmodemTest.c
++++ b/tests/host/airSoftmodemTest.c
+@@ -952,7 +952,12 @@ static void testSimulcast(void)
+ typedef struct {
+ 	unsigned frames[4], header, terminator, radio_id, direct, group_zero;
+ 	unsigned valid_boundaries, blank_routes;
++	unsigned observed_data_fr;
+ 	ysf_wx_rx_t wx;
++	ysf_rx_t rx;
++	const air_mode_t *mode;
++	FILE *capture;
++	bool capture_error;
+ } ysf_replay_t;
+ 
+ static void replay_ysf_unit(const char *name, const uint8_t *data, bool valid)
+@@ -981,13 +986,6 @@ static void replay_ysf_frame(const ysf_rx_frame_t *f, void *ctx)
+ 		run->valid_boundaries++;
+ 		run->blank_routes += !memcmp(f->dch2, "                    ", 20);
+ 	}
+-	if (h->dt == YSF_DT_DATA_FR) {
+-		printf("Data FR: %lu us FI %u CM %u MR %u DG-ID %02u BN/BT %u/%u FN/FT %u/%u",
+-		       (unsigned long)f->t_us, h->fi, h->cm, h->mr, h->sc, h->bn, h->bt, h->fn, h->ft);
+-		replay_ysf_unit("DCH1", f->dch, f->dch_len == 20);
+-		replay_ysf_unit("DCH2", f->dch2, f->dch2_valid);
+-		putchar('\n');
+-	}
+ 	ysf_wx_reply_t reply;
+ 	if (ysf_wx_rx_frame(&run->wx, f, &reply))
+ 		printf("WIRES-X RX: command %u status %u node %05lu room %05lu\n",
+@@ -1000,12 +998,43 @@ static void replay_ysf_lost(void *ctx)
+ 	run->wx.next = 0;
+ }
+ 
++static void replay_ysf_air_frame(const air_frame_t *f, void *ctx)
++{
++	ysf_replay_t *run = ctx;
++	ysf_fich h;
++	bool tracked = (f->flags & AIR_FRAME_NO_SYNC) != 0;
++
++	// Inspect the two CRCs before the production receiver discards a bad frame.
++	if (f->nsyms == YSF_FRAME_DIBITS && ysf_frame_rx_fich(f->hard, f->soft, tracked, &h) &&
++	    h.dt == YSF_DT_DATA_FR) {
++		uint8_t unit[20];
++		run->observed_data_fr++;
++		printf("Data FR: %lu us FI %u CM %u MR %u DG-ID %02u BN/BT %u/%u FN/FT %u/%u %s",
++		       (unsigned long)f->t_us, h.fi, h.cm, h.mr, h.sc, h.bn, h.bt, h.fn, h.ft,
++		       tracked ? "tracked" : "sync");
++		bool valid = ysf_frame_rx_half(f->hard, f->soft, 0, unit);
++		replay_ysf_unit("DCH1", unit, valid);
++		valid = ysf_frame_rx_half(f->hard, f->soft, 1, unit);
++		replay_ysf_unit("DCH2", unit, valid);
++		putchar('\n');
++		if (run->capture && fwrite(f->hard, 1, YSF_FRAME_BYTES, run->capture) != YSF_FRAME_BYTES)
++			run->capture_error = true;
++	}
++	run->mode->rx_frame(f, &run->rx);
++}
++
++static void replay_ysf_air_lost(void *ctx)
++{
++	ysf_replay_t *run = ctx;
++	run->mode->rx_lost(&run->rx);
++}
++
+ static void replay_ysf_chunk(const air_chunk_t *chunk, void *ctx)
+ {
+ 	air_framer_rx(ctx, chunk);
+ }
+ 
+-static int replay_ysf_pcm(const char *path, const air_mode_t *mode)
++static int replay_ysf_pcm(const char *path, const air_mode_t *mode, const char *capture)
+ {
+ 	FILE *in = fopen(path, "rb");
+ 	if (!in) {
+@@ -1013,8 +1042,10 @@ static int replay_ysf_pcm(const char *path, const air_mode_t *mode)
+ 		return 1;
+ 	}
+ 	static const ysf_rx_sink_t sink = { replay_ysf_frame, replay_ysf_lost };
+-	ysf_replay_t run = {0};
+-	ysf_rx_t rx;
++	ysf_replay_t run = { .mode = mode };
++	air_mode_t observe = *mode;
++	observe.rx_frame = replay_ysf_air_frame;
++	observe.rx_lost = replay_ysf_air_lost;
+ 	air_framer_t fr;
+ 	air_softmodem_t modem;
+ 	uint8_t hard[YSF_FRAME_BYTES], bytes[512];
+@@ -1023,18 +1054,23 @@ static int replay_ysf_pcm(const char *path, const air_mode_t *mode)
+ 	uint32_t t_us = 0;
+ 	size_t n;
+ 
+-	ysf_rx_init(&rx, &sink, &run);
+-	air_framer_init(&fr, mode, &rx, hard, soft, YSF_FRAME_DIBITS);
++	ysf_rx_init(&run.rx, &sink, &run);
++	air_framer_init(&fr, &observe, &run, hard, soft, YSF_FRAME_DIBITS);
+ 	if (!air_softmodem_rx_open(&modem, &mode->profile, 8000, 0, replay_ysf_chunk, &fr)) {
+ 		fclose(in);
+ 		return 1;
+ 	}
+-	while ((n = fread(bytes, 1, sizeof(bytes), in)) != 0) {
+-		if (n & 1u) {
+-			fprintf(stderr, "%s: incomplete 16-bit PCM sample\n", path);
++	if (capture) {
++		run.capture = fopen(capture, "wbx");
++		if (!run.capture) {
++			perror(capture);
+ 			fclose(in);
+ 			return 1;
+ 		}
++	}
++	while ((n = fread(bytes, 1, sizeof(bytes), in)) != 0) {
++		if (n & 1u)
++			break;
+ 		size_t samples = n / 2;
+ 		for (size_t j = 0; j < samples; j++)
+ 			pcm[j] = (int16_t)(bytes[2 * j] | ((uint16_t)bytes[2 * j + 1] << 8));
+@@ -1043,17 +1079,27 @@ static int replay_ysf_pcm(const char *path, const air_mode_t *mode)
+ 	}
+ 	bool read_error = ferror(in);
+ 	fclose(in);
++	if (run.capture && (fclose(run.capture) || run.capture_error)) {
++		fprintf(stderr, "%s: Data FR capture write failed\n", capture);
++		return 1;
++	}
++	if (n & 1u) {
++		fprintf(stderr, "%s: incomplete 16-bit PCM sample\n", path);
++		return 1;
++	}
+ 	if (read_error) {
+ 		fprintf(stderr, "%s: PCM read failed\n", path);
+ 		return 1;
+ 	}
+ 	printf("DM32 RX: V/D-1=%u Data FR=%u DN=%u VW=%u, FICH rejects=%lu DCH rejects=%lu\n",
+ 	       run.frames[0], run.frames[1], run.frames[2], run.frames[3],
+-	       (unsigned long)rx.fich_fail, (unsigned long)rx.dch_fail);
++	       (unsigned long)run.rx.fich_fail, (unsigned long)run.rx.dch_fail);
+ 	printf("DM32 RX: headers=%u terminators=%u Radio ID=%u direct=%u DG-ID 00=%u blank routes=%u/%u\n",
+ 	       run.header, run.terminator, run.radio_id, run.direct, run.group_zero,
+ 	       run.blank_routes, run.valid_boundaries);
+-	return rx.frames ? 0 : 1;
++	if (run.observed_data_fr)
++		printf("DM32 RX: Data FR with valid FICH=%u\n", run.observed_data_fr);
++	return run.rx.frames || run.observed_data_fr ? 0 : 1;
+ }
+ 
+ // Model a wide C4FM discriminator from already encoded 120-byte YSF frames.
+@@ -1105,13 +1151,14 @@ int main(int argc, char **argv)
+ 	if (argc != 1) {
+ 		if (argc == 4 && !strcmp(argv[1], "--ysf-frame-pcm"))
+ 			return ysf_frame_pcm(argv[2], argv[3]);
+-		if (argc == 4 && !strcmp(argv[1], "--ysf-pcm")) {
++		if ((argc == 4 || argc == 5) && !strcmp(argv[1], "--ysf-pcm")) {
++			const char *capture = argc == 5 ? argv[4] : NULL;
+ 			if (!strcmp(argv[2], "wide"))
+-				return replay_ysf_pcm(argv[3], &ysf_air_mode);
++				return replay_ysf_pcm(argv[3], &ysf_air_mode, capture);
+ 			if (!strcmp(argv[2], "narrow"))
+-				return replay_ysf_pcm(argv[3], &ysf_air_mode_narrow);
++				return replay_ysf_pcm(argv[3], &ysf_air_mode_narrow, capture);
+ 		}
+-		fprintf(stderr, "usage: %s [--ysf-pcm wide|narrow INPUT.s16le | "
++		fprintf(stderr, "usage: %s [--ysf-pcm wide|narrow INPUT.s16le [DATAFR.ysf] | "
+ 				"--ysf-frame-pcm INPUT.ysf OUTPUT.s16le]\n", argv[0]);
+ 		return 2;
+ 	}

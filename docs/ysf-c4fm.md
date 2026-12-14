@@ -297,11 +297,17 @@ rate `rate` in Hz, and signed channel offset `offset` from the recording
 center in Hz. Select `--dm32 wide` for wide deviation and add `--invert`
 if the recording has reversed discriminator polarity. The host replay
 feeds 8 kHz samples to the firmware soft modem with automatic input
-level estimation. It reports CRC-checked FICH and DCH results, shows each
-Data FR frame's DG-ID and valid data units, and prints recognized WIRES-X
-replies. An existing raw signed 16-bit little-endian 8 kHz discriminator
-recording can go directly to `build/current/tests/host/airSoftmodemTest
---ysf-pcm narrow capture.s16le` after building that host target.
+level estimation. It reports CRC-checked FICH and DCH results, shows the
+DG-ID and both DCH results for each Data FR frame with a valid FICH, and
+prints recognized WIRES-X replies. Add `--data-fr-output capture.ysf` to
+save the hard-decision 120-byte frames to a new file, including frames
+with a failed DCH CRC. The log marks frames received on a counted
+boundary without a fresh sync as `tracked`.
+
+An existing raw signed 16-bit little-endian 8 kHz discriminator recording
+can go directly to `build/current/tests/host/airSoftmodemTest
+--ysf-pcm narrow capture.s16le` after building that host target. Append a
+new output filename to collect the Data FR frames there as well.
 
 For a frame-level fixture, `airSoftmodemTest --ysf-frame-pcm frames.ysf
 modeled.s16le` accepts concatenated 120-byte YSF frames and synthesizes
@@ -332,6 +338,14 @@ rejects per recording, and one header and terminator per recording. Both
 recordings are direct Radio ID voice at DG-ID 00 and contain zero Data FR
 frames. This exercise uses recorded RF and the host receiver. Native
 WIRES-X discovery and relay remain unverified.
+
+DSDcc's [F5ZOO repeater recording](https://github.com/f4exb/dsdcc/blob/f27b32d2df131ae3a376fe72d3fb880ae1f9ede1/samples/ysf_f5zoo.dis)
+is 48 kHz signed 16-bit little-endian discriminator PCM. Resample by six
+with SciPy's `resample_poly`, round and clip to signed 16-bit, then replay
+as wide deviation. The DM32 recovers 326 DN frames with valid FICH and
+zero Data FR frames. MMDVM also recovered 326 DN frames with valid FICH,
+all in Group/CQ mode with the busy repeater downlink flag (`MR=2`) and
+DG-ID 00.
 
 ## Port to the radio (M5b — ported 2026-11-19, not validated on air)
 
