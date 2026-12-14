@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -66,7 +67,27 @@ static bool check_reply(CWiresX& node, int socket_fd, const Exchange& exchange)
 	return false;
 }
 
-int main()
+static bool check_discovery_capture(const char* path, CWiresX& node, int sink, const Exchange& exchange)
+{
+	std::ifstream capture(path, std::ios::binary);
+	std::array<uint8_t, dm32::YSF_FRAME_BYTES> frame{};
+	const unsigned char source[] = "XE1ABC    ";
+	unsigned headers = 0, terminators = 0, accepted = 0;
+
+	while (capture.read(reinterpret_cast<char*>(frame.data()), frame.size())) {
+		CYSFFICH fich;
+		if (!fich.decode(frame.data()) || fich.getDGId() != 0 ||
+		    fich.getDT() != dm32::YSF_DT_DATA_FR)
+			return false;
+		headers += fich.getFI() == dm32::YSF_FI_HEADER;
+		terminators += fich.getFI() == dm32::YSF_FI_TERMINATOR;
+		accepted += node.process(frame.data(), source, fich, false) == exchange.accepted;
+	}
+	return capture.eof() && !capture.gcount() && headers && terminators == 1 &&
+	       accepted == 1 && check_reply(node, sink, exchange);
+}
+
+int main(int argc, char** argv)
 {
 	CYSFNetwork network(0, "N0CALL", false);
 	CYSFReflectors reflectors("", 0);
@@ -117,6 +138,14 @@ int main()
 		{"Connect", dm32::YSF_WX_LINK, 12345, WX_STATUS::CONNECT_YSF, dm32::YSF_WX_LINKED},
 		{"Disconnect", dm32::YSF_WX_UNLINK, 0, WX_STATUS::DISCONNECT, dm32::YSF_WX_UNLINKED},
 	};
+	for (int i = 1; i < argc; ++i) {
+		if (!check_discovery_capture(argv[i], node, sink, cases[0])) {
+			std::cerr << "WIRES-X Find node did not complete through MMDVM: " << argv[i] << '\n';
+			return 8;
+		}
+		std::cout << "WIRES-X Find node: DM32 transmit capture accepted and gateway reply decoded ("
+			  << argv[i] << ")\n";
+	}
 	for (const auto& exchange : cases) {
 		for (unsigned sequence = 0; sequence < 256; ++sequence) {
 			if (!dm32::ysf_wx_request(exchange.command, exchange.room, uint8_t(sequence), data.data()))

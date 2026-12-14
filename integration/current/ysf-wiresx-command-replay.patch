@@ -1,0 +1,19 @@
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index c29279159f2786e316308bb3c0ab9876086cc97e..72c9751983110f3c8a3ee161dd45a6c8dd414ad3 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13447,8 +13447,14 @@ static void test_ysf_wiresx(void)
+ 	      wx.rx_dgid == 7 && !wx.node[0]);
+ 
+ 	// The open-node selection neither takes the channel's replies nor changes its voice settings.
++#if CONFIG_P25 && CONFIG_NXDN
++	capture_start("wiresx-dx");
++#endif
+ 	CHECK(radio_req_ysf_wx(YSF_WX_DX | YSF_WX_OPEN_DGID, 0, hz));
+ 	run(1500);
++#if CONFIG_P25 && CONFIG_NXDN
++	capture_end();
++#endif
+ 	wx_reply_on_air(0x51, '2', 7, 0);
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
+ 	wx_reply_on_air(0x51, '2', 0, 0);

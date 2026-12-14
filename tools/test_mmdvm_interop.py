@@ -71,7 +71,7 @@ def build_receivers(directory, iq, m17, host):
     ], check=True)
 
 
-def check_wiresx(directory, tree, gateway):
+def check_wiresx(directory, tree, gateway, discovery_captures):
     core = tree / "core"
     objects = []
     for name in ("ysf_frame", "ysf_wiresx"):
@@ -87,7 +87,25 @@ def check_wiresx(directory, tree, gateway):
         HARNESS / "wiresx.cc", *objects, *(gateway / f"{name}.cpp" for name in sources),
         "-o", binary,
     ], check=True)
-    subprocess.run([binary], check=True, timeout=30)
+    subprocess.run([binary, *discovery_captures], check=True, timeout=30)
+
+
+def receive_wiresx_discovery(directory):
+    """Replay the open-node Find node TX captured from the normal radio request."""
+    capture = (directory / "wiresx-dx.bin").read_bytes()
+    # Start within the repeated headers after missing the 200 ms preamble.
+    # A decoder with no missed symbols uses the same path for comparison.
+    frames_files = []
+    for name, start_ms in (("full", 0), ("late", 450)):
+        dibits_path = directory / f"wiresx-dx-{name}.dibits"
+        symbols = capture[4800 * start_ms // 1000:]
+        dibits_path.write_bytes(symbols)
+        output = subprocess.check_output([directory / "mmdvm-iq", "dn", dibits_path], text=True, timeout=30)
+        _, frames = check_frames("WIRES-X DX", symbols, output)
+        frames_file = directory / f"wiresx-dx-{name}.received"
+        frames_file.write_bytes(b"".join(data for _, data in frames))
+        frames_files.append(frames_file)
+    return frames_files
 
 
 def dibits(payload):
@@ -227,9 +245,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="dm32-mmdvm-") as output:
         directory = Path(output)
         build_receivers(directory, *sources)
-        check_wiresx(directory, args.tree.resolve(), gateway)
         for test in CAPTURE_TESTS:
             subprocess.run([host / test, directory], cwd=host, check=True, timeout=90)
+        discovery_captures = receive_wiresx_discovery(directory)
+        check_wiresx(directory, args.tree.resolve(), gateway, discovery_captures)
         for mode in MODES:
             validate(mode, directory)
         subprocess.run([host / "nxdnEngineTest", directory / "nxdn48-echo.bin"], cwd=host, check=True, timeout=30)
