@@ -1,0 +1,59 @@
+diff --git a/core/radio/radio_ysf.c b/core/radio/radio_ysf.c
+index 856ac0e040c41e0226cb8e6db85c5d9a1cbdb007..544b50bc415c87f0335240aed88124d695e57b27 100644
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -410,7 +410,7 @@ bool radio_ysf_wx_stage(uint8_t command, uint32_t room, uint32_t now_ms)
+ 	    eng->cfg.src[0] == ' ' || eng->cfg.src[0] == 0 ||
+ 	    !ysf_wx_request(command & ~YSF_WX_OPEN_DGID, room, wx.sequence, wx.unit))
+ 		return false;
+-	wx.sequence++;
++	wx.sequence = wx.unit[0] + 1u;
+ 	wx.command = command;
+ 	wx.room = room;
+ 	wx.started_ms = now_ms;
+diff --git a/core/ysf/ysf_wiresx.c b/core/ysf/ysf_wiresx.c
+index 549c157591e58396e498fcdf193c8fa58b2c1ecd..8aff552eb3807087feabea4856bc8174fd14a39e 100644
+--- a/core/ysf/ysf_wiresx.c
++++ b/core/ysf/ysf_wiresx.c
+@@ -36,6 +36,12 @@ bool ysf_wx_request(uint8_t command, uint32_t room, uint8_t serial, uint8_t out[
+ 	}
+ 	out[end] = WX_ETX;
+ 	out[end + 1] = checksum(out, end + 1);
++	// YSFGateway scans backward for ETX and stops at the first candidate.
++	// Skip the sequence number when its checksum would look like ETX.
++	if (out[end + 1] == WX_ETX) {
++		out[0]++;
++		out[end + 1]++;
++	}
+ 	return true;
+ }
+ 
+diff --git a/core/ysf/ysf_wiresx.h b/core/ysf/ysf_wiresx.h
+index 47c3523e216d004995be1e445cc5cfc08ba895a7..fe73a99e5dbfa621d4a56ed4786266bc14991b9b 100644
+--- a/core/ysf/ysf_wiresx.h
++++ b/core/ysf/ysf_wiresx.h
+@@ -28,6 +28,7 @@ typedef struct {
+ 	uint8_t next, count, dgid;
+ } ysf_wx_rx_t;
+ 
++// out[0] is the transmitted sequence. It may advance past serial to avoid an ETX checksum.
+ bool ysf_wx_request(uint8_t command, uint32_t room, uint8_t serial, uint8_t out[YSF_WX_UNIT]);
+ bool ysf_wx_rx_frame(ysf_wx_rx_t *rx, const ysf_rx_frame_t *f, ysf_wx_reply_t *reply);
+ 
+diff --git a/tests/host/ysfEngineTest.c b/tests/host/ysfEngineTest.c
+index bddb9d6dbd16444c3f15173b9ae5178bee18496d..39e5b4b8e1afaacd25055eef0eff54fc07b50d62 100644
+--- a/tests/host/ysfEngineTest.c
++++ b/tests/host/ysfEngineTest.c
+@@ -642,6 +642,12 @@ static void testWiresX(void)
+ 	      memcmp(command + 5, "00014", 5) == 0, "WIRES-X preserves leading zeroes");
+ 	CHECK(ysf_wx_request(YSF_WX_UNLINK, 0, 0, command) && command[2] == 0x2a &&
+ 	      command[4] == 3 && command[5] == 0xe9, "WIRES-X disconnect packet");
++	CHECK(ysf_wx_request(YSF_WX_DX, 0, 211, command) && command[0] == 212 &&
++	      command[4] == 3 && command[5] == 4, "DX skips a checksum that looks like the end marker");
++	CHECK(ysf_wx_request(YSF_WX_LINK, 12345, 2, command) && command[0] == 3 &&
++	      command[10] == 3 && command[11] == 4, "connect skips a checksum that looks like the end marker");
++	CHECK(ysf_wx_request(YSF_WX_UNLINK, 0, 26, command) && command[0] == 27 &&
++	      command[4] == 3 && command[5] == 4, "disconnect skips a checksum that looks like the end marker");
+ 	CHECK(ysf_wx_request(YSF_WX_DX, 0, 0, command) && command[2] == 0x71 &&
+ 	      command[4] == 3 && command[5] == 0x30, "WIRES-X discovery packet");
+ 
