@@ -651,6 +651,7 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-radio-id-vw-routing.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-firmware-iq-replay.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-command-replay.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-downlink-replay.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Pack the final generated UI assets, without dropping languages or visual styles.
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)

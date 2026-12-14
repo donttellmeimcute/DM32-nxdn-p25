@@ -303,6 +303,12 @@ replies. An existing raw signed 16-bit little-endian 8 kHz discriminator
 recording can go directly to `build/current/tests/host/airSoftmodemTest
 --ysf-pcm narrow capture.s16le` after building that host target.
 
+For a frame-level fixture, `airSoftmodemTest --ysf-frame-pcm frames.ysf
+modeled.s16le` accepts concatenated 120-byte YSF frames and synthesizes
+wide-deviation 8 kHz discriminator samples. The MMDVM interoperability
+suite uses this path to replay pinned YSFGateway replies through the DM32
+receiver.
+
 The public [System Fusion I/Q recordings](https://github.com/michael-roe/sdr-samples/tree/43e7ceb29be2ddf0dd76f7d07cbf3e656e97e708)
 can be replayed from the checkout root with the two WAV files in the
 current directory.

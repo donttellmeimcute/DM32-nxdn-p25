@@ -87,7 +87,46 @@ def check_wiresx(directory, tree, gateway, discovery_captures):
         HARNESS / "wiresx.cc", *objects, *(gateway / f"{name}.cpp" for name in sources),
         "-o", binary,
     ], check=True)
-    subprocess.run([binary, *discovery_captures], check=True, timeout=30)
+    subprocess.run([binary, directory, *discovery_captures], check=True, timeout=30)
+
+
+def check_wiresx_downlink(directory, modem):
+    """Feed the gateway's actual Data FR replies into the firmware RX modem."""
+    def replay(frames):
+        pcm = frames.with_suffix(".s16le")
+        subprocess.run([modem, "--ysf-frame-pcm", frames, pcm], check=True, timeout=30)
+        return subprocess.check_output([modem, "--ysf-pcm", "wide", pcm], text=True, timeout=30)
+
+    def expect_reply(frames, command, status, room):
+        output = replay(frames)
+        replies = [line for line in output.splitlines() if line.startswith("WIRES-X RX:")]
+        expected = f"WIRES-X RX: command {command} status {status} node 43683 room {room:05}"
+        if replies != [expected]:
+            raise SystemExit(f"{frames.name}: expected {expected}\n{output}")
+
+    dx = directory / "wiresx-reply-1.ysf"
+    expect_reply(dx, 1, 2, 0)
+    expect_reply(directory / "wiresx-reply-2.ysf", 2, 3, 12345)
+    expect_reply(directory / "wiresx-reply-3.ysf", 2, 2, 0)
+
+    frame_size = PAYLOAD_SIZE["ysf"]
+    reply = dx.read_bytes()
+    no_header = directory / "wiresx-reply-no-header.ysf"
+    no_header.write_bytes(reply[frame_size:])
+    expect_reply(no_header, 1, 2, 0)
+
+    # The gateway emits a header, FN0 and then FN1. Leave the sync and FICH
+    # untouched and destroy only the five coded DCH2 segments at FN1.
+    bad_reply = bytearray(reply)
+    second_dch = 2 * frame_size + 5 + 25 + 9
+    for offset in range(second_dch, second_dch + 5 * 18, 18):
+        bad_reply[offset:offset + 9] = bytes(9)
+    damaged = directory / "wiresx-reply-bad-dch2.ysf"
+    damaged.write_bytes(bad_reply)
+    output = replay(damaged)
+    if "WIRES-X RX:" in output or not any(line.endswith("DCH rejects=1") for line in output.splitlines()):
+        raise SystemExit(f"WIRES-X: RX accepted a damaged DX payload or missed the DCH failure\n{output}")
+    print("WIRES-X downlink: 8 kHz modem recovered DX, link, unlink and headerless DX, rejected bad DCH2")
 
 
 def receive_wiresx_discovery(directory):
@@ -241,7 +280,7 @@ def main():
     sources = [reference(refs / name, *source) for name, source in REFERENCES.items()]
     gateway = reference(refs / "YSFClients", *YSFCLIENTS) / "YSFGateway"
     host = args.tree.resolve() / "tests/host"
-    subprocess.run(["make", "-C", host, *CAPTURE_TESTS, "nxdnEngineTest"], check=True)
+    subprocess.run(["make", "-C", host, *CAPTURE_TESTS, "nxdnEngineTest", "airSoftmodemTest"], check=True)
     with tempfile.TemporaryDirectory(prefix="dm32-mmdvm-") as output:
         directory = Path(output)
         build_receivers(directory, *sources)
@@ -249,6 +288,7 @@ def main():
             subprocess.run([host / test, directory], cwd=host, check=True, timeout=90)
         discovery_captures = receive_wiresx_discovery(directory)
         check_wiresx(directory, args.tree.resolve(), gateway, discovery_captures)
+        check_wiresx_downlink(directory, host / "airSoftmodemTest")
         for mode in MODES:
             validate(mode, directory)
         subprocess.run([host / "nxdnEngineTest", directory / "nxdn48-echo.bin"], cwd=host, check=True, timeout=30)

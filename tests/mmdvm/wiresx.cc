@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <netinet/in.h>
@@ -32,7 +33,7 @@ struct Exchange {
 	uint8_t reply_status;
 };
 
-static bool check_reply(CWiresX& node, int socket_fd, const Exchange& exchange)
+static bool check_reply(CWiresX& node, int socket_fd, const Exchange& exchange, std::ostream* raw = nullptr)
 {
 	dm32::ysf_wx_rx_t rx{};
 	dm32::ysf_wx_reply_t reply{};
@@ -51,6 +52,9 @@ static bool check_reply(CWiresX& node, int socket_fd, const Exchange& exchange)
 		constexpr size_t network_header = 35;
 		if (size != network_header + dm32::YSF_FRAME_BYTES ||
 		    std::memcmp(packet.data(), "YSFD", 4) != 0)
+			return false;
+		if (raw && !raw->write(reinterpret_cast<const char*>(packet.data() + network_header),
+				       dm32::YSF_FRAME_BYTES))
 			return false;
 		dm32::ysf_rx_frame_t decoded{};
 		if (!dm32::ysf_frame_decode(packet.data() + network_header, &decoded.fich,
@@ -89,6 +93,9 @@ static bool check_discovery_capture(const char* path, CWiresX& node, int sink, c
 
 int main(int argc, char** argv)
 {
+	if (argc < 2)
+		return 2;
+	const std::filesystem::path output(argv[1]);
 	CYSFNetwork network(0, "N0CALL", false);
 	CYSFReflectors reflectors("", 0);
 	CWiresX node("N0TEST", "ND", &network, reflectors);
@@ -138,7 +145,7 @@ int main(int argc, char** argv)
 		{"Connect", dm32::YSF_WX_LINK, 12345, WX_STATUS::CONNECT_YSF, dm32::YSF_WX_LINKED},
 		{"Disconnect", dm32::YSF_WX_UNLINK, 0, WX_STATUS::DISCONNECT, dm32::YSF_WX_UNLINKED},
 	};
-	for (int i = 1; i < argc; ++i) {
+	for (int i = 2; i < argc; ++i) {
 		if (!check_discovery_capture(argv[i], node, sink, cases[0])) {
 			std::cerr << "WIRES-X Find node did not complete through MMDVM: " << argv[i] << '\n';
 			return 8;
@@ -156,10 +163,14 @@ int main(int argc, char** argv)
 				return 6;
 			}
 		}
-		if (!check_reply(node, sink, exchange)) {
+		std::ofstream raw(output / ("wiresx-reply-" + std::to_string(exchange.command) + ".ysf"), std::ios::binary);
+		if (!raw || !check_reply(node, sink, exchange, &raw)) {
 			std::cerr << exchange.name << " reply did not match the local fixture\n";
 			return 7;
 		}
+		raw.close();
+		if (!raw)
+			return 7;
 		std::cout << "WIRES-X " << exchange.name << ": 256 sequence inputs accepted and gateway reply decoded\n";
 	}
 	close(sink);

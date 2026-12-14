@@ -1,0 +1,69 @@
+diff --git a/tests/host/airSoftmodemTest.c b/tests/host/airSoftmodemTest.c
+index 86dea8817b31efee5c6604db26d37e7ed3ea1f18..0cf4cc00ce4f2e1ec739e4c5795518d40e3dd65c 100644
+--- a/tests/host/airSoftmodemTest.c
++++ b/tests/host/airSoftmodemTest.c
+@@ -1056,16 +1056,63 @@ static int replay_ysf_pcm(const char *path, const air_mode_t *mode)
+ 	return rx.frames ? 0 : 1;
+ }
+ 
++// Model a wide C4FM discriminator from already encoded 120-byte YSF frames.
++static int ysf_frame_pcm(const char *input, const char *output)
++{
++	FILE *in = fopen(input, "rb");
++	if (!in) {
++		perror(input);
++		return 1;
++	}
++	uint8_t frame[YSF_FRAME_BYTES];
++	size_t n;
++	air_n = 0;
++	while ((n = fread(frame, 1, sizeof(frame), in)) == sizeof(frame) &&
++	       air_n + YSF_FRAME_DIBITS <= SYMS_MAX) {
++		ysf_bytes_to_dibits(frame, n, air + air_n);
++		air_n += YSF_FRAME_DIBITS;
++	}
++	bool valid = !n && feof(in) && !ferror(in) && air_n;
++	fclose(in);
++	if (!valid) {
++		fprintf(stderr, "%s: expected 1 to %u complete YSF frames\n",
++			input, SYMS_MAX / YSF_FRAME_DIBITS);
++		return 1;
++	}
++	modulate(&ysf_air_mode.profile, 0);
++	sample_tap(8000, 0, 3600, 1700, 500, 0);
++
++	FILE *out = fopen(output, "wb");
++	if (!out) {
++		perror(output);
++		return 1;
++	}
++	for (uint32_t j = 0; j < tap_n; j++) {
++		uint16_t sample = (uint16_t)tap[j];
++		fputc(sample & 0xff, out);
++		fputc(sample >> 8, out);
++	}
++	bool write_error = ferror(out);
++	if (fclose(out) || write_error) {
++		fprintf(stderr, "%s: PCM write failed\n", output);
++		return 1;
++	}
++	return 0;
++}
++
+ int main(int argc, char **argv)
+ {
+ 	if (argc != 1) {
++		if (argc == 4 && !strcmp(argv[1], "--ysf-frame-pcm"))
++			return ysf_frame_pcm(argv[2], argv[3]);
+ 		if (argc == 4 && !strcmp(argv[1], "--ysf-pcm")) {
+ 			if (!strcmp(argv[2], "wide"))
+ 				return replay_ysf_pcm(argv[3], &ysf_air_mode);
+ 			if (!strcmp(argv[2], "narrow"))
+ 				return replay_ysf_pcm(argv[3], &ysf_air_mode_narrow);
+ 		}
+-		fprintf(stderr, "usage: %s [--ysf-pcm wide|narrow INPUT.s16le]\n", argv[0]);
++		fprintf(stderr, "usage: %s [--ysf-pcm wide|narrow INPUT.s16le | "
++				"--ysf-frame-pcm INPUT.ysf OUTPUT.s16le]\n", argv[0]);
+ 		return 2;
+ 	}
+ 	testFit();
