@@ -347,6 +347,14 @@ zero Data FR frames. MMDVM also recovered 326 DN frames with valid FICH,
 all in Group/CQ mode with the busy repeater downlink flag (`MR=2`) and
 DG-ID 00.
 
+For a radio capture, the debug link's `view ysf` includes the WIRES-X
+request state and any recorded frame progress. After a complete,
+checksum-valid Data FR message with a `5D xx 5F xx` header, it reports the
+four command bytes as `ysf.wx_rx_command` and that message's FICH DG-ID as
+`ysf.wx_rx_dgid`. A new request clears the record. The fields are available
+when discovery times out after receiving a different command or a frame
+on a filtered group.
+
 ## Port to the radio (M5b — ported 2026-11-19, not validated on air)
 
 The port went in through `integration/current/base.patch` as `core/ysf/`
