@@ -14,6 +14,7 @@ REFERENCES = {
     "MMDVM-M17": ("https://github.com/M17-Project/MMDVM.git", "e7ea81f85bc90cba8734d5ffba8f795b83beb1f7"),
     "MMDVMHost": ("https://github.com/g4klx/MMDVMHost.git", "6ffa6d354a2c185316201c27c831c766a25a5653"),
 }
+YSFCLIENTS = ("https://github.com/g4klx/YSFClients.git", "b709e418f21000ebbad0b9599ff0158a7b216137")
 CAPTURE_TESTS = ("radioCoreTestAirInterop", "radioCoreTestM17", "radioCoreTestDstar")
 MODES = ("dmr", "p25", "nxdn48", "nxdn96", "vd1", "dn", "vw", "m17", "dstar")
 P25_SYNC = bytes.fromhex("5575f5ff77ff")
@@ -68,6 +69,25 @@ def build_receivers(directory, iq, m17, host):
         ROOT / "tests/nxdn/stubs/utils_count.cc", ROOT / "tests/nxdn/test_nxdn_current_mmdvm.cc",
         "-o", directory / "mmdvm-host-nxdn",
     ], check=True)
+
+
+def check_wiresx(directory, tree, gateway):
+    core = tree / "core"
+    objects = []
+    for name in ("ysf_frame", "ysf_wiresx"):
+        obj = directory / f"{name}.o"
+        subprocess.run(["cc", "-std=c11", "-O2", "-I", core, "-c", core / "ysf" / f"{name}.c",
+                        "-o", obj], check=True)
+        objects.append(obj)
+    binary = directory / "wiresx-loopback"
+    sources = ("WiresX", "YSFFICH", "YSFPayload", "YSFConvolution", "CRC", "Golay24128", "Utils",
+               "Sync", "YSFNetwork", "YSFReflectors", "StopWatch", "Timer", "UDPSocket")
+    subprocess.run([
+        "c++", "-std=c++17", "-O2", "-pthread", "-I", gateway, "-I", core,
+        HARNESS / "wiresx.cc", *objects, *(gateway / f"{name}.cpp" for name in sources),
+        "-o", binary,
+    ], check=True)
+    subprocess.run([binary], check=True, timeout=30)
 
 
 def dibits(payload):
@@ -199,12 +219,15 @@ def main():
     parser.add_argument("--tree", type=Path, default=ROOT / "build/current")
     parser.add_argument("--references", type=Path, default=ROOT / "research/protocol")
     args = parser.parse_args()
-    sources = [reference(args.references.resolve() / name, *source) for name, source in REFERENCES.items()]
+    refs = args.references.resolve()
+    sources = [reference(refs / name, *source) for name, source in REFERENCES.items()]
+    gateway = reference(refs / "YSFClients", *YSFCLIENTS) / "YSFGateway"
     host = args.tree.resolve() / "tests/host"
     subprocess.run(["make", "-C", host, *CAPTURE_TESTS, "nxdnEngineTest"], check=True)
     with tempfile.TemporaryDirectory(prefix="dm32-mmdvm-") as output:
         directory = Path(output)
         build_receivers(directory, *sources)
+        check_wiresx(directory, args.tree.resolve(), gateway)
         for test in CAPTURE_TESTS:
             subprocess.run([host / test, directory], cwd=host, check=True, timeout=90)
         for mode in MODES:

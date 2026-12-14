@@ -1,0 +1,77 @@
+diff --git a/core/ysf/ysf_engine.c b/core/ysf/ysf_engine.c
+index b57e7ea3352e89d8de6b606ef0eaa85379945faf..9d4d90342b1b63c483b6d5df1dee241c1685de67 100644
+--- a/core/ysf/ysf_engine.c
++++ b/core/ysf/ysf_engine.c
+@@ -623,8 +623,8 @@ static bool tx_prepare(ysf_engine_t *e, const uint8_t *data, const uint8_t *stat
+ 			memset(e->txcfg.dest, '*', YSF_CALLSIGN_LEN);
+ 			memcpy(e->txcfg.down, e->cfg.src, YSF_CALLSIGN_LEN);
+ 			memset(e->txcfg.up, ' ', YSF_CALLSIGN_LEN);
+-		} else if (e->txcfg.dt == YSF_DT_VD_MODE2 && e->txcfg.cm == YSF_CM_RADIO_ID &&
+-			   e->txcfg.mr == YSF_MR_DIRECT) {
++		} else if ((e->txcfg.dt == YSF_DT_VD_MODE2 || e->txcfg.dt == YSF_DT_VOICE_FR) &&
++			   e->txcfg.cm == YSF_CM_RADIO_ID && e->txcfg.mr == YSF_MR_DIRECT) {
+ 			// A direct Radio ID voice call has no repeater or VoIP routing
+ 			// station. Keep the configured routing in e->cfg for other calls.
+ 			memset(e->txcfg.down, ' ', YSF_CALLSIGN_LEN);
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+index f2173dacd9b13348719498cc790eba2bdb2c0d93..aea5f50a66772cf1cab7f2c0c3058c8ef55846a6 100644
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -454,7 +454,7 @@ A YSF channel comes from the radio (the VFO: in YSF, open **Channels**, **New ch
+ 
+ For an opt-in Radio ID voice test, set **Destination** to `RADIO ID`.
+ The radio sends a broadcast destination and its own five-character equipment ID
+-in the C4FM Radio ID format. Direct DN Radio ID voice leaves the on-air uplink
++in the C4FM Radio ID format. Direct Radio ID calls in DN and VW leave the on-air uplink
+ and downlink callsigns blank. The configured callsigns remain available for
+ ordinary YSF traffic. Use `ALL` for group calls. Native WIRES-X relay
+ compatibility with the Radio ID format is unverified.
+diff --git a/tests/host/ysfEngineTest.c b/tests/host/ysfEngineTest.c
+index 39e5b4b8e1afaacd25055eef0eff54fc07b50d62..7926a7860c41fae878ff16d9acb2e82bc20f79f6 100644
+--- a/tests/host/ysfEngineTest.c
++++ b/tests/host/ysfEngineTest.c
+@@ -586,7 +586,7 @@ static void vw_play(const uint8_t imbe[FEC_IMBE88_BYTES], uint8_t errs, void *ct
+ 		memcpy(vw_rx[vw_heard++], imbe, FEC_IMBE88_BYTES);
+ }
+ 
+-static void testVW(bool narrow)
++static void testVW(bool narrow, bool radio_id)
+ {
+ 	ysf_engine_cfg_t cfg = base_cfg(YSF_DT_VOICE_FR, narrow);
+ 	ysf_engine_hooks_t vw = hooks;
+@@ -596,6 +596,10 @@ static void testVW(bool narrow)
+ 	vw.rx_vw = vw_play;
+ 	vw.tx_vw = vw_encode;
+ 	cfg.silence_vw = vw_silence;
++	if (radio_id) {
++		cfg.cm = YSF_CM_RADIO_ID;
++		memcpy(cfg.dest, "*****A1B2C", YSF_CALLSIGN_LEN);
++	}
+ 	vw_made = vw_taken = vw_heard = 0;
+ 	begin(0, &cfg, &vw);
+ 	begin(1, &cfg, &vw);
+@@ -627,6 +631,12 @@ static void testVW(bool narrow)
+ 	      !strcmp(r[1].call.rem3, "REM3") && !strcmp(r[1].call.rem4, "REM4") &&
+ 	      r[1].call.fich.cs == 2,
+ 	      "VW preserves CSD3 and uses only the full-rate voice hooks");
++	CHECK(!strcmp(r[1].call.src, "XE1ARS") &&
++	      !strcmp(r[1].call.dest, radio_id ? "*****A1B2C" : "CQ"),
++	      "VW preserves source callsign and the selected destination layout");
++	CHECK(!strcmp(r[1].call.down, radio_id ? "" : "DOWN") &&
++	      !strcmp(r[1].call.up, radio_id ? "" : "UP"),
++	      "VW routes follow the selected group or direct Radio ID format");
+ 	ysf_engine_end(&r[0].e);
+ 	ysf_engine_end(&r[1].e);
+ }
+@@ -789,8 +799,9 @@ int main(int argc, char **argv)
+ 	testSquelch();
+ 	testBadData(YSF_DT_VD_MODE1);
+ 	testBadData(YSF_DT_VD_MODE2);
+-	testVW(false);
+-	testVW(true);
++	testVW(false, false);
++	testVW(true, false);
++	testVW(false, true);
+ 	testWiresX();
+ 	printf("ysfEngineTest: %d checks, %d failed\n", checks, failures);
+ 	return failures ? 1 : 0;
