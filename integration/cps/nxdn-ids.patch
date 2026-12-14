@@ -1,0 +1,71 @@
+diff --git a/static/js/editor/app.js b/static/js/editor/app.js
+index 991afa8..3ec0234 100644
+--- a/static/js/editor/app.js
++++ b/static/js/editor/app.js
+@@ -28,6 +28,7 @@ import { systemsTab, systemsShown, modeSettingsPart, keyringPart } from "./modes
+ import { networkForm, blankNetwork, importDefinitions, importDmrGateway } from "./networksview.js";
+ import { NET_MAX } from "../codeplug/networks.js";
+ import { directoriesPanel } from "./dirsview.js";
++import { nxdnSection } from "./nxdnview.js";
+ import { decodeDirs, dirsFile } from "../codeplug/netdir.js";
+ import { drawBootPreview, BOOT_PREVIEW_WIDTH, BOOT_PREVIEW_HEIGHT } from "./bootpreview.js?v=e2482525d8";
+ import { syncModes, withoutSecrets } from "../codeplug/channelmodes.js?v=dfce712279";
+@@ -198,7 +199,7 @@ function renderToolbar(errors) {
+ function renderView(p) {
+ 	const tab = S.tab;
+ 	if (tab === "radio") return view.replaceChildren(radioTab());
+-	if (tab === "iddb") return view.replaceChildren(extensions.iddbTab(api()));
++	if (tab === "iddb") return view.replaceChildren(extensions.iddbTab(api()), nxdnSection(api()));
+ 	if (tab === "systems") return view.replaceChildren(systemsTab(api(), features()));
+ 	if (tab === "problems") return view.replaceChildren(problemsTab(p));
+ 	// a table: keep the grid (focus, sort, selection) when only its rows changed
+diff --git a/static/js/editor/nxdnview.js b/static/js/editor/nxdnview.js
+new file mode 100644
+index 0000000..764f0af
+--- /dev/null
++++ b/static/js/editor/nxdnview.js
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The codeplug editor's NXDN ID list (DM32-nxdn-p25 docs/spec/dmr-networks.md 4.1): on the ID databases tab, the
++// names for NXDN callers from radioid.net's nxdn.csv. NXDN unit IDs (1-65535) are numbered apart from DMR IDs, so the
++// list is a directory of its own (tag NXDNID) in the network directories' file (netdir.js, dirsview.js)
++
++import { readNxdnIds, newReport, findDir, NXDN_ID_TAG } from "../codeplug/netdir.js";
++import { pickFile, preview, warnings, logView, apply, status } from "./dirsview.js";
++
++// The NXDN ID list's section: what the codeplug holds, an import of radioid.net's nxdn.csv, and taking it out
++export function nxdnSection(api) {
++	const { t, h, button, dialog, model: m } = api;
++	const d = findDir(m.dirs, NXDN_ID_TAG);
++	const pick = () => pickFile(".csv,.txt", (fileName, text) => {
++		const report = newReport();
++		const records = readNxdnIds(text, { report });
++		if (!records.length) {
++			return dialog(t("editor.nxdn.title"), [h("p", { class: "notice bad" }, t("editor.nxdn.no_ids", { file: fileName })),
++				logView(api, fileName, report)].filter(Boolean), t("editor.close"), (close) => close());
++		}
++		const body = [
++			h("p", {}, t("editor.nxdn.summary", { file: fileName, n: records.length })),
++			h("p", { class: "small" }, preview({ kind: 0, records }, 5)),
++			...warnings(t, { ...report, unread: 0 }).map((w) => h("p", { class: "notice warn small" }, w)),
++			report.unread ? h("p", { class: "notice warn small" }, t("editor.nxdn.unread", { n: report.unread })) : null,
++			logView(api, fileName, report),
++			d ? h("p", { class: "small muted" }, t("editor.dirs.replace", { n: d.records.length })) : null,
++			m.dirs ? null : h("p", { class: "notice warn small" }, t("editor.dirs.unknown")),
++		];
++		dialog(t("editor.nxdn.title"), body.filter(Boolean), t("editor.net.import"), (close) => {
++			close();
++			apply(api, t("editor.nxdn.undo_import"), NXDN_ID_TAG, { kind: 0, strings: 1, records });
++		});
++	});
++	return h("section", { class: "ed-nxdn" },
++		h("h3", {}, t("editor.nxdn.title")),
++		h("p", { class: "small" }, t("editor.nxdn.lead")),
++		h("p", {}, d ? t("editor.nxdn.count", { n: d.records.length }) : h("span", { class: "muted" }, t("editor.nxdn.none")),
++			d ? h("span", { class: "small muted" }, ` · ${preview(d)}`) : null),
++		h("div", { class: "rid-row" },
++			button(t("editor.nxdn.choose"), pick),
++			d ? button(t("editor.dirs.remove"), () => apply(api, t("editor.nxdn.undo_remove"), NXDN_ID_TAG, null), { quiet: true, danger: true }) : null),
++		...status(api));
++}

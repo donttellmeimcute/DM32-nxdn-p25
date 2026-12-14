@@ -77,6 +77,8 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
         # Network directories: each network's talkgroup or reflector list, imported with a line-by-line log, read and written
         git("apply", str(ASSETS / "directories.patch"))
         subprocess.run(["node", "--test", str(tree / "tests/netdir.test.mjs")], check=True)
+        # The NXDN ID list on the ID databases tab (radioid.net's NXDN CSV), a directory of its own
+        git("apply", str(ASSETS / "nxdn-ids.patch"))
         # The matching package uses the same default signal tools as this firmware.
         shutil.copyfile(ASSETS / "signal-tools-custommodes.js", tree / "static/js/flasher/custommodes.js")
         # The pinned editor predates the DM-36. Its offline catalog drives serial identification.
