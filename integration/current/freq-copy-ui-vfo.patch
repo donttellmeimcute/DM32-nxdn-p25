@@ -225,7 +225,7 @@ index 3bbbece..dc8cade 100644
  			!ON_BL_TEST()) {	// * steps the rate in the backlight tests
  		ui_push(SCR_QUICK, 0);
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index b851643..43c3f03 100644
+index b851643..db71eab 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
 @@ -8208,7 +8208,7 @@ static void tools_select(uint16_t row, bool hold)
@@ -233,7 +233,7 @@ index b851643..43c3f03 100644
  		uint32_t hz = v->ch.rx_hz < 300000000u ? 145000000u : 435000000u;
  		if (v->monitor_scan.state == MC_OFF && v->state == RS_IDLE && !v->scan && !v->hotspot &&
 -		    radio_req_monitor_scan_start(hz, hz, 6250, -100, MC_FREQ_COPY))
-+		    radio_req_monitor_scan_start(hz, hz, 6250, -85, MC_FREQ_COPY))
++		    radio_req_monitor_scan_start(hz, hz, 6250, -55, MC_FREQ_COPY))
  			ui_push(SCR_MONITOR_SCAN, 0);
  		else
  			ui_toast(TR(MSCAN_START_FAILED, "Sweep couldn't start"));
