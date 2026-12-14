@@ -1,0 +1,167 @@
+diff --git a/core/radio/radio_ysf.c b/core/radio/radio_ysf.c
+index 0d4ce5f9eb0054212a25e1476eb5c5a9f61e392a..457c9388f85c252b948f6a6937ea0ea3b60e2982 100644
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -221,6 +221,14 @@ static void params_quick(ysf_engine_cfg_t *c)
+ 	}
+ 	if (quick_mask & RADIO_YSF_QUICK_DEST)
+ 		ysf_callsign_pack(quick.dest, (uint8_t *)c->dest);
++	// Yaesu Digital Standards Table 4-2: CM=1 carries the five-byte
++	// destination radio ID followed by the five-byte source radio ID.
++	// Five asterisks are the broadcast destination seen in Yaesu DN traffic.
++	if (!memcmp(c->dest, YSF_CP_DEST_RADIO_ID "  ", YSF_CALLSIGN_LEN)) {
++		c->cm = YSF_CM_RADIO_ID;
++		memset(c->dest, '*', 5);
++		memcpy(c->dest + 5, c->rem4, 5);
++	}
+ }
+ 
+ static void params_channel(const channel_t *ch, uint16_t number, ysf_engine_cfg_t *c)
+@@ -720,7 +728,10 @@ static void cfg_settings(const ysf_engine_cfg_t *c, radio_ysf_settings_t *out)
+ 	out->narrow = c->narrow;
+ 	out->rx_dgid = c->rx_dgid;
+ 	out->tx_dgid = c->tx_dgid;
+-	ysf_callsign_unpack((const uint8_t *)c->dest, out->dest);
++	if (c->cm == YSF_CM_RADIO_ID)
++		strcpy(out->dest, YSF_CP_DEST_RADIO_ID);
++	else
++		ysf_callsign_unpack((const uint8_t *)c->dest, out->dest);
+ 	ysf_callsign_unpack((const uint8_t *)c->src, out->src);
+ 	ysf_callsign_unpack((const uint8_t *)c->down, out->down);
+ 	ysf_callsign_unpack((const uint8_t *)c->up, out->up);
+diff --git a/core/ysf/ysf_codeplug.h b/core/ysf/ysf_codeplug.h
+index 0d91c7affbaa3fdbdf74ea53bc19602bd8bc0a8d..77254db24e2ce3a9b3e1f5ce5124b83bba899161 100644
+--- a/core/ysf/ysf_codeplug.h
++++ b/core/ysf/ysf_codeplug.h
+@@ -13,6 +13,7 @@
+ #define YSF_CP_DGID_MAX		127u
+ #define YSF_CP_TX_DGID_SET	0x80u	// a stored TX DG-ID holds a value (clear: the RX DG-ID)
+ #define YSF_CP_DEST_ALL		"ALL"	// the destination an all-spaces field reads as, and is written as
++#define YSF_CP_DEST_RADIO_ID	"RADIO ID"	// opt-in broadcast with source equipment identity
+ 
+ // A conventional channel's parameter block (2)
+ #define YSF_CP_CONV_LEN		13u
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+index a619916ff3a3bf0656d9233e21bd04cb423fddad..4d1188d68cf7540011709df73ec906710dccfcf2 100644
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -452,6 +452,11 @@ A YSF channel comes from the radio (the VFO: in YSF, open **Channels**, **New ch
+ - **DG-ID** (0-127), **Data type** (V/D-1, Data FR, DN, VW) and **Destination** (up to 10 characters) are in the channel's settings. DG-ID 0 receives every DG-ID. Setting 00 in Quick settings or in the radio's channel editor also sets the transmitted DG-ID to 00. The call signs the radio sends (source, downlink, uplink) are set only from a computer for now (`rfoundry_debug.py radio ysf`).
+ - Scan stops on YSF channels and holds on a call you would hear there, at a deviation the radio can receive. Dual watch takes one as A or B.
+ 
++For an opt-in Radio ID voice test, set **Destination** to `RADIO ID`.
++The radio sends a broadcast destination and its own five-character equipment ID
++in the C4FM Radio ID format. Use `ALL` for ordinary group calls. Native
++WIRES-X relay compatibility with this format is unverified.
++
+ ### WIRES-X on YSF
+ 
+ Use **Quick → 9 WX → Find node** on a YSF channel or VFO with your call
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index bfe9e86825c82ed50c3cd415f992def3d0598383..014efa97d1b99ae97470315f24aba3a806c9e3ce 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13148,8 +13148,8 @@ static void ysf_vfo_encode(const int16_t *pcm, uint8_t *bits)
+ 
+ static struct {
+ 	unsigned headers, voice;
+-	uint8_t dt, dev;
+-	char source[YSF_CALLSIGN_LEN + 1];
++	uint8_t dt, dev, cm;
++	char source[YSF_CALLSIGN_LEN + 1], dest[YSF_CALLSIGN_LEN + 1];
+ } ysf_vfo_rx;
+ 
+ static void ysf_vfo_rx_start(const ysf_call_t *call, void *ctx)
+@@ -13158,7 +13158,9 @@ static void ysf_vfo_rx_start(const ysf_call_t *call, void *ctx)
+ 	ysf_vfo_rx.headers++;
+ 	ysf_vfo_rx.dt = call->fich.dt;
+ 	ysf_vfo_rx.dev = call->fich.dev;
++	ysf_vfo_rx.cm = call->fich.cm;
+ 	strcpy(ysf_vfo_rx.source, call->src);
++	strcpy(ysf_vfo_rx.dest, call->dest);
+ }
+ 
+ static void ysf_vfo_rx_voice(const uint8_t frame[AMBE_FRAME_BYTES], void *ctx)
+@@ -13198,12 +13200,35 @@ static void test_ysf_vfo_tx(void)
+ 		CHECK(hw.keyed && sm.view.state == RS_TX && aud.started);
+ 		CHECK(ysf_vfo_rx.headers == 1 && strcmp(ysf_vfo_rx.source, "XE1ABC") == 0);
+ 		CHECK(ysf_vfo_rx.dt == YSF_DT_VD_MODE2 && ysf_vfo_rx.dev == (uint8_t)narrow);
++		CHECK(ysf_vfo_rx.cm == YSF_CM_GROUP && !strcmp(ysf_vfo_rx.dest, "**********"));
+ 		CHECK(ysf_vfo_rx.voice > 50);
+ 		req(RREQ_PTT, 0);
+ 		run(500);
+ 		CHECK(!hw.keyed && !fair[0].on);
+ 		ysf_engine_end(&receiver);
+ 	}
++	// The actual VFO TX path emits the broadcast and source IDs in CSD1.
++	CHECK(ui_svc_ysf_destination(YSF_CP_DEST_RADIO_ID));
++	run(100);
++	radio_ysf_settings_t active;
++	CHECK(radio_ysf_in_force(&active) && !strcmp(active.dest, YSF_CP_DEST_RADIO_ID));
++	ysf_engine_cfg_t config = { .dt = YSF_DT_VD_MODE2, .narrow = true, .silence = dmr_ambe_silence };
++	memset(&ysf_vfo_rx, 0, sizeof ysf_vfo_rx);
++	CHECK(ysf_engine_begin(&receiver, &fake_air1, &config, &hooks, NULL));
++	req(RREQ_PTT, 1);
++	run(1800);
++	ysf_engine_view_t heard;
++	ysf_engine_view(&receiver, &heard);
++	CHECK(ysf_vfo_rx.headers == 1 && ysf_vfo_rx.cm == YSF_CM_RADIO_ID && ysf_vfo_rx.voice > 50);
++	CHECK(!strcmp(ysf_vfo_rx.source, "XE1ABC") && strlen(ysf_vfo_rx.dest) == YSF_CALLSIGN_LEN);
++	CHECK(!memcmp(ysf_vfo_rx.dest, "*****", 5) && strlen(heard.rx.rem4) == 5 &&
++	      !strcmp(ysf_vfo_rx.dest + 5, heard.rx.rem4));
++	req(RREQ_PTT, 0);
++	run(500);
++	ysf_engine_end(&receiver);
++	CHECK(ui_svc_ysf_destination(YSF_CP_DEST_ALL));
++	run(100);
++
+ 	// The Quick selection applies the data type and its deviation together without retuning frequency.
+ 	uint32_t hz = sm.view.ch.rx_hz;
+ 	CHECK(ui_svc_ysf_dt(YSF_DT_VD_MODE1));
+@@ -13438,7 +13463,7 @@ static void test_ysf_quick(void)
+ 	CHECK(radio_ysf_in_force(&s) && s.rx_dgid == 7 && strcmp(s.dest, "CQ") == 0);
+ 
+ 	// Set again and saved: only the Quick fields land in the block, and the re-read channel has them
+-	CHECK(ui_svc_air_code(42) && ui_svc_ysf_destination("XE1XYZ"));
++	CHECK(ui_svc_air_code(42) && ui_svc_ysf_destination(YSF_CP_DEST_RADIO_ID));
+ 	run(50);
+ 	int w = cp_writes;
+ 	CHECK(ui_svc_save_channel());
+@@ -13446,11 +13471,12 @@ static void test_ysf_quick(void)
+ 	CHECK(cp_writes > w);
+ 	run(100);	// the radio core re-reads the channel (codeplug serial)
+ 	CHECK(!sm.view.temporary);
+-	CHECK(radio_ysf_in_force(&s) && s.rx_dgid == 42 && s.tx_dgid == 42 && strcmp(s.dest, "XE1XYZ") == 0);
++	CHECK(radio_ysf_in_force(&s) && s.rx_dgid == 42 && s.tx_dgid == 42 &&
++	      !strcmp(s.dest, YSF_CP_DEST_RADIO_ID));
+ 	// ... and the fields Quick didn't touch kept theirs
+ 	ysf_conv_cfg_t cc;
+ 	CHECK(ysf_conv_load(3, &chans[3], &cc) && cc.conv.dt == YSF_DT_VD_MODE2 && cc.conv.narrow);
+-	CHECK(strcmp(cc.id.src, "XE1ABC") == 0);
++	CHECK(!strcmp(cc.id.src, "XE1ABC") && !strcmp(cc.conv.dest, YSF_CP_DEST_RADIO_ID));
+ 	kv_t3_clear();
+ 	cp_radio_name = "";
+ }
+diff --git a/tests/host/ysfEngineTest.c b/tests/host/ysfEngineTest.c
+index 020f4c3caf61ee870537687626ffc68d989e009f..d2069d12a70ee17d6f457f3a0e12cdcc34cc2fd1 100644
+--- a/tests/host/ysfEngineTest.c
++++ b/tests/host/ysfEngineTest.c
+@@ -647,6 +647,8 @@ static void testWiresX(void)
+ 
+ 	ysf_engine_cfg_t cfg = base_cfg(YSF_DT_VD_MODE2, false);
+ 	cfg.silence = NULL;  // A Data FR burst needs no speech frames.
++	cfg.cm = YSF_CM_RADIO_ID;
++	memcpy(cfg.dest, "*****A1B2C", YSF_CALLSIGN_LEN);
+ 	begin(0, &cfg, &hooks);
+ 	begin(1, &cfg, &hooks);
+ 	CHECK(ysf_engine_tx_prepare_data(&r[0].e, command), "prepare Data FR without a vocoder");
+@@ -671,7 +673,8 @@ static void testWiresX(void)
+ 		uint8_t first[20], second[20];
+ 		unsigned fi = i < 7 ? YSF_FI_HEADER : i < 9 ? YSF_FI_COMMUNICATION : YSF_FI_TERMINATOR;
+ 		CHECK(ysf_frame_decode(frame, &h, first, second, NULL) && h.fi == fi &&
+-		      h.dt == YSF_DT_DATA_FR && h.sc == 7 && h.ft == 1 && h.fn == (i < 7 ? 0 : i - 7),
++		      h.dt == YSF_DT_DATA_FR && h.cm == YSF_CM_GROUP && h.sc == 7 && h.ft == 1 &&
++		      h.fn == (i < 7 ? 0 : i - 7),
+ 		      "WIRES-X valid FICH and CRCs at frame %u", i);
+ 		if (i < 7)
+ 			CHECK(!memcmp(frame, burst, YSF_FRAME_BYTES), "identical acquisition header %u", i);
