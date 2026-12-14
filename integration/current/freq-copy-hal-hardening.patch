@@ -1,5 +1,5 @@
 diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
-index adb4c88..b8c0267 100644
+index adb4c88..8e16c03 100644
 --- a/boards/dm32/radio_dm32.c
 +++ b/boards/dm32/radio_dm32.c
 @@ -389,10 +389,26 @@ static void dmr_disarm(void)
@@ -29,7 +29,7 @@ index adb4c88..b8c0267 100644
  	__atomic_store_n(&monitor_rx_locked, on, __ATOMIC_RELEASE);
  	if (on) {
  		dmr_disarm();
-@@ -403,37 +419,49 @@ static bool monitor_rx_only(bool on)
+@@ -403,45 +419,72 @@ static bool monitor_rx_only(bool on)
  
  static bool frequency_copy(bool seek)
  {
@@ -41,6 +41,8 @@ index adb4c88..b8c0267 100644
 +	if (seek) {
 +		if (!monitor_tx_blocked() || mode != RADIO_MODE_FM || !have_rx || rf_unlocked || asleep)
 +			return false;
++		if (rf_b && rx_hz < FD6818_RFB_VHF_MAX_HZ)
++			return fd6818_freq_copy_begin_rfb_vhf(&fd, &freq_copy_snap, hal_millis());
 +		return fd6818_freq_copy_begin(&fd, &freq_copy_snap);
 +	}
 +	if (!asleep)
@@ -60,9 +62,11 @@ index adb4c88..b8c0267 100644
  {
 -	uint16_t high = fd6818_read(&fd, 0x0D);
 -	if (high & 0x8000u)
-+	if (!freq_copy_snap.active || freq_copy_snap.tone_active)
++	if (!freq_copy_snap.active || freq_copy_snap.tone_active || freq_copy_snap.tone_pending)
  		return 0;
 -	return (((uint32_t)(high & 0x07FFu) << 16) | fd6818_read(&fd, 0x0E)) * 10u;
++	if (freq_copy_snap.rfb_vhf_active)
++		return fd6818_freq_copy_poll_rfb_vhf_hz(&fd, &freq_copy_snap, hal_millis());
 +	return fd6818_freq_copy_poll_hz(&fd);
  }
  
@@ -76,24 +80,51 @@ index adb4c88..b8c0267 100644
 -		fd6818_set_state(&fd, FD6818_STATE_RX);
 +		if (!monitor_tx_blocked() || mode != RADIO_MODE_FM || !have_rx || rf_unlocked || asleep)
 +			return (subtone_t){0};
-+		// Start broadband CTCSS+DCS detection; FD6818B (rf_b) needs the DCS 0x2E/0x2F pair for 0x69/0x6A.
-+		css_words(true);
-+		(void)fd6818_freq_copy_tone_begin(&fd, &freq_copy_snap, rf_b);
++		if (rf_b) {
++			(void)fd6818_freq_copy_tone_defer(&fd, &freq_copy_snap, hal_millis());
++		} else {
++			(void)fd6818_freq_copy_tone_begin(&fd, &freq_copy_snap, false);
++		}
++		return (subtone_t){0};
++	}
++	if (asleep || !monitor_tx_blocked() || mode != RADIO_MODE_FM || !have_rx || rf_unlocked)
++		return (subtone_t){0};
++	if (rf_b) {
++		uint32_t now_ms = hal_millis();
++		if (freq_copy_snap.tone_pending) {
++			if (!fd6818_freq_copy_tone_pending_due(&freq_copy_snap, now_ms))
++				return (subtone_t){0};
++			// Start broadband CTCSS+DCS detection; FD6818B (rf_b) needs the DCS 0x2E/0x2F pair for 0x69/0x6A.
++			css_words(true);
++			(void)fd6818_freq_copy_tone_arm_rfb(&fd, &freq_copy_snap, now_ms);
++			return (subtone_t){0};
++		}
++		if (!fd6818_freq_copy_tone_ready(&freq_copy_snap, now_ms))
++			return (subtone_t){0};
++	} else if (!freq_copy_snap.tone_active) {
  		return (subtone_t){0};
  	}
-+	if (!freq_copy_snap.tone_active || asleep || !monitor_tx_blocked() || mode != RADIO_MODE_FM || !have_rx || rf_unlocked)
-+		return (subtone_t){0};
  	uint16_t dcs_value;
  	fd6818_tone_t dcs = fd6818_scan_dcs(&fd, tones_dcs, TONES_DCS_COUNT, &dcs_value);
  	if (dcs != FD6818_TONE_NONE)
  		return (subtone_t){ dcs == FD6818_TONE_DCS ? TONE_DCS : TONE_DCS_INV, dcs_value };
 -	uint16_t code = fd6818_read(&fd, 0x68);
-+	uint16_t code = fd6818_read(&fd, FD6818_REG_CTCSS_SCAN);
- 	if (!(code & 0x8000u)) {
- 		int value = ((code & 0x1FFFu) * 125000u + 129055u) / 258111u;
- 		for (unsigned i = 0; i < TONES_CTCSS_COUNT; ++i) {
+-	if (!(code & 0x8000u)) {
+-		int value = ((code & 0x1FFFu) * 125000u + 129055u) / 258111u;
+-		for (unsigned i = 0; i < TONES_CTCSS_COUNT; ++i) {
+-			int diff = value - tones_ctcss[i];
+-			if (diff >= -8 && diff <= 8)
+-				return (subtone_t){ TONE_CTCSS, tones_ctcss[i] };
+-		}
+-	}
++	uint16_t ctcss = fd6818_freq_copy_scan_ctcss(&fd, &freq_copy_snap, tones_ctcss, TONES_CTCSS_COUNT, rf_b);
++	if (ctcss != 0u)
++		return (subtone_t){ TONE_CTCSS, ctcss };
+ #else
+ 	(void)start;
+ #endif
 diff --git a/drivers/rf/fd6818/fd6818.c b/drivers/rf/fd6818/fd6818.c
-index 8bce88a..b003709 100644
+index 8bce88a..5123ae8 100644
 --- a/drivers/rf/fd6818/fd6818.c
 +++ b/drivers/rf/fd6818/fd6818.c
 @@ -134,6 +134,8 @@ void fd6818_attach_variant(fd6818_t *dev, rfbus_t *bus, const fd6818_variant_t *
@@ -157,10 +188,30 @@ index 8bce88a..b003709 100644
  
  	// Keep all 24 capture bits. A 23-bit DCS word can occupy either window.
  	uint32_t captured = ((uint32_t)(high & 0xFFFu) << 12) | (low & 0xFFFu);
-@@ -470,6 +483,107 @@ fd6818_tone_t fd6818_scan_dcs(fd6818_t *dev, const uint16_t *codes, unsigned cou
+@@ -470,6 +483,318 @@ fd6818_tone_t fd6818_scan_dcs(fd6818_t *dev, const uint16_t *codes, unsigned cou
  	return type;
  }
  
++static void freq_copy_tone_reset(fd6818_freq_copy_snap_t *snap)
++{
++	snap->tone_pending = false;
++	snap->tone_rf_b = false;
++	snap->tone_ms = 0u;
++	snap->ctcss_count = 0u;
++	snap->ctcss_head = 0u;
++	snap->ctcss_prev_tone = 0u;
++	snap->ctcss_prev_fast = 0;
++}
++
++static void freq_copy_vhf_reset(fd6818_freq_copy_snap_t *snap)
++{
++	snap->rfb_vhf_active = false;
++	snap->rfb_vhf_saw_busy = false;
++	snap->rfb_vhf_arm_ms = 0u;
++	snap->rfb_vhf_init_word = 0u;
++	snap->rfb_vhf_prev_word = 0u;
++}
++
 +static void freq_copy_snapshot(fd6818_t *dev, fd6818_freq_copy_snap_t *snap)
 +{
 +	if (snap->active)
@@ -172,6 +223,8 @@ index 8bce88a..b003709 100644
 +	snap->active = true;
 +	snap->tone_active = false;
 +	snap->tone_r07_dirty = false;
++	freq_copy_vhf_reset(snap);
++	freq_copy_tone_reset(snap);
 +}
 +
 +static void freq_copy_restore_tone(fd6818_t *dev, fd6818_freq_copy_snap_t *snap)
@@ -190,6 +243,14 @@ index 8bce88a..b003709 100644
 +	snap->tone_active = false;
 +}
 +
++static void rfb_vhf_arm(fd6818_t *dev, fd6818_freq_copy_snap_t *snap, uint32_t now_ms)
++{
++	fd6818_write(dev, FD6818_REG_FREQ_SCAN_CTRL, FD6818_RFB_VHF_R32_IDLE);
++	fd6818_write(dev, FD6818_REG_FREQ_SCAN_CTRL, FD6818_RFB_VHF_R32_ARM);
++	snap->rfb_vhf_saw_busy = (fd6818_read(dev, FD6818_REG_FREQ_SCAN_HI) & FD6818_FREQ_SCAN_BUSY) != 0u;
++	snap->rfb_vhf_arm_ms = now_ms;
++}
++
 +bool fd6818_freq_copy_begin(fd6818_t *dev, fd6818_freq_copy_snap_t *snap)
 +{
 +	if (!dev || !dev->bus || !snap)
@@ -197,7 +258,26 @@ index 8bce88a..b003709 100644
 +	freq_copy_snapshot(dev, snap);
 +	if (snap->tone_active)
 +		freq_copy_restore_tone(dev, snap);
++	freq_copy_tone_reset(snap);
++	freq_copy_vhf_reset(snap);
 +	fd6818_write(dev, FD6818_REG_FREQ_SCAN_CTRL, (uint16_t)(snap->r32 | FD6818_FREQ_SCAN_EN));
++	return true;
++}
++
++bool fd6818_freq_copy_begin_rfb_vhf(fd6818_t *dev, fd6818_freq_copy_snap_t *snap, uint32_t now_ms)
++{
++	if (!dev || !dev->bus || !snap)
++		return false;
++	freq_copy_snapshot(dev, snap);
++	if (snap->tone_active)
++		freq_copy_restore_tone(dev, snap);
++	freq_copy_tone_reset(snap);
++	uint16_t init_hi = fd6818_read(dev, FD6818_REG_FREQ_SCAN_HI);
++	uint16_t init_lo = fd6818_read(dev, FD6818_REG_FREQ_SCAN_LO);
++	snap->rfb_vhf_init_word = ((uint32_t)(init_hi & FD6818_FREQ_SCAN_HI_MASK) << 16) | init_lo;
++	snap->rfb_vhf_prev_word = 0u;
++	snap->rfb_vhf_active = true;
++	rfb_vhf_arm(dev, snap, now_ms);
 +	return true;
 +}
 +
@@ -219,11 +299,50 @@ index 8bce88a..b003709 100644
 +	return f10 * 10u;
 +}
 +
++uint32_t fd6818_freq_copy_poll_rfb_vhf_hz(fd6818_t *dev, fd6818_freq_copy_snap_t *snap, uint32_t now_ms)
++{
++	if (!dev || !dev->bus || !snap || !snap->active || !snap->rfb_vhf_active ||
++	    snap->tone_active || snap->tone_pending)
++		return 0;
++	uint16_t hi1 = fd6818_read(dev, FD6818_REG_FREQ_SCAN_HI);
++	if (hi1 & FD6818_FREQ_SCAN_BUSY) {
++		snap->rfb_vhf_saw_busy = true;
++		return 0;
++	}
++	if ((uint32_t)(now_ms - snap->rfb_vhf_arm_ms) < FD6818_RFB_VHF_SETTLE_MS)
++		return 0;
++	uint16_t lo1 = fd6818_read(dev, FD6818_REG_FREQ_SCAN_LO);
++	uint16_t hi2 = fd6818_read(dev, FD6818_REG_FREQ_SCAN_HI);
++	if (hi2 & FD6818_FREQ_SCAN_BUSY) {
++		snap->rfb_vhf_saw_busy = true;
++		return 0;
++	}
++	if (((hi2 ^ hi1) & FD6818_FREQ_SCAN_HI_MASK) != 0u)
++		return 0;
++	uint16_t lo2 = fd6818_read(dev, FD6818_REG_FREQ_SCAN_LO);
++	if (lo2 != lo1)
++		return 0;
++	uint32_t w = ((uint32_t)(hi1 & FD6818_FREQ_SCAN_HI_MASK) << 16) | lo1;
++	if (w == 0u)
++		return 0;
++	if (!snap->rfb_vhf_saw_busy && w == snap->rfb_vhf_init_word)
++		return 0;
++	uint32_t diff = w >= snap->rfb_vhf_prev_word ? w - snap->rfb_vhf_prev_word : snap->rfb_vhf_prev_word - w;
++	if (snap->rfb_vhf_prev_word == 0u || diff >= FD6818_RFB_VHF_MATCH_10HZ) {
++		snap->rfb_vhf_prev_word = w;
++		snap->rfb_vhf_init_word = w;
++		rfb_vhf_arm(dev, snap, now_ms);
++		return 0;
++	}
++	return w * 10u + FD6818_RFB_VHF_OFFSET_HZ;
++}
++
 +bool fd6818_freq_copy_tone_begin(fd6818_t *dev, fd6818_freq_copy_snap_t *snap, bool rf_b)
 +{
 +	if (!dev || !dev->bus || !snap)
 +		return false;
 +	freq_copy_snapshot(dev, snap);
++	freq_copy_vhf_reset(snap);
 +	fd6818_write(dev, FD6818_REG_FREQ_SCAN_CTRL, (uint16_t)(snap->r32 & ~FD6818_FREQ_SCAN_EN));
 +	bool was_rx = dev->state == FD6818_STATE_RX;
 +	if (was_rx)
@@ -242,7 +361,124 @@ index 8bce88a..b003709 100644
 +	if (was_rx)
 +		fd6818_set_state(dev, FD6818_STATE_RX);
 +	snap->tone_active = true;
++	snap->tone_pending = false;
++	snap->tone_rf_b = rf_b;
 +	return true;
++}
++
++bool fd6818_freq_copy_tone_defer(fd6818_t *dev, fd6818_freq_copy_snap_t *snap, uint32_t now_ms)
++{
++	if (!dev || !dev->bus || !snap)
++		return false;
++	freq_copy_snapshot(dev, snap);
++	freq_copy_vhf_reset(snap);
++	fd6818_write(dev, FD6818_REG_FREQ_SCAN_CTRL, (uint16_t)(snap->r32 & ~FD6818_FREQ_SCAN_EN));
++	if (snap->tone_active)
++		freq_copy_restore_tone(dev, snap);
++	freq_copy_tone_reset(snap);
++	snap->tone_pending = true;
++	snap->tone_rf_b = true;
++	snap->tone_ms = now_ms;
++	return true;
++}
++
++bool fd6818_freq_copy_tone_pending_due(const fd6818_freq_copy_snap_t *snap, uint32_t now_ms)
++{
++	return snap && snap->tone_pending && (uint32_t)(now_ms - snap->tone_ms) >= FD6818_RFB_TONE_PRE_ARM_MS;
++}
++
++bool fd6818_freq_copy_tone_arm_rfb(fd6818_t *dev, fd6818_freq_copy_snap_t *snap, uint32_t now_ms)
++{
++	if (!fd6818_freq_copy_tone_begin(dev, snap, true))
++		return false;
++	snap->tone_pending = false;
++	snap->tone_rf_b = true;
++	snap->tone_ms = now_ms;
++	snap->ctcss_count = 0u;
++	snap->ctcss_head = 0u;
++	snap->ctcss_prev_tone = 0u;
++	snap->ctcss_prev_fast = 0;
++	return true;
++}
++
++bool fd6818_freq_copy_tone_ready(const fd6818_freq_copy_snap_t *snap, uint32_t now_ms)
++{
++	if (!snap || !snap->tone_active || snap->tone_pending)
++		return false;
++	if (!snap->tone_rf_b)
++		return true;
++	return (uint32_t)(now_ms - snap->tone_ms) >= FD6818_RFB_TONE_WARMUP_MS;
++}
++
++static uint16_t match_ctcss_table(int value, const uint16_t *tones, unsigned count, int tol)
++{
++	for (unsigned i = 0; i < count; ++i) {
++		int diff = value - (int)tones[i];
++		if (diff >= -tol && diff <= tol)
++			return tones[i];
++	}
++	return 0u;
++}
++
++uint16_t fd6818_freq_copy_scan_ctcss(fd6818_t *dev, fd6818_freq_copy_snap_t *snap,
++				     const uint16_t *tones, unsigned count, bool rf_b)
++{
++	if (!dev || !dev->bus || !tones || !count)
++		return 0u;
++	uint16_t code = fd6818_read(dev, FD6818_REG_CTCSS_SCAN);
++	if (code & 0x8000u) {
++		if (snap) {
++			snap->ctcss_count = 0u;
++			snap->ctcss_head = 0u;
++			snap->ctcss_prev_tone = 0u;
++			snap->ctcss_prev_fast = 0;
++		}
++		return 0u;
++	}
++	uint32_t raw = code & 0x1FFFu;
++	if (!rf_b || !snap) {
++		int value = (int)((raw * 125000u + 129055u) / 258111u);
++		return match_ctcss_table(value, tones, count, FD6818_RFA_CTCSS_TOL_X10);
++	}
++	snap->ctcss_buf[snap->ctcss_head] = (uint16_t)raw;
++	snap->ctcss_head = (uint8_t)((snap->ctcss_head + 1u) % FD6818_RFB_CTCSS_SAMPLES);
++	if (snap->ctcss_count < FD6818_RFB_CTCSS_SAMPLES)
++		snap->ctcss_count++;
++	if (snap->ctcss_count < FD6818_RFB_CTCSS_SAMPLES)
++		return 0u;
++
++	int val_fast = (int)((raw * 125000u) / 258111u);
++	uint16_t sorted[FD6818_RFB_CTCSS_SAMPLES];
++	for (uint8_t i = 0; i < FD6818_RFB_CTCSS_SAMPLES; ++i)
++		sorted[i] = snap->ctcss_buf[i];
++	for (uint8_t i = 1; i < FD6818_RFB_CTCSS_SAMPLES; ++i) {
++		uint16_t v = sorted[i];
++		uint8_t j = i;
++		while (j > 0 && sorted[j - 1] > v) {
++			sorted[j] = sorted[j - 1];
++			--j;
++		}
++		sorted[j] = v;
++	}
++	uint32_t med = sorted[FD6818_RFB_CTCSS_SAMPLES / 2u];
++	uint16_t tone = match_ctcss_table(val_fast, tones, count, FD6818_RFB_CTCSS_TOL_X10);
++	if (tone == 0u) {
++		int val_cal = (int)((med * 125000u + 129460u) / 258920u);
++		tone = match_ctcss_table(val_cal, tones, count, FD6818_RFB_CTCSS_TOL_X10);
++	}
++	if (tone == 0u) {
++		snap->ctcss_prev_tone = 0u;
++		snap->ctcss_prev_fast = 0;
++		return 0u;
++	}
++	int fast_diff = val_fast - (int)snap->ctcss_prev_fast;
++	if (fast_diff < 0)
++		fast_diff = -fast_diff;
++	if (snap->ctcss_prev_tone == tone && fast_diff <= FD6818_RFB_CTCSS_FAST_DIFF_X10)
++		return tone;
++	snap->ctcss_prev_tone = tone;
++	snap->ctcss_prev_fast = (int16_t)val_fast;
++	return 0u;
 +}
 +
 +void fd6818_freq_copy_end(fd6818_t *dev, fd6818_freq_copy_snap_t *snap)
@@ -255,7 +491,13 @@ index 8bce88a..b003709 100644
 +			freq_copy_restore_tone(dev, snap);
 +		snap->active = false;
 +		snap->tone_r07_dirty = false;
++		freq_copy_vhf_reset(snap);
++		freq_copy_tone_reset(snap);
 +		return;
++	}
++	if (snap) {
++		freq_copy_vhf_reset(snap);
++		freq_copy_tone_reset(snap);
 +	}
 +	uint16_t control = fd6818_read(dev, FD6818_REG_FREQ_SCAN_CTRL);
 +	if (control & FD6818_FREQ_SCAN_EN)
@@ -266,7 +508,7 @@ index 8bce88a..b003709 100644
  static bool last_in(const regval_t *t, uint16_t n, uint8_t reg, uint16_t *val)
  {
 diff --git a/drivers/rf/fd6818/fd6818.h b/drivers/rf/fd6818/fd6818.h
-index 659d1d3..9bfdbdb 100644
+index 659d1d3..7b66bed 100644
 --- a/drivers/rf/fd6818/fd6818.h
 +++ b/drivers/rf/fd6818/fd6818.h
 @@ -78,6 +78,7 @@ typedef struct {
@@ -290,7 +532,7 @@ index 659d1d3..9bfdbdb 100644
  #define FD6818_REG_GAIN		0x13	// receiver gain: FM and DMR the variant's word; in AM the gain loop's table (fd6818_am_status)
  #define FD6818_REG_POWER	0x37	// block enables: 0x1F0F receive, 0x1D11 / 0x1D00 receiver asleep (FM / DMR)
  #define FD6818_REG_FREQ_LO	0x38	// 10 Hz units, low 16 bits
-@@ -110,8 +114,15 @@ typedef struct {
+@@ -110,8 +114,29 @@ typedef struct {
  #define FD6818_REG_SUBAUDIO_STATUS	0x60	// b11:10 inverted/normal DCS, b1 CTCSS1
  #define FD6818_REG_NOISE	0x65
  #define FD6818_REG_RSSI		0x67
@@ -303,10 +545,24 @@ index 659d1d3..9bfdbdb 100644
 +#define FD6818_SUBAUDIO_SCAN_A		0x0300u	// rf A: broadband CTCSS/DCS scan (upstream proven)
 +#define FD6818_SUBAUDIO_SCAN_B		0x8300u	// rf B (FD6818B 01.050): b15 sub-audio block on + b9:8 broadband scan
 +
++// FD6818B (rf B) VHF hardware counter and broadband CTCSS timing/calibration constants.
++#define FD6818_RFB_VHF_MAX_HZ		200000000u
++#define FD6818_RFB_VHF_R32_IDLE		0x0244u
++#define FD6818_RFB_VHF_R32_ARM		0x0245u
++#define FD6818_RFB_VHF_SETTLE_MS	200u
++#define FD6818_RFB_VHF_MATCH_10HZ	500u	// < 5 kHz agreement between two RF-B VHF cycles
++#define FD6818_RFB_VHF_OFFSET_HZ	620u	// empirical RF-B VHF counter offset (+620 Hz)
++#define FD6818_RFB_TONE_PRE_ARM_MS	100u
++#define FD6818_RFB_TONE_WARMUP_MS	500u
++#define FD6818_RFB_CTCSS_SAMPLES	5u
++#define FD6818_RFB_CTCSS_TOL_X10	6
++#define FD6818_RFB_CTCSS_FAST_DIFF_X10	49
++#define FD6818_RFA_CTCSS_TOL_X10	8
++
  // 0x30 states: always through idle between RX and TX (8.3). RX and TX are requests to fd6818_set_state: the variant's
  // sequence ends in these words but may write more before them. dev->state holds the last word written
  #define FD6818_STATE_IDLE	0x0000u
-@@ -223,6 +234,23 @@ bool fd6818_rx_tone_ok(fd6818_t *dev, fd6818_tone_t type);
+@@ -223,6 +248,44 @@ bool fd6818_rx_tone_ok(fd6818_t *dev, fd6818_tone_t type);
  
  // Read the broadband DCS scan result. Check full Golay words against the caller's allowed codes.
  fd6818_tone_t fd6818_scan_dcs(fd6818_t *dev, const uint16_t *codes, unsigned count, uint16_t *value);
@@ -320,18 +576,39 @@ index 659d1d3..9bfdbdb 100644
 +	bool active;
 +	bool tone_active;
 +	bool tone_r07_dirty;
++	bool rfb_vhf_active;
++	bool rfb_vhf_saw_busy;
++	uint32_t rfb_vhf_arm_ms;
++	uint32_t rfb_vhf_init_word;
++	uint32_t rfb_vhf_prev_word;
++	bool tone_pending;
++	bool tone_rf_b;
++	uint32_t tone_ms;
++	uint16_t ctcss_buf[FD6818_RFB_CTCSS_SAMPLES];
++	uint8_t ctcss_count;
++	uint8_t ctcss_head;
++	uint16_t ctcss_prev_tone;
++	int16_t ctcss_prev_fast;
 +} fd6818_freq_copy_snap_t;
 +
 +// Non-blocking hardware frequency search + broadband sub-audio scan with guaranteed snapshot/restore.
 +bool fd6818_freq_copy_begin(fd6818_t *dev, fd6818_freq_copy_snap_t *snap);
++bool fd6818_freq_copy_begin_rfb_vhf(fd6818_t *dev, fd6818_freq_copy_snap_t *snap, uint32_t now_ms);
 +uint32_t fd6818_freq_copy_poll_hz(fd6818_t *dev);
++uint32_t fd6818_freq_copy_poll_rfb_vhf_hz(fd6818_t *dev, fd6818_freq_copy_snap_t *snap, uint32_t now_ms);
 +bool fd6818_freq_copy_tone_begin(fd6818_t *dev, fd6818_freq_copy_snap_t *snap, bool rf_b);
++bool fd6818_freq_copy_tone_defer(fd6818_t *dev, fd6818_freq_copy_snap_t *snap, uint32_t now_ms);
++bool fd6818_freq_copy_tone_pending_due(const fd6818_freq_copy_snap_t *snap, uint32_t now_ms);
++bool fd6818_freq_copy_tone_arm_rfb(fd6818_t *dev, fd6818_freq_copy_snap_t *snap, uint32_t now_ms);
++bool fd6818_freq_copy_tone_ready(const fd6818_freq_copy_snap_t *snap, uint32_t now_ms);
++uint16_t fd6818_freq_copy_scan_ctcss(fd6818_t *dev, fd6818_freq_copy_snap_t *snap,
++				     const uint16_t *tones, unsigned count, bool rf_b);
 +void fd6818_freq_copy_end(fd6818_t *dev, fd6818_freq_copy_snap_t *snap);
  #if CONFIG_AM_RX
  // The air band AM set-up (true) or back to FM (false), the radio's own sequence (hardware-dm32.md 8.7). On: 0x47 to
  // the AM output, the variant's AM 0x48 if it has one, 0x13 to full gain, 0x4A to its AM word and the gain loop reset.
 diff --git a/tests/host/fd6818Test.c b/tests/host/fd6818Test.c
-index 85d5bd2..f1db00c 100644
+index 85d5bd2..f8f79ee 100644
 --- a/tests/host/fd6818Test.c
 +++ b/tests/host/fd6818Test.c
 @@ -33,8 +33,13 @@ static struct {
@@ -382,7 +659,7 @@ index 85d5bd2..f1db00c 100644
  			if ((chip.shift & 0x7Fu) == FD6818_REG_CSS_STATUS && chip.css) {
  				chip.out = chip.css();
  			}
-@@ -956,11 +975,113 @@ static void test_scan_dcs(void)
+@@ -956,11 +975,276 @@ static void test_scan_dcs(void)
  	chip.scan_changes = true;
  	CHECK(fd6818_scan_dcs(&dev, tones_dcs, TONES_DCS_COUNT, &value) == FD6818_TONE_NONE);
  	chip.scan_changes = false;
@@ -487,16 +764,179 @@ index 85d5bd2..f1db00c 100644
 +	CHECK(chip.protocol_errors == 0);
 +}
 +
++static void test_freq_copy_rfb_vhf(void)
++{
++	fd6818_t dev;
++	fd6818_freq_copy_snap_t snap = { 0 };
++	reset_chip();
++	fd6818_attach_variant(&dev, bus(), &fd6818_variant_b_dmr6943);
++	fd6818_init(&dev);
++	fd6818_set_mode(&dev, FD6818_MODE_FM);
++	fd6818_set_freq(&dev, 145000000u);
++	fd6818_set_state(&dev, FD6818_STATE_RX);
++	chip.n = 0;
++
++	const uint16_t orig_r32 = 0x01C0u; // distinct from 0x0244 to verify original r32 is preserved across re-arms
++	chip.regs[FD6818_REG_FREQ_SCAN_CTRL] = orig_r32;
++	// Stale pre-arm counter word in 0x0D/0x0E (e.g. 144.00000 MHz).
++	const uint32_t stale = 14400000u;
++	chip.regs[FD6818_REG_FREQ_SCAN_HI] = (uint16_t)(stale >> 16);
++	chip.regs[FD6818_REG_FREQ_SCAN_LO] = (uint16_t)(stale & 0xFFFFu);
++
++	CHECK(fd6818_freq_copy_begin_rfb_vhf(&dev, &snap, 1000u));
++	CHECK(snap.active && snap.rfb_vhf_active && snap.r32 == orig_r32);
++	// Explicit rising edge 0x0244 -> 0x0245 must be written to 0x32.
++	CHECK(chip.n >= 2 &&
++	      chip.log[0].reg == FD6818_REG_FREQ_SCAN_CTRL && chip.log[0].val == FD6818_RFB_VHF_R32_IDLE &&
++	      chip.log[1].reg == FD6818_REG_FREQ_SCAN_CTRL && chip.log[1].val == FD6818_RFB_VHF_R32_ARM);
++
++	// Before 200 ms settle, poll must return 0.
++	CHECK(fd6818_freq_copy_poll_rfb_vhf_hz(&dev, &snap, 1199u) == 0u);
++	// At >= 200 ms with same stale word and !saw_busy, stale-latch guard must reject.
++	CHECK(fd6818_freq_copy_poll_rfb_vhf_hz(&dev, &snap, 1200u) == 0u);
++
++	// New reading (146.51938 MHz = 14651938 * 10; +620 Hz -> 146.52000 MHz).
++	// Cycle 1 stores prev_word, re-arms 0x0244 -> 0x0245, and returns 0.
++	const uint32_t w1 = 14651938u;
++	chip.regs[FD6818_REG_FREQ_SCAN_HI] = (uint16_t)(w1 >> 16);
++	chip.regs[FD6818_REG_FREQ_SCAN_LO] = (uint16_t)(w1 & 0xFFFFu);
++	chip.n = 0;
++	CHECK(fd6818_freq_copy_poll_rfb_vhf_hz(&dev, &snap, 1250u) == 0u);
++	CHECK(snap.rfb_vhf_prev_word == w1 && snap.r32 == orig_r32);
++	CHECK(chip.n >= 2 &&
++	      chip.log[0].reg == FD6818_REG_FREQ_SCAN_CTRL && chip.log[0].val == FD6818_RFB_VHF_R32_IDLE &&
++	      chip.log[1].reg == FD6818_REG_FREQ_SCAN_CTRL && chip.log[1].val == FD6818_RFB_VHF_R32_ARM);
++
++	// Wait < 200 ms after cycle-1 re-arm: must return 0; busy bit sets saw_busy.
++	chip.regs[FD6818_REG_FREQ_SCAN_HI] = (uint16_t)(FD6818_FREQ_SCAN_BUSY | (w1 >> 16));
++	CHECK(fd6818_freq_copy_poll_rfb_vhf_hz(&dev, &snap, 1300u) == 0u);
++	CHECK(snap.rfb_vhf_saw_busy);
++	chip.regs[FD6818_REG_FREQ_SCAN_HI] = (uint16_t)(w1 >> 16);
++	CHECK(fd6818_freq_copy_poll_rfb_vhf_hz(&dev, &snap, 1449u) == 0u);
++
++	// Cycle 2 mismatch (>= 5 kHz = 500 units away) must re-arm and return 0.
++	const uint32_t w_far = w1 + 500u;
++	chip.regs[FD6818_REG_FREQ_SCAN_HI] = (uint16_t)(w_far >> 16);
++	chip.regs[FD6818_REG_FREQ_SCAN_LO] = (uint16_t)(w_far & 0xFFFFu);
++	CHECK(fd6818_freq_copy_poll_rfb_vhf_hz(&dev, &snap, 1450u) == 0u);
++	CHECK(snap.rfb_vhf_prev_word == w_far);
++
++	// Torn low-word read must be rejected even after >= 200 ms.
++	const uint32_t w_match = w_far - 10u; // 100 Hz delta (< 5 kHz)
++	chip.regs[FD6818_REG_FREQ_SCAN_HI] = (uint16_t)(w_match >> 16);
++	chip.regs[FD6818_REG_FREQ_SCAN_LO] = (uint16_t)(w_match & 0xFFFFu);
++	chip.freq_lo_changes = true;
++	CHECK(fd6818_freq_copy_poll_rfb_vhf_hz(&dev, &snap, 1650u) == 0u);
++	chip.freq_lo_changes = false;
++
++	// Matching 2nd cycle (< 5 kHz) returns w * 10 + 620 Hz!
++	chip.regs[FD6818_REG_FREQ_SCAN_HI] = (uint16_t)(w1 >> 16);
++	chip.regs[FD6818_REG_FREQ_SCAN_LO] = (uint16_t)(w1 & 0xFFFFu);
++	snap.rfb_vhf_prev_word = w1;
++	snap.rfb_vhf_saw_busy = true;
++	CHECK(fd6818_freq_copy_poll_rfb_vhf_hz(&dev, &snap, 1650u) == w1 * 10u + 620u);
++	CHECK(w1 * 10u + 620u == 146520000u);
++
++	// End must restore ORIGINAL saved r32 (0x01C0), NOT 0x0244.
++	fd6818_freq_copy_end(&dev, &snap);
++	CHECK(!snap.active && !snap.rfb_vhf_active);
++	CHECK(chip.regs[FD6818_REG_FREQ_SCAN_CTRL] == orig_r32);
++	CHECK(chip.protocol_errors == 0);
++}
++
++static void test_freq_copy_rfb_ctcss(void)
++{
++	fd6818_t dev;
++	fd6818_freq_copy_snap_t snap = { 0 };
++	reset_chip();
++	fd6818_attach_variant(&dev, bus(), &fd6818_variant_b_dmr6943);
++	fd6818_init(&dev);
++	fd6818_set_mode(&dev, FD6818_MODE_FM);
++	fd6818_set_freq(&dev, 462562500u);
++	fd6818_set_rx_tone(&dev, FD6818_TONE_CTCSS, 670);
++	fd6818_set_state(&dev, FD6818_STATE_RX);
++	chip.n = 0;
++
++	const uint16_t orig_r51 = chip.regs[FD6818_REG_SUBAUDIO];
++	const uint16_t orig_r07_primary = chip.r07_primary;
++	const uint16_t orig_r07_alt = chip.r07_alt;
++
++	// Stage 1: defer arms after 100 ms (does not touch 0x07/0x51 before 100 ms).
++	CHECK(fd6818_freq_copy_tone_defer(&dev, &snap, 5000u));
++	CHECK(snap.active && snap.tone_pending && !snap.tone_active);
++	CHECK(!fd6818_freq_copy_tone_pending_due(&snap, 5099u));
++	CHECK(fd6818_freq_copy_tone_pending_due(&snap, 5100u));
++	CHECK(chip.regs[FD6818_REG_SUBAUDIO] == orig_r51);
++
++	// Stage 2: arm writes 0x07=0x0AD7/0x2AD7 and 0x51=0x8300, then requires 500 ms warmup.
++	CHECK(fd6818_freq_copy_tone_arm_rfb(&dev, &snap, 5100u));
++	CHECK(snap.tone_active && !snap.tone_pending);
++	CHECK(chip.regs[FD6818_REG_SUBAUDIO] == FD6818_SUBAUDIO_SCAN_B);
++	CHECK(chip.r07_primary == 0x0AD7u && chip.r07_alt == 0x2AD7u);
++	CHECK(!fd6818_freq_copy_tone_ready(&snap, 5599u));
++	CHECK(fd6818_freq_copy_tone_ready(&snap, 5600u));
++
++	// RF-B calibrated 250.3 Hz tone: raw = 5185 -> val_fast = 2511 (+0.8 Hz, misses +/-0.6 Hz),
++	// calibrated median (5185 * 125000 + 129460) / 258920 = 2503 (exact match!).
++	// Requires 5 samples buffered + 2 consecutive matching polls.
++	chip.regs[FD6818_REG_CTCSS_SCAN] = 5185u;
++	for (unsigned i = 0; i < 4; ++i)
++		CHECK(fd6818_freq_copy_scan_ctcss(&dev, &snap, tones_ctcss, TONES_CTCSS_COUNT, true) == 0u);
++	// Poll 5: 5 samples ready, first match stored in ctcss_prev_tone -> still returns 0.
++	CHECK(fd6818_freq_copy_scan_ctcss(&dev, &snap, tones_ctcss, TONES_CTCSS_COUNT, true) == 0u);
++	CHECK(snap.ctcss_prev_tone == 2503u);
++	// Poll 6: second consecutive match with |val_fast - prev| <= 49 -> confirms 250.3 Hz!
++	CHECK(fd6818_freq_copy_scan_ctcss(&dev, &snap, tones_ctcss, TONES_CTCSS_COUNT, true) == 2503u);
++
++	// Busy bit (0x8000) clears ring and prev_tone cleanly.
++	chip.regs[FD6818_REG_CTCSS_SCAN] = 0x8000u | 5185u;
++	CHECK(fd6818_freq_copy_scan_ctcss(&dev, &snap, tones_ctcss, TONES_CTCSS_COUNT, true) == 0u);
++	CHECK(snap.ctcss_count == 0u && snap.ctcss_prev_tone == 0u);
++
++	// 5-sample median absorbs 1 spike; a sudden >4.9 Hz jump in val_fast blocks premature confirmation.
++	const uint16_t noisy[] = { 5185u, 5185u, 2000u, 5185u, 5185u };
++	for (unsigned i = 0; i < 4; ++i) {
++		chip.regs[FD6818_REG_CTCSS_SCAN] = noisy[i];
++		CHECK(fd6818_freq_copy_scan_ctcss(&dev, &snap, tones_ctcss, TONES_CTCSS_COUNT, true) == 0u);
++	}
++	chip.regs[FD6818_REG_CTCSS_SCAN] = noisy[4];
++	CHECK(fd6818_freq_copy_scan_ctcss(&dev, &snap, tones_ctcss, TONES_CTCSS_COUNT, true) == 0u);
++	CHECK(snap.ctcss_prev_tone == 2503u);
++	// Spike raw=5300 (~+55.7 in val_fast > 49): median still 5185 (2503), but fast_diff > 49 must NOT confirm yet.
++	chip.regs[FD6818_REG_CTCSS_SCAN] = 5300u;
++	CHECK(fd6818_freq_copy_scan_ctcss(&dev, &snap, tones_ctcss, TONES_CTCSS_COUNT, true) == 0u);
++	// Next clean sample confirms once fast_diff settles.
++	chip.regs[FD6818_REG_CTCSS_SCAN] = 5185u;
++	CHECK(fd6818_freq_copy_scan_ctcss(&dev, &snap, tones_ctcss, TONES_CTCSS_COUNT, true) == 0u);
++	CHECK(fd6818_freq_copy_scan_ctcss(&dev, &snap, tones_ctcss, TONES_CTCSS_COUNT, true) == 2503u);
++
++	// End restores 0x07 and 0x51 cleanly.
++	fd6818_freq_copy_end(&dev, &snap);
++	CHECK(!snap.active && !snap.tone_active && !snap.tone_pending);
++	CHECK(chip.regs[FD6818_REG_SUBAUDIO] == orig_r51);
++	CHECK(chip.r07_primary == orig_r07_primary && chip.r07_alt == orig_r07_alt);
++
++	// RF-A remains immediate with standard 258111 divisor and +/-0.8 Hz tolerance.
++	CHECK(fd6818_freq_copy_tone_begin(&dev, &snap, false));
++	CHECK(fd6818_freq_copy_tone_ready(&snap, 5600u));
++	chip.regs[FD6818_REG_CTCSS_SCAN] = 1383u; // (1383 * 125000 + 129055) / 258111 = 670 (67.0 Hz)
++	CHECK(fd6818_freq_copy_scan_ctcss(&dev, &snap, tones_ctcss, TONES_CTCSS_COUNT, false) == 670u);
++	fd6818_freq_copy_end(&dev, &snap);
++	CHECK(chip.protocol_errors == 0);
++}
++
 +static void test_freq_copy_hal(void)
 +{
 +	check_freq_copy_variant(&fd6818_variant_default, false);
 +	check_freq_copy_variant(&fd6818_variant_b_dmr6943, true);
++	test_freq_copy_rfb_vhf();
++	test_freq_copy_rfb_ctcss();
 +}
 +
  static void check_weak_rx(const fd6818_variant_t *v, uint16_t normal, uint16_t raised)
  {
  	fd6818_t dev;
-@@ -1035,6 +1156,7 @@ int main(void)
+@@ -1035,6 +1319,7 @@ int main(void)
  	check_weak_rx(&fd6818_variant_default, 0x037E, 0x03BF);
  	check_weak_rx(&fd6818_variant_b_dmr6943, 0x03DF, 0x03FF);
  	test_scan_dcs();

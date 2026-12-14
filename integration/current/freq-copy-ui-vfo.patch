@@ -22,7 +22,7 @@ index 235f89b..2574aaf 100644
  	uint16_t system_id, site, missing;
  	uint8_t dmr_control;	// CRC-verified control block or Tier III control-channel signalling
 diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
-index 909e464..a16cce4 100644
+index 909e464..5713b18 100644
 --- a/core/radio/radio_sm.c
 +++ b/core/radio/radio_sm.c
 @@ -10400,9 +10400,14 @@ static void monitor_view_update(radio_sm_t *sm)
@@ -138,8 +138,7 @@ index 909e464..a16cce4 100644
  	sm->monitor_clock = now_ms;
  	uint32_t age = now_ms - scan->since;
  	if (scan->state == MC_SETTLE) {
--		if (age < 200u)
-+		if (age < 50u)
+ 		if (age < 200u)
  			return;
 -		uint32_t hz = board.radio->frequency_copy_hz();
 -		bool matching_band = scan->cfg.lo < 300000000u ? hz >= 136000000u && hz <= 174000000u :
@@ -193,20 +192,18 @@ index 909e464..a16cce4 100644
 +			monitor_view_update(sm);
 +		return;
 +	}
-+	if (age < 50u)
++	if (age < 250u)
 +		return;
  	if (scan->peak < scan->cfg.threshold) {
--		if (age >= 1000u)
-+		if (age >= 600u)
+ 		if (age >= 1000u)
  			monitor_command(sm, RADIO_MONITOR_SKIP, now_ms);
  		return;
  	}
--	subtone_t tone = board.radio->frequency_copy_tone(false);
+ 	subtone_t tone = board.radio->frequency_copy_tone(false);
 -	if (tone.type == TONE_NONE && age < 1000u)
-+	subtone_t tone = age >= 150u ? board.radio->frequency_copy_tone(false) : (subtone_t){0};
 +	// Hold immediately once a tone decodes, once the carrier drops after confirmation,
-+	// or once the 1000 ms tone-search window finishes.
-+	if (tone.type == TONE_NONE && present && age < 1000u)
++	// or once the 1500 ms tone-search window finishes.
++	if (tone.type == TONE_NONE && present && age < 1500u)
  		return;
  	sm->view.monitor_scan.copied_tone = tone;
 +	if (tone.type != TONE_NONE)
@@ -507,7 +504,7 @@ index b851643..b75a06c 100644
  }
  
 diff --git a/tests/host/Makefile b/tests/host/Makefile
-index 4b7fe7c..f11d830 100644
+index eafd636..085d54a 100644
 --- a/tests/host/Makefile
 +++ b/tests/host/Makefile
 @@ -369,7 +369,7 @@ T3RADIO := $(CORE)/radio/radio_trunk.c $(CORE)/radio/radio_trunk_cp.c $(CORE)/co
@@ -520,7 +517,7 @@ index 4b7fe7c..f11d830 100644
             $(CORE)/codeplug/zone_settle.c \
             $(CORE)/radio/radio_sfr.c $(CORE)/radio/radio_cwid.c $(CORE)/radio/tx_limit.c $(T3RADIO)
 diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
-index 3d84cc3..6076baa 100644
+index 3d84cc3..0d7b324 100644
 --- a/tests/host/radioCoreTest.c
 +++ b/tests/host/radioCoreTest.c
 @@ -79,6 +79,7 @@ static struct {
@@ -564,11 +561,11 @@ index 3d84cc3..6076baa 100644
  	copy_result_hz = captured;
  	hw.st.rssi_dbm = -62;
 -	run(300);
-+	run(350);
++	run(500);
  	CHECK(hw.rx_hz == captured && sm.view.monitor_scan.state == MC_VERIFY && copy_tones_on && !copy_searching);
  	req(RREQ_PTT, 1);
  	req(RREQ_PTT, 0);
-@@ -14466,12 +14472,147 @@ static void test_frequency_copy(void)
+@@ -14466,12 +14472,164 @@ static void test_frequency_copy(void)
  	CHECK(scan_hw_rx_only && !hw.tx_calls && !sim.tx_begins);
  	CHECK(sm.view.monitor_scan.state == MC_HELD && sm.view.monitor_scan.hz == captured && hw.audio);
  	CHECK(sm.view.monitor_scan.copied_tone.type == TONE_CTCSS && sm.view.monitor_scan.copied_tone.value == 885);
@@ -599,7 +596,7 @@ index 3d84cc3..6076baa 100644
 +			req(RREQ_MONITOR_SCAN, RADIO_MONITOR_RESUME);
 +		copy_result_hz = empirical[i].raw_hz;
 +		copy_result_tone = empirical[i].tone;
-+		run(empirical[i].tone.type == TONE_NONE ? 1600 : 750);
++		run(empirical[i].tone.type == TONE_NONE ? 2100 : 900);
 +		CHECK(sm.view.monitor_scan.state == MC_HELD);
 +		CHECK(sm.view.monitor_scan.hz == empirical[i].snapped_hz);
 +		CHECK(sm.view.monitor_scan.copy_delta_hz == empirical[i].delta_hz);
@@ -617,7 +614,7 @@ index 3d84cc3..6076baa 100644
 +	hw.st.rssi_dbm = 24;
 +	copy_result_hz = 475248750u;
 +	copy_result_tone = (subtone_t){ TONE_CTCSS, 885 };
-+	run(600);
++	run(800);
 +	CHECK(sm.view.monitor_scan.state == MC_HELD && sm.view.monitor_scan.hz == 475250000u);
 +	CHECK(sm.view.monitor_scan.rssi_dbm == 24);
 +	CHECK(sm.view.monitor_scan.copied_tone.type == TONE_CTCSS && sm.view.monitor_scan.copied_tone.value == 885);
@@ -640,10 +637,10 @@ index 3d84cc3..6076baa 100644
 +	copy_result_hz = 462561250u;
  	copy_result_tone = (subtone_t){0};
 -	run(1500);
--	CHECK(sm.view.monitor_scan.state == MC_HELD && sm.view.monitor_scan.copied_tone.type == TONE_NONE);
-+	run(400); // locks 462.56250 and samples peak RSSI +15 dBm in MC_VERIFY
++	run(500); // locks 462.56250 and samples peak RSSI +15 dBm in MC_VERIFY
++	CHECK(sm.view.monitor_scan.state == MC_VERIFY);
 +	hw.st.rssi_dbm = -125; // user releases Talkabout PTT early
-+	run(150);
++	run(300);
 +	CHECK(sm.view.monitor_scan.state == MC_HELD && sm.view.monitor_scan.hz == 462562500u && !hw.audio);
 +	CHECK(sm.view.monitor_scan.rssi_dbm == 15 && sm.view.monitor_scan.copied_tone.type == TONE_NONE);
 +	CHECK(copy_tones_on);
@@ -682,17 +679,34 @@ index 3d84cc3..6076baa 100644
 +	CHECK(sm.view.vfo && sm.view.ch.rx_hz == 462562500u && sm.view.ch.bw == RADIO_BW_12K5);
 +	CHECK(sm.view.ch.rx_tone.type == TONE_CTCSS && sm.view.ch.rx_tone.value == 670);
 +
-+	// Regression: RADIO_MONITOR_TO_VFO racing with MC_VERIFY 600 ms timeout -> MC_SETTLE must STILL stop and release TX lock.
++	// Regression: RADIO_MONITOR_TO_VFO racing with MC_VERIFY 1000 ms peak timeout -> MC_SETTLE must STILL stop and release TX lock.
 +	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
 +	hw.st.rssi_dbm = -125;
 +	copy_result_hz = 470225000u;
-+	run(350); // enters MC_VERIFY with weak RSSI
++	run(500); // enters MC_VERIFY with weak RSSI
 +	CHECK(sm.view.monitor_scan.state == MC_VERIFY);
-+	run(700); // 600 ms timeout returns to MC_SETTLE
++	run(700); // still within 1000 ms RF-B peak verification window
++	CHECK(sm.view.monitor_scan.state == MC_VERIFY);
++	run(400); // >= 1000 ms timeout returns to MC_SETTLE
 +	CHECK(sm.view.monitor_scan.state == MC_SETTLE);
 +	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_TO_VFO);
 +	CHECK(!copy_searching && !copy_tones_on && !scan_hw_rx_only && sm.view.monitor_scan.state == MC_OFF);
 +	CHECK(sm.view.ch.rx_hz == 462562500u);
++
++	// Regression: MC_VERIFY holds tone search open for full 1500 ms RF-B warmup window before holding TONE_NONE.
++	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
++	hw.st.rssi_dbm = -40;
++	copy_result_hz = 470225000u;
++	copy_result_tone = (subtone_t){0};
++	run(500); // enters MC_VERIFY
++	CHECK(sm.view.monitor_scan.state == MC_VERIFY);
++	run(1100); // still waiting inside 1500 ms RF-B tone window
++	CHECK(sm.view.monitor_scan.state == MC_VERIFY);
++	run(500); // >= 1500 ms finishes tone window -> MC_HELD with TONE_NONE
+ 	CHECK(sm.view.monitor_scan.state == MC_HELD && sm.view.monitor_scan.copied_tone.type == TONE_NONE);
+ 	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
+-	CHECK(!copy_searching && !copy_tones_on && !scan_hw_rx_only && hw.rx_hz == saved && !hw.audio);
++	CHECK(!scan_hw_rx_only && sm.view.monitor_scan.state == MC_OFF);
 +
 +	// Regression: MC_SETTLE 1500 ms auto-skip must NOT wipe mid-collection samples at 1400..1550 ms.
 +	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
@@ -712,8 +726,7 @@ index 3d84cc3..6076baa 100644
 +	copy_result_hz = 136500000u;
 +	run(400);
 +	CHECK(sm.view.monitor_scan.state == MC_SETTLE && sm.view.monitor_scan.hz == 0);
- 	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
--	CHECK(!copy_searching && !copy_tones_on && !scan_hw_rx_only && hw.rx_hz == saved && !hw.audio);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
 +	CHECK(!scan_hw_rx_only && sm.view.monitor_scan.state == MC_OFF);
 +	rx_ext_on = false;
  }
