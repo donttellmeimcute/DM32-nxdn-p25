@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Replay a recorded D-STAR or YSF RF capture through pinned MMDVM receivers."""
+"""Replay a recorded D-STAR or YSF RF capture through MMDVM or DM32 receivers."""
 
 import argparse
 from collections import Counter
@@ -17,6 +17,8 @@ from test_mmdvm_interop import REFERENCES, ROOT, build_receivers, reference
 
 
 DISCRIMINATOR_RATE = 24000
+DM32_FM_DEMOD_RATE = 48000
+DM32_PCM_RATE = 8000
 
 
 def read_filter(io_source, name):
@@ -33,22 +35,40 @@ def discriminator(path, cutoff, invert, fir):
         offset = int(capture["offset"])
     if iq.ndim != 1 or not np.iscomplexobj(iq) or not np.isfinite(iq).all() or len(iq) < rate:
         raise SystemExit("Expected at least a second of finite complex I/Q")
-    if abs(offset) + cutoff >= rate / 2 or not 0 < cutoff < DISCRIMINATOR_RATE / 2:
+    demod_rate = DM32_FM_DEMOD_RATE if fir is None else DISCRIMINATOR_RATE
+    if abs(offset) + cutoff >= rate / 2 or not 0 < cutoff < demod_rate / 2:
         raise SystemExit("The requested channel must fit inside the capture and discriminator bandwidth")
     mixed = iq * np.exp(-2j * np.pi * offset * np.arange(iq.size) / rate)
-    common = gcd(rate, DISCRIMINATOR_RATE)
-    mixed = signal.resample_poly(mixed, DISCRIMINATOR_RATE // common, rate // common)
-    channel = signal.sosfilt(signal.butter(6, cutoff, fs=DISCRIMINATOR_RATE, output="sos"), mixed)
-    phase = np.angle(channel[1:] * np.conj(channel[:-1])) * (4096.0 / np.pi)
+    common = gcd(rate, demod_rate)
+    mixed = signal.resample_poly(mixed, demod_rate // common, rate // common)
+    channel = signal.sosfilt(signal.butter(6, cutoff, fs=demod_rate, output="sos"), mixed)
+    scale = demod_rate / (2 * np.pi) if fir is None else 4096.0 / np.pi
+    phase = np.angle(channel[1:] * np.conj(channel[:-1])) * scale
     power = np.abs(channel[1:]) ** 2
-    block = DISCRIMINATOR_RATE // 50
+    block = demod_rate // 50
     levels = power[: len(power) // block * block].reshape(-1, block).mean(axis=1)
     carrier = np.repeat(levels > np.percentile(levels, 90) / 10, block)
     if not carrier.any():
         raise SystemExit("No carrier available to estimate the discriminator offset")
     phase -= np.mean(phase[:len(carrier)][carrier])
-    filtered = signal.lfilter(fir, (1,), phase * (-1 if invert else 1))
+    phase *= -1 if invert else 1
+    if fir is None:
+        # Feed an unshaped discriminator signal to the firmware's own receive filter.
+        filtered = signal.resample_poly(phase * 1.5, 1, demod_rate // DM32_PCM_RATE)
+    else:
+        filtered = signal.lfilter(fir, (1,), phase)
     return np.clip(np.rint(filtered), -32768, 32767).astype("<i2")
+
+
+def replay_dm32(capture, cutoff, invert, deviation):
+    host = ROOT / "build/current/tests/host"
+    subprocess.run(["make", "-C", host, "airSoftmodemTest"], check=True)
+    pcm = discriminator(capture, cutoff, invert, fir=None)
+    with tempfile.TemporaryDirectory(prefix="dm32-ysf-iq-") as output:
+        samples = Path(output) / "discriminator.s16le"
+        pcm.tofile(samples)
+        subprocess.run([host / "airSoftmodemTest", "--ysf-pcm", deviation, samples],
+                       check=True, timeout=30)
 
 
 def main():
@@ -58,7 +78,14 @@ def main():
     parser.add_argument("--references", type=Path, default=ROOT / "research/protocol")
     parser.add_argument("--invert", action="store_true", help="invert discriminator polarity to match the modem")
     parser.add_argument("--cutoff", type=int, default=7200, help="RF channel filter half-width, in Hz")
+    parser.add_argument("--dm32", choices=("wide", "narrow"),
+                        help="replay into the DM32 host receiver at 8 kHz instead of MMDVM")
     args = parser.parse_args()
+    if args.dm32:
+        if args.mode != "ysf":
+            parser.error("--dm32 only supports YSF")
+        replay_dm32(args.capture, args.cutoff, args.invert, args.dm32)
+        return
     sources = [reference(args.references.resolve() / name, *source) for name, source in REFERENCES.items()]
     filter_name = "GAUSSIAN_0_5_FILTER" if args.mode == "dstar" else "RRC_0_2_FILTER"
     fir = read_filter(sources[0] / "IO.cpp", filter_name)

@@ -288,6 +288,45 @@ recover all AMBE bits while writing silent V/D-1 PCM with `-fy -o null -w`.
 For an off-air comparison, save a mono 48 kHz discriminator recording and run
 `dsd-fme -fy -i capture.wav -o null -w decoded.wav -Z`.
 
+### RF capture replay through the firmware receiver
+
+After preparing `build/current` with `tools/build_current.py`, run
+`python3 tools/replay_mmdvm_iq.py ysf capture.npz --dm32 narrow` with
+NumPy and SciPy installed. The NPZ holds a complex vector `iq`, sample
+rate `rate` in Hz, and signed channel offset `offset` from the recording
+center in Hz. Select `--dm32 wide` for wide deviation and add `--invert`
+if the recording has reversed discriminator polarity. The host replay
+feeds 8 kHz samples to the firmware soft modem with automatic input
+level estimation. It reports CRC-checked FICH and DCH results, shows each
+Data FR frame's DG-ID and valid data units, and prints recognized WIRES-X
+replies. An existing raw signed 16-bit little-endian 8 kHz discriminator
+recording can go directly to `build/current/tests/host/airSoftmodemTest
+--ysf-pcm narrow capture.s16le` after building that host target.
+
+The public [System Fusion I/Q recordings](https://github.com/michael-roe/sdr-samples/tree/43e7ceb29be2ddf0dd76f7d07cbf3e656e97e708)
+can be replayed from the checkout root with the two WAV files in the
+current directory.
+
+```sh
+python3 - <<'PY'
+import numpy as np
+from scipy.io import wavfile
+
+for name, offset in (("c4fm-48k", 12500), ("c4fm-vw-48k", 11300)):
+    rate, pcm = wavfile.read(name + ".wav")
+    iq = (pcm[:, 0].astype(np.float32) + 1j * pcm[:, 1]) / 32768
+    np.savez(name + ".npz", iq=iq, rate=rate, offset=offset)
+PY
+python3 tools/replay_mmdvm_iq.py ysf c4fm-48k.npz --dm32 narrow --cutoff 7000
+python3 tools/replay_mmdvm_iq.py ysf c4fm-vw-48k.npz --dm32 narrow --cutoff 7000
+```
+
+Expected results are 86 DN and 87 VW frames with valid FICH, three FICH
+rejects per recording, and one header and terminator per recording. Both
+recordings are direct Radio ID voice at DG-ID 00 and contain zero Data FR
+frames. This exercise uses recorded RF and the host receiver. Native
+WIRES-X discovery and relay remain unverified.
+
 ## Port to the radio (M5b — ported 2026-11-19, not validated on air)
 
 The port went in through `integration/current/base.patch` as `core/ysf/`
