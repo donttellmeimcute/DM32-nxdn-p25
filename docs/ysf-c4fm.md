@@ -314,7 +314,9 @@ modeled.s16le` accepts concatenated 120-byte YSF frames and synthesizes
 wide-deviation 8 kHz discriminator samples. The MMDVM interoperability
 suite feeds radio-generated discovery frames through MMDVM-IQ, MMDVMHost
 and YSFGateway. It also passes gateway replies through MMDVMHost's
-network-to-modem path before modeling the samples for the DM32 receiver.
+network-to-modem path in wide and narrow deviation before modeling the
+samples for the matching DM32 receiver. The narrow replay uses
+`--ysf-frame-pcm-narrow` for the 1350 Hz outer deviation.
 
 The public [System Fusion I/Q recordings](https://github.com/michael-roe/sdr-samples/tree/43e7ceb29be2ddf0dd76f7d07cbf3e656e97e708)
 can be replayed from the checkout root with the two WAV files in the

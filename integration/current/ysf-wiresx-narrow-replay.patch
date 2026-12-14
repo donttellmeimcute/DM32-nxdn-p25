@@ -1,0 +1,44 @@
+diff --git a/tests/host/airSoftmodemTest.c b/tests/host/airSoftmodemTest.c
+index 9e28058fed39cbc4779469790cc3b05a1e1d0400..13a94634ee32a396084358739f062429328184e0 100644
+--- a/tests/host/airSoftmodemTest.c
++++ b/tests/host/airSoftmodemTest.c
+@@ -1102,8 +1102,8 @@ static int replay_ysf_pcm(const char *path, const air_mode_t *mode, const char *
+ 	return run.rx.frames || run.observed_data_fr ? 0 : 1;
+ }
+ 
+-// Model a wide C4FM discriminator from already encoded 120-byte YSF frames.
+-static int ysf_frame_pcm(const char *input, const char *output)
++// Model a C4FM discriminator from already encoded 120-byte YSF frames.
++static int ysf_frame_pcm(const air_mode_t *mode, const char *input, const char *output)
+ {
+ 	FILE *in = fopen(input, "rb");
+ 	if (!in) {
+@@ -1125,7 +1125,7 @@ static int ysf_frame_pcm(const char *input, const char *output)
+ 			input, SYMS_MAX / YSF_FRAME_DIBITS);
+ 		return 1;
+ 	}
+-	modulate(&ysf_air_mode.profile, 0);
++	modulate(&mode->profile, 0);
+ 	sample_tap(8000, 0, 3600, 1700, 500, 0);
+ 
+ 	FILE *out = fopen(output, "wb");
+@@ -1150,7 +1150,9 @@ int main(int argc, char **argv)
+ {
+ 	if (argc != 1) {
+ 		if (argc == 4 && !strcmp(argv[1], "--ysf-frame-pcm"))
+-			return ysf_frame_pcm(argv[2], argv[3]);
++			return ysf_frame_pcm(&ysf_air_mode, argv[2], argv[3]);
++		if (argc == 4 && !strcmp(argv[1], "--ysf-frame-pcm-narrow"))
++			return ysf_frame_pcm(&ysf_air_mode_narrow, argv[2], argv[3]);
+ 		if ((argc == 4 || argc == 5) && !strcmp(argv[1], "--ysf-pcm")) {
+ 			const char *capture = argc == 5 ? argv[4] : NULL;
+ 			if (!strcmp(argv[2], "wide"))
+@@ -1159,7 +1161,7 @@ int main(int argc, char **argv)
+ 				return replay_ysf_pcm(argv[3], &ysf_air_mode_narrow, capture);
+ 		}
+ 		fprintf(stderr, "usage: %s [--ysf-pcm wide|narrow INPUT.s16le [DATAFR.ysf] | "
+-				"--ysf-frame-pcm INPUT.ysf OUTPUT.s16le]\n", argv[0]);
++				"--ysf-frame-pcm[-narrow] INPUT.ysf OUTPUT.s16le]\n", argv[0]);
+ 		return 2;
+ 	}
+ 	testFit();

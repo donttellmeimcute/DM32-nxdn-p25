@@ -97,12 +97,17 @@ def check_wiresx(directory, tree, gateway, discovery_captures):
     subprocess.run([binary, directory, *discovery_captures], check=True, timeout=30)
 
 
-def check_wiresx_downlink(directory, modem):
+def check_wiresx_downlink(directory, modem, deviation):
     """Feed the gateway's replies through MMDVMHost and into the firmware RX modem."""
+    replay_dir = directory / deviation
+    replay_dir.mkdir()
+    host_mode = "downlink-narrow" if deviation == "narrow" else "downlink"
+    pcm_mode = "--ysf-frame-pcm-narrow" if deviation == "narrow" else "--ysf-frame-pcm"
+
     def replay(frames, capture=None):
         pcm = frames.with_suffix(".s16le")
-        subprocess.run([modem, "--ysf-frame-pcm", frames, pcm], check=True, timeout=30)
-        command = [modem, "--ysf-pcm", "wide", pcm]
+        subprocess.run([modem, pcm_mode, frames, pcm], check=True, timeout=30)
+        command = [modem, "--ysf-pcm", deviation, pcm]
         if capture is not None:
             command.append(capture)
         return subprocess.check_output(command, text=True, timeout=30)
@@ -116,14 +121,14 @@ def check_wiresx_downlink(directory, modem):
 
     for request, command, status, room in ((1, 1, 2, 0), (2, 2, 3, 12345), (3, 2, 2, 0)):
         packets = directory / f"wiresx-reply-{request}.ysfd"
-        frames = packets.with_suffix(".ysf")
-        subprocess.run([directory / "mmdvm-host-ysf", "downlink", packets, frames], check=True, timeout=30)
+        frames = replay_dir / f"wiresx-reply-{request}.ysf"
+        subprocess.run([directory / "mmdvm-host-ysf", host_mode, packets, frames], check=True, timeout=30)
         expect_reply(frames, command, status, room)
 
     frame_size = PAYLOAD_SIZE["ysf"]
-    dx = directory / "wiresx-reply-1.ysf"
+    dx = replay_dir / "wiresx-reply-1.ysf"
     reply = dx.read_bytes()
-    no_header = directory / "wiresx-reply-no-header.ysf"
+    no_header = replay_dir / "wiresx-reply-no-header.ysf"
     no_header.write_bytes(reply[frame_size:])
     expect_reply(no_header, 1, 2, 0)
 
@@ -133,9 +138,9 @@ def check_wiresx_downlink(directory, modem):
     second_dch = 2 * frame_size + 5 + 25 + 9
     for offset in range(second_dch, second_dch + 5 * 18, 18):
         bad_reply[offset:offset + 9] = bytes(9)
-    damaged = directory / "wiresx-reply-bad-dch2.ysf"
+    damaged = replay_dir / "wiresx-reply-bad-dch2.ysf"
     damaged.write_bytes(bad_reply)
-    capture = directory / "wiresx-reply-observed.ysf"
+    capture = replay_dir / "wiresx-reply-observed.ysf"
     output = replay(damaged, capture)
     if "WIRES-X RX:" in output or not any(line.endswith("DCH rejects=1") for line in output.splitlines()):
         raise SystemExit(f"WIRES-X: RX accepted a damaged DX payload or missed the DCH failure\n{output}")
@@ -144,7 +149,7 @@ def check_wiresx_downlink(directory, modem):
         raise SystemExit(f"WIRES-X: observation missed the damaged payload frame\n{output}")
     if capture.stat().st_size != len(observed) * frame_size:
         raise SystemExit("WIRES-X: saved Data FR frames do not match the observation log")
-    print("WIRES-X downlink: MMDVMHost and the 8 kHz modem recovered DX, link, unlink and headerless DX, rejected bad DCH2")
+    print(f"WIRES-X {deviation} downlink: 8 kHz modem recovered DX, link, unlink and headerless DX through MMDVMHost, rejected bad DCH2")
 
 
 def receive_wiresx_discovery(directory):
@@ -308,7 +313,8 @@ def main():
             subprocess.run([host / test, directory], cwd=host, check=True, timeout=90)
         discovery_captures = receive_wiresx_discovery(directory)
         check_wiresx(directory, args.tree.resolve(), gateway, discovery_captures)
-        check_wiresx_downlink(directory, host / "airSoftmodemTest")
+        for deviation in ("wide", "narrow"):
+            check_wiresx_downlink(directory, host / "airSoftmodemTest", deviation)
         for mode in MODES:
             validate(mode, directory)
         subprocess.run([host / "nxdnEngineTest", directory / "nxdn48-echo.bin"], cwd=host, check=True, timeout=30)

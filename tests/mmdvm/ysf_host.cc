@@ -44,7 +44,8 @@ static bool uplink(CYSFControl& control, int peer, std::istream& in, std::ostrea
 	return in.eof() && !in.gcount() && frames;
 }
 
-static bool downlink(CYSFNetwork& network, CYSFControl& control, int peer, std::istream& in, std::ostream& out)
+static bool downlink(CYSFNetwork& network, CYSFControl& control, int peer, std::istream& in, std::ostream& out,
+		     bool narrow)
 {
 	// Learn the host's ephemeral port from its own network poll.
 	network.clock(5000);
@@ -67,7 +68,7 @@ static bool downlink(CYSFNetwork& network, CYSFControl& control, int peer, std::
 		const bool end = (packet[networkHeader - 1] & 1) != 0;
 		if (control.readModem(modem.data()) != modem.size() || modem[0] != (end ? TAG_EOT : TAG_DATA) ||
 		    !fich.decode(modem.data() + modemHeader) || fich.getDT() != YSF_DT_DATA_FR_MODE ||
-		    fich.getMR() != YSF_MR_BUSY || fich.getDev() || fich.getDGId() != 0 ||
+		    fich.getMR() != YSF_MR_BUSY || fich.getDev() != narrow || fich.getDGId() != 0 ||
 		    !out.write(reinterpret_cast<const char*>(modem.data() + modemHeader), YSF_FRAME_LENGTH_BYTES))
 			return false;
 		++frames;
@@ -77,7 +78,11 @@ static bool downlink(CYSFNetwork& network, CYSFControl& control, int peer, std::
 
 int main(int argc, char** argv)
 {
-	if (argc != 4 || (std::strcmp(argv[1], "uplink") && std::strcmp(argv[1], "downlink")))
+	if (argc != 4)
+		return 2;
+	const bool from_modem = std::strcmp(argv[1], "uplink") == 0;
+	const bool narrow = std::strcmp(argv[1], "downlink-narrow") == 0;
+	if (!from_modem && !narrow && std::strcmp(argv[1], "downlink"))
 		return 2;
 	const int peer = socket(AF_INET, SOCK_DGRAM, 0);
 	sockaddr_in endpoint{};
@@ -96,11 +101,11 @@ int main(int argc, char** argv)
 		return 2;
 	network.enable(true);
 	CRSSIInterpolator rssi;
-	CYSFControl control("N0TEST", false, &network, 10, true, false, false, &rssi);
+	CYSFControl control("N0TEST", false, &network, 10, true, narrow, false, &rssi);
 	std::ifstream in(argv[2], std::ios::binary);
 	std::ofstream out(argv[3], std::ios::binary);
-	const bool ok = in && out && (std::strcmp(argv[1], "uplink") == 0 ?
-				    uplink(control, peer, in, out) : downlink(network, control, peer, in, out));
+	const bool ok = in && out && (from_modem ?
+				    uplink(control, peer, in, out) : downlink(network, control, peer, in, out, narrow));
 	network.close();
 	close(peer);
 	out.close();
