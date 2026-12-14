@@ -1,0 +1,80 @@
+diff --git a/core/ysf/ysf_engine.c b/core/ysf/ysf_engine.c
+index 89ad8e2ec52c6a1b7fe814e69bdab1df8da2154a..b80f794355c0aec96a5f64b94bed38cb1e9ba4b0 100644
+--- a/core/ysf/ysf_engine.c
++++ b/core/ysf/ysf_engine.c
+@@ -623,6 +623,12 @@ static bool tx_prepare(ysf_engine_t *e, const uint8_t *data, const uint8_t *stat
+ 			memset(e->txcfg.dest, '*', YSF_CALLSIGN_LEN);
+ 			memcpy(e->txcfg.down, e->cfg.src, YSF_CALLSIGN_LEN);
+ 			memset(e->txcfg.up, ' ', YSF_CALLSIGN_LEN);
++		} else if (e->txcfg.dt == YSF_DT_VD_MODE2 && e->txcfg.cm == YSF_CM_RADIO_ID &&
++			   e->txcfg.mr == YSF_MR_DIRECT) {
++			// A direct Radio ID voice call has no repeater or VoIP routing
++			// station. Keep the configured routing in e->cfg for other calls.
++			memset(e->txcfg.down, ' ', YSF_CALLSIGN_LEN);
++			memset(e->txcfg.up, ' ', YSF_CALLSIGN_LEN);
+ 		}
+ 	}
+ 	return air_session_tx_prime(&e->session);
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+index a1a43af2a62e19dacc241f3a89f4026bc219e9e5..9b1760fa0c3fe218f99c483d8be6688ad96607fa 100644
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -454,8 +454,10 @@ A YSF channel comes from the radio (the VFO: in YSF, open **Channels**, **New ch
+ 
+ For an opt-in Radio ID voice test, set **Destination** to `RADIO ID`.
+ The radio sends a broadcast destination and its own five-character equipment ID
+-in the C4FM Radio ID format. Use `ALL` for ordinary group calls. Native
+-WIRES-X relay compatibility with this format is unverified.
++in the C4FM Radio ID format. Direct DN Radio ID voice leaves the on-air uplink
++and downlink callsigns blank. The configured callsigns remain available for
++ordinary YSF traffic. Use `ALL` for group calls. Native WIRES-X relay
++compatibility with the Radio ID format is unverified.
+ 
+ ### WIRES-X on YSF
+ 
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 47a3b3309fd6b3d8c10a45e2182457d3cd913356..8e65771ac48ccfa8cae9588a1074e94fa260cbcc 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13150,6 +13150,7 @@ static struct {
+ 	unsigned headers, voice;
+ 	uint8_t dt, dev, cm;
+ 	char source[YSF_CALLSIGN_LEN + 1], dest[YSF_CALLSIGN_LEN + 1];
++	char down[YSF_CALLSIGN_LEN + 1], up[YSF_CALLSIGN_LEN + 1];
+ } ysf_vfo_rx;
+ 
+ static void ysf_vfo_rx_start(const ysf_call_t *call, void *ctx)
+@@ -13161,6 +13162,8 @@ static void ysf_vfo_rx_start(const ysf_call_t *call, void *ctx)
+ 	ysf_vfo_rx.cm = call->fich.cm;
+ 	strcpy(ysf_vfo_rx.source, call->src);
+ 	strcpy(ysf_vfo_rx.dest, call->dest);
++	strcpy(ysf_vfo_rx.down, call->down);
++	strcpy(ysf_vfo_rx.up, call->up);
+ }
+ 
+ static void ysf_vfo_rx_voice(const uint8_t frame[AMBE_FRAME_BYTES], void *ctx)
+@@ -13201,6 +13204,7 @@ static void test_ysf_vfo_tx(void)
+ 		CHECK(ysf_vfo_rx.headers == 1 && strcmp(ysf_vfo_rx.source, "XE1ABC") == 0);
+ 		CHECK(ysf_vfo_rx.dt == YSF_DT_VD_MODE2 && ysf_vfo_rx.dev == (uint8_t)narrow);
+ 		CHECK(ysf_vfo_rx.cm == YSF_CM_GROUP && !strcmp(ysf_vfo_rx.dest, "**********"));
++		CHECK(!strcmp(ysf_vfo_rx.down, "DOWN") && !strcmp(ysf_vfo_rx.up, "UP"));
+ 		CHECK(ysf_vfo_rx.voice > 50);
+ 		req(RREQ_PTT, 0);
+ 		run(500);
+@@ -13212,6 +13216,7 @@ static void test_ysf_vfo_tx(void)
+ 	run(100);
+ 	radio_ysf_settings_t active;
+ 	CHECK(radio_ysf_in_force(&active) && !strcmp(active.dest, YSF_CP_DEST_RADIO_ID));
++	CHECK(!strcmp(active.down, "DOWN") && !strcmp(active.up, "UP"));
+ 	ysf_engine_cfg_t config = { .dt = YSF_DT_VD_MODE2, .narrow = true, .silence = dmr_ambe_silence };
+ 	memset(&ysf_vfo_rx, 0, sizeof ysf_vfo_rx);
+ 	CHECK(ysf_engine_begin(&receiver, &fake_air1, &config, &hooks, NULL));
+@@ -13223,6 +13228,8 @@ static void test_ysf_vfo_tx(void)
+ 	CHECK(!strcmp(ysf_vfo_rx.source, "XE1ABC") && strlen(ysf_vfo_rx.dest) == YSF_CALLSIGN_LEN);
+ 	CHECK(!memcmp(ysf_vfo_rx.dest, "*****", 5) && strlen(heard.rx.rem4) == 5 &&
+ 	      !strcmp(ysf_vfo_rx.dest + 5, heard.rx.rem4));
++	CHECK(!ysf_vfo_rx.down[0] && !ysf_vfo_rx.up[0]);
++	CHECK(!heard.rx.down[0] && !heard.rx.up[0]);
+ 	req(RREQ_PTT, 0);
+ 	run(500);
+ 	ysf_engine_end(&receiver);
