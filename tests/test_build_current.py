@@ -39,6 +39,17 @@ class BuildTreeGuards(unittest.TestCase):
                 self.assertEqual(applied.count('air-grid-dtmf.patch'), 1)
                 self.assertEqual(applied.count('easy-controls.patch'), 1)
                 self.assertEqual(applied.count('factory-centered-scroll-ci.patch'), 1)
+                for patch_name in ('freq-copy-hal-hardening.patch', 'freq-copy-engine.patch',
+                                   'freq-copy-ui-vfo.patch'):
+                    self.assertEqual(applied.count(patch_name), 1)
+                self.assertLess(applied.index('freq-copy-hal-hardening.patch'),
+                                applied.index('freq-copy-engine.patch'))
+                self.assertLess(applied.index('freq-copy-engine.patch'),
+                                applied.index('freq-copy-ui-vfo.patch'))
+                p2_guard = 'freq-copy-p25-phase2-guard.patch'
+                self.assertEqual(applied.count(p2_guard), int(bool(options)))
+                if options:
+                    self.assertLess(applied.index('freq-copy-ui-vfo.patch'), applied.index(p2_guard))
                 tracking = 'p25-phase2-rx-tracking.patch'
                 self.assertEqual(applied.count(tracking), int(bool(options)))
                 if options:

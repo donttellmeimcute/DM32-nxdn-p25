@@ -643,6 +643,11 @@ def main():
 		run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'units-setting.patch', cwd=tree)
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'factory-centered-scroll-ci.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'my-radio-digital-identity.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'freq-copy-hal-hardening.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'freq-copy-engine.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'freq-copy-ui-vfo.patch', cwd=tree)
+	if args.p25_phase2:
+		run('git', 'apply', '--binary', PATCH_DIR / 'freq-copy-p25-phase2-guard.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Pack the final generated UI assets, without dropping languages or visual styles.
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)
