@@ -364,13 +364,24 @@ successful SDR discovery exchange with a WPSD hotspot. The article reports
 the FT2D command layout and checksum. A native Yaesu discovery reply and
 its DG-ID subcode are still unverified.
 
+[Yaesu's Portable Digital Node manual](https://www.yaesu.com/Files/451D7430-C9DC-65ED-A634186CE87D2F4D/WIRES-X_PDN_Function_OM_ENG_2502-L%20%281%29.pdf)
+documents another reason why local reception and relay can differ. In
+Portable Digital Node Access Point mode, a node with RX DG-ID 00 can play
+all received C4FM traffic locally while relaying only traffic that matches
+its nonzero TX DG-ID. The open-node subcode described for Portable HRI is
+a separate setting. The manual specifies its behavior and leaves the
+on-air encoding unspecified.
+
 For a radio capture, the debug link's `view ysf` includes the WIRES-X
 request state and any recorded frame progress. After a complete,
-checksum-valid Data FR message with a `5D xx 5F xx` header, it reports the
-four command bytes as `ysf.wx_rx_command` and that message's FICH DG-ID as
-`ysf.wx_rx_dgid`. A new request clears the record. The fields are available
-when discovery times out after receiving a different command or a frame
-on a filtered group.
+checksum-valid single-block Data FR message with the `5D xx 5F` prefix, it
+reports the four bytes after the sequence byte as `ysf.wx_rx_command` and
+the message's FICH DG-ID as `ysf.wx_rx_dgid`. A new request clears the record.
+The fields also capture one-unit controls, such as `5d715f20` from the pinned
+YSFGateway. For short messages,
+the fourth byte can be a parameter, padding before the end marker, or
+the end marker itself. A short control does not confirm discovery or
+change the linked room.
 
 ## Port to the radio (M5b — ported 2026-11-19, not validated on air)
 

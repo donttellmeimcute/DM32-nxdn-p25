@@ -1,0 +1,179 @@
+diff --git a/core/debuglink/debuglink_view_ysf.c b/core/debuglink/debuglink_view_ysf.c
+index 30edcc3183c86d8cb1e7b96732a91e472a171c6b..c1a40d43cb4f9a642270f7cc883a2c60c76106d5 100644
+--- a/core/debuglink/debuglink_view_ysf.c
++++ b/core/debuglink/debuglink_view_ysf.c
+@@ -50,7 +50,7 @@ void debuglink_view_ysf(const radio_view_t *v, dl_text_t *t)
+ 		dl_text(t, "ysf.wx_state=%u\nysf.wx_frames=%u/%u\n", wx.state, wx.received, wx.total);
+ 		if (wx.observed_group)
+ 			dl_text(t, "ysf.wx_rx_command=5d%02x5f%02x\nysf.wx_rx_dgid=%u\n",
+-				wx.observed_opcode, wx.observed_qualifier, wx.observed_group - 1u);
++				wx.observed_opcode, wx.observed_fourth, wx.observed_group - 1u);
+ 	}
+ #else
+ 	(void)v;
+diff --git a/core/radio/radio_ysf.c b/core/radio/radio_ysf.c
+index f21259d919da24cc26d0f770895302eb0958572a..c3ee9a2360a36c4059ce68715a36b5aab8ab3e91 100644
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -50,7 +50,7 @@ __attribute__((section(YSF_WX_SECTION)))
+ static struct {
+ 	radio_ysf_wx_view_t view;
+ 	ysf_wx_rx_t rx;
+-	uint32_t observed;  // provider to radio task: group plus one, opcode, qualifier
++	uint32_t observed;  // provider to radio task: group plus one, opcode, fourth byte
+ 	uint8_t progress;  // provider to radio task: total in upper nibble, contiguous FN in lower
+ 	uint8_t rejected_dgid;  // provider to radio task: complete filtered response
+ 	ysf_wx_reply_t reply;
+@@ -450,7 +450,7 @@ void radio_ysf_wx_snapshot(radio_ysf_wx_view_t *out)
+ 	uint32_t observed = __atomic_load_n(&wx.observed, __ATOMIC_RELAXED);
+ 	out->observed_group = (uint8_t)(observed >> 16);
+ 	out->observed_opcode = (uint8_t)(observed >> 8);
+-	out->observed_qualifier = (uint8_t)observed;
++	out->observed_fourth = (uint8_t)observed;
+ }
+ 
+ void radio_ysf_wx_refused(void)
+diff --git a/core/radio/radio_ysf.h b/core/radio/radio_ysf.h
+index 5f71f9a914eb23ee41784cdf59ba5f743609bfbb..11b55af69ceda944156895c1daedb9960bccb91c 100644
+--- a/core/radio/radio_ysf.h
++++ b/core/radio/radio_ysf.h
+@@ -54,7 +54,7 @@ typedef struct {
+ 	uint8_t rx_kind, received, total;
+ 	uint8_t rx_dgid;	// DG-ID on a valid but filtered reply, 0 if unknown
+ 	uint8_t observed_group;	// FICH DG-ID plus one, zero before a checksummed envelope
+-	uint8_t observed_opcode, observed_qualifier;
++	uint8_t observed_opcode, observed_fourth;
+ } radio_ysf_wx_view_t;
+ enum { RADIO_WX_RX_FILTERED = 5 };
+ 
+diff --git a/core/ysf/ysf_wiresx.c b/core/ysf/ysf_wiresx.c
+index 6c1a8a4e91f9000ab6e4f427b3eb84b378ecd66a..a0b0084bed76f549777cbe4befb0ae96025f905f 100644
+--- a/core/ysf/ysf_wiresx.c
++++ b/core/ysf/ysf_wiresx.c
+@@ -67,23 +67,23 @@ static void read_text(char *out, const uint8_t *in, unsigned len)
+ 	out[len] = '\0';
+ }
+ 
+-static bool read_reply(ysf_wx_rx_t *rx, unsigned len, ysf_wx_reply_t *reply)
++static bool read_message(ysf_wx_rx_t *rx, unsigned len, ysf_wx_reply_t *reply)
+ {
+ 	const uint8_t *data = rx->data;
+ 	// Unused bytes after the checksum can be zero or spaces. Search every
+ 	// candidate in bounds since the checksum itself can equal ETX.
+ 	unsigned end = len - 2;
+-	for (; end >= 36; end--) {
++	for (; end >= 4; end--) {
+ 		if (data[end] == WX_ETX && checksum(data, end + 1) == data[end + 1])
+ 			break;
+ 		if (data[end + 1] != ' ' && data[end + 1] != 0 && data[end] != WX_ETX)
+ 			return false;
+ 	}
+-	if (end < 36 || data[1] != 0x5d || data[3] != 0x5f)
++	if (end < 4 || data[1] != 0x5d || data[3] != 0x5f)
+ 		return false;
+ 	rx->checked_header = (uint32_t)data[1] << 24 | (uint32_t)data[2] << 16 |
+ 			     (uint32_t)data[3] << 8 | data[4];
+-	if (data[4] != 0x26 || (data[2] != 0x51 && data[2] != 0x41) ||
++	if (end < 36 || data[4] != 0x26 || (data[2] != 0x51 && data[2] != 0x41) ||
+ 	    data[35] < '0' || data[35] > '3')
+ 		return false;
+ 	memset(reply, 0, sizeof(*reply));
+@@ -108,28 +108,30 @@ bool ysf_wx_rx_frame(ysf_wx_rx_t *rx, const ysf_rx_frame_t *f, ysf_wx_reply_t *r
+ 		return false;
+ 	}
+ 	const ysf_fich *h = &f->fich;
+-	if (h->dt != YSF_DT_DATA_FR || h->bn || h->bt || h->ft < 2 || h->ft > 7 || !h->fn ||
++	if (h->dt != YSF_DT_DATA_FR || h->bn || h->bt || h->ft > 7 || !h->fn ||
+ 	    h->fn > h->ft || !f->dch2_valid || (h->fn > 1 && f->dch_len != YSF_WX_UNIT)) {
+ 		rx->next = 0;
+ 		return false;
+ 	}
++	unsigned len;
+ 	if (h->fn == 1) {
+ 		rx->count = h->ft;
+ 		rx->dgid = h->sc;
+-		rx->next = 2;
+ 		memcpy(rx->data, f->dch2, YSF_WX_UNIT);
+-		return false;
+-	}
+-	if (h->fn != rx->next || h->ft != rx->count || h->sc != rx->dgid) {
++		len = YSF_WX_UNIT;
++	} else if (h->fn == rx->next && h->ft == rx->count && h->sc == rx->dgid) {
++		unsigned at = (2u * h->fn - 3u) * YSF_WX_UNIT;
++		memcpy(rx->data + at, f->dch, YSF_WX_UNIT);
++		memcpy(rx->data + at + YSF_WX_UNIT, f->dch2, YSF_WX_UNIT);
++		len = at + 2 * YSF_WX_UNIT;
++	} else {
+ 		rx->next = 0;
+ 		return false;
+ 	}
+-	unsigned at = (2u * h->fn - 3u) * YSF_WX_UNIT;
+-	memcpy(rx->data + at, f->dch, YSF_WX_UNIT);
+-	memcpy(rx->data + at + YSF_WX_UNIT, f->dch2, YSF_WX_UNIT);
+-	rx->next++;
+-	if (h->fn != h->ft)
++	if (h->fn != h->ft) {
++		rx->next = h->fn + 1;
+ 		return false;
++	}
+ 	rx->next = 0;
+-	return read_reply(rx, at + 2 * YSF_WX_UNIT, reply);
++	return read_message(rx, len, reply);
+ }
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index eb6e3d07b0ca562b84be62e92971b2310fbe100a..a598447152e34ae846d65482b98e8063a6ea4d34 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13304,19 +13304,23 @@ enum { WX_TEST_BAD_CHECKSUM = 0xff };
+ static void wx_reply_on_air(uint8_t code, uint8_t status, uint8_t sc, unsigned bad_unit)
+ {
+ 	uint8_t reply[140], csd[20], air[YSF_FRAME_BYTES];
+-	const unsigned end = code == 0x51 ? 127 : 89;
+-	ysf_fich f = { .dt = YSF_DT_DATA_FR, .ft = code == 0x51 ? 4 : 3, .cs = YSF_CS_CSD, .sc = sc };
++	const bool short_dx = code == 0x71;
++	const unsigned end = short_dx ? 15 : code == 0x51 ? 127 : 89;
++	ysf_fich f = { .dt = YSF_DT_DATA_FR, .ft = short_dx ? 1 : code == 0x51 ? 4 : 3,
++		       .cs = YSF_CS_CSD, .sc = sc };
+ 
+ 	memset(reply, ' ', sizeof(reply));
+ 	reply[0] = 0;
+ 	reply[1] = 0x5d;
+ 	reply[2] = code;
+ 	reply[3] = 0x5f;
+-	reply[4] = 0x26;
+-	memcpy(reply + 5, "01234YSFNODE   ", 15);
+-	reply[35] = status;
+-	if (status == '3')
+-		memcpy(reply + 36, "32453KC-WIDE", 12);
++	if (!short_dx) {
++		reply[4] = 0x26;
++		memcpy(reply + 5, "01234YSFNODE   ", 15);
++		reply[35] = status;
++		if (status == '3')
++			memcpy(reply + 36, "32453KC-WIDE", 12);
++	}
+ 	reply[end] = 3;
+ 	reply[end + 1] = 0;
+ 	for (unsigned i = 0; i <= end; i++)
+@@ -13374,12 +13378,20 @@ static void test_ysf_wiresx(void)
+ 	CHECK(sm.view.state == RS_TX && sm.view.tx_auto && hw.keyed && !aud.started);
+ 	run(1500);
+ 	CHECK(!hw.keyed && aud.started && sm.view.ysf.wx_state == RADIO_WX_WAITING);
++	char debug[1024];
++	wx_reply_on_air(0x71, 0, 7, WX_TEST_BAD_CHECKSUM);
++	wx_debug_text(debug, sizeof(debug));
++	CHECK(!strstr(debug, "ysf.wx_rx_command="));
++	wx_reply_on_air(0x71, 0, 7, 0);  // YSFGateway's one-unit network DX control.
++	wx_debug_text(debug, sizeof(debug));
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING &&
++	      strstr(debug, "ysf.wx_rx_command=5d715f20\n") &&
++	      strstr(debug, "ysf.wx_rx_dgid=7\n"));
+ 	wx_reply_on_air(0x51, '2', 42, 0);  // RX DG-ID 00 hears any node.
+ 	radio_ysf_wx_view_t wx;
+ 	radio_get_ysf_wx(&wx);
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_UNLINKED && wx.node_id == 1234 &&
+ 	      !strcmp(wx.node, "YSFNODE"));
+-	char debug[1024];
+ 	wx_debug_text(debug, sizeof(debug));
+ 	CHECK(strstr(debug, "ysf.wx_rx_command=5d515f26\n") &&
+ 	      strstr(debug, "ysf.wx_rx_dgid=42\n"));
