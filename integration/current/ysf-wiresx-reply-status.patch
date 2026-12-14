@@ -1,0 +1,177 @@
+diff --git a/core/radio/radio_ysf.c b/core/radio/radio_ysf.c
+index 457c9388f85c252b948f6a6937ea0ea3b60e2982..a345eb27ec4a4be09aebd332f0b55a43475bbf41 100644
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -56,7 +56,7 @@ static struct {
+ 	uint8_t unit[YSF_WX_UNIT], sequence, command, expected;
+ 	// The RX provider fills reply while ready is false. The radio task
+ 	// copies it to view before releasing that mailbox.
+-	bool ready, staged, transmitting;
++	bool ready, staged, transmitting, unconfirmed;
+ } wx;
+ 
+ #define YSF_PATH_NONE	0u
+@@ -398,7 +398,7 @@ static void wx_reset(void)
+ {
+ 	__atomic_store_n(&wx.expected, 0, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&wx.ready, false, __ATOMIC_RELEASE);
+-	wx.staged = wx.transmitting = false;
++	wx.staged = wx.transmitting = wx.unconfirmed = false;
+ 	memset(&wx.view, 0, sizeof(wx.view));
+ }
+ 
+@@ -416,6 +416,7 @@ bool radio_ysf_wx_stage(uint8_t command, uint32_t room, uint32_t now_ms)
+ 	memset(&wx.view, 0, sizeof(wx.view));
+ 	__atomic_store_n(&wx.progress, 0, __ATOMIC_RELAXED);
+ 	wx.view.state = RADIO_WX_WAITING;
++	wx.unconfirmed = false;
+ 	wx.staged = true;
+ 	__atomic_store_n(&wx.ready, false, __ATOMIC_RELEASE);
+ 	return true;
+@@ -452,12 +453,15 @@ void radio_ysf_wx_tick(uint32_t now_ms)
+ 		};
+ 		uint8_t command = __atomic_load_n(&wx.expected, __ATOMIC_ACQUIRE);
+ 		uint8_t status = wx.reply.status;
+-		if (status != YSF_WX_LINKED ||
+-		    (command != YSF_WX_UNLINK && (command != YSF_WX_LINK || wx.room == wx.reply.room))) {
+-			memcpy(wx.view.node, wx.reply.node, sizeof(wx.view.node));
+-			memcpy(wx.view.name, wx.reply.name, sizeof(wx.view.name));
+-			wx.view.node_id = wx.reply.node_id;
+-			wx.view.room = wx.reply.room;
++		// Retain a real reply even when it reports the existing link and
++		// does not confirm the requested change. A later reply can confirm it.
++		memcpy(wx.view.node, wx.reply.node, sizeof(wx.view.node));
++		memcpy(wx.view.name, wx.reply.name, sizeof(wx.view.name));
++		wx.view.node_id = wx.reply.node_id;
++		wx.view.room = wx.reply.room;
++		wx.unconfirmed = status == YSF_WX_LINKED &&
++				 (command == YSF_WX_UNLINK || (command == YSF_WX_LINK && wx.room != wx.reply.room));
++		if (!wx.unconfirmed) {
+ 			wx.view.state = states[status];
+ 			__atomic_store_n(&wx.expected, 0, __ATOMIC_RELEASE);
+ 		}
+@@ -471,7 +475,7 @@ void radio_ysf_wx_tick(uint32_t now_ms)
+ 			wx.view.received = progress & 15;
+ 			wx.view.total = progress >> 4;
+ 		}
+-		wx.view.state = RADIO_WX_TIMEOUT;
++		wx.view.state = wx.unconfirmed ? RADIO_WX_STILL_LINKED : RADIO_WX_TIMEOUT;
+ 	}
+ }
+ 
+diff --git a/core/radio/radio_ysf.h b/core/radio/radio_ysf.h
+index f9772c70ea775be90df48ef8552ea5c53ae97be1..e2efecbea792f5afc391870a56692678162eac87 100644
+--- a/core/radio/radio_ysf.h
++++ b/core/radio/radio_ysf.h
+@@ -42,6 +42,7 @@ typedef struct {
+ enum {
+ 	RADIO_WX_IDLE, RADIO_WX_WAITING, RADIO_WX_LINKED, RADIO_WX_UNLINKED,
+ 	RADIO_WX_BUSY, RADIO_WX_OFFLINE, RADIO_WX_TIMEOUT, RADIO_WX_REFUSED,
++	RADIO_WX_STILL_LINKED,
+ };
+ 
+ typedef struct {
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 71666ea20543eb8dd1f406a1ab11d52ffdfa1028..69b3ab0cc3cfae57702e6ef0f7a619c458bebb19 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -11192,6 +11192,7 @@ static void wx_item(uint16_t i, ui_item_t *it)
+ 		[RADIO_WX_OFFLINE] = TRN(YSF_WX_OFFLINE, "Unavailable"),
+ 		[RADIO_WX_TIMEOUT] = TRN(YSF_WX_NO_REPLY, "No reply"),
+ 		[RADIO_WX_REFUSED] = TRN(YSF_WX_REFUSED, "TX refused"),
++		[RADIO_WX_STILL_LINKED] = TRN(YSF_WX_STILL_LINKED, "Still linked"),
+ 	};
+ 	uint8_t state = ui_view()->ysf.wx_state;
+ 	str_copy(it->label, sizeof(it->label), tr(labels[i]));
+@@ -11205,7 +11206,8 @@ static void wx_item(uint16_t i, ui_item_t *it)
+ 	}
+ 	if (i == WX_STATUS)
+ 		sb_str(&b, tr(statuses[state]));
+-	if (i == WX_NODE || (i == WX_ROOM && state == RADIO_WX_LINKED)) {
++	if ((i == WX_NODE && state != RADIO_WX_WAITING) ||
++	    (i == WX_ROOM && (state == RADIO_WX_LINKED || state == RADIO_WX_STILL_LINKED))) {
+ 		radio_ysf_wx_view_t info;
+ 		ui_svc_ysf_wx_info(&info);
+ 		if (i == WX_NODE && state == RADIO_WX_TIMEOUT && info.rx_kind) {
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+index 4d1188d68cf7540011709df73ec906710dccfcf2..06e4da48f0526c2abe94085b4a165f529a9a2d86 100644
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -465,7 +465,9 @@ the radio listens for up to six seconds. **No reply** means that no
+ valid response arrived in time. The radio does not retry automatically.
+ Check the node's WIRES-X support, DG-ID, frequencies and deviation.
+ A receive DG-ID of 00 accepts any DG-ID. **Disconnected** with a node
+-name means the node replied and has no active room.
++name means the node replied and has no active room. **Still linked** means
++the node replied, but its reported room did not confirm the requested
++connection or disconnection. The **Room** row shows the reported room.
+ 
+ If **No reply** has an **RX** row, check what the radio heard. **Data FR 1/4**
+ means it received the first of four expected message frames in sequence.
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 014efa97d1b99ae97470315f24aba3a806c9e3ce..31b0eb4f1be0bc86c9ce6ab63f9d45c76a03bfd2 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13373,8 +13373,20 @@ static void test_ysf_wiresx(void)
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_LINKED && wx.room == 32453 &&
+ 	      !strcmp(wx.name, "KC-WIDE"));
+ 
++	// A valid response for another room does not confirm this request.
++	CHECK(radio_req_ysf_wx(YSF_WX_LINK, 12345, hz));
++	run(1500);
++	wx_reply_on_air(0x41, '3', 0, 0);
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
++	run(6100);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_STILL_LINKED && wx.node_id == 1234 && wx.room == 32453 &&
++	      !strcmp(wx.node, "YSFNODE") && !strcmp(wx.name, "KC-WIDE"));
++
+ 	CHECK(radio_req_ysf_wx(YSF_WX_UNLINK, 0, hz));
+ 	run(1500);
++	wx_reply_on_air(0x41, '3', 0, 0);
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
+ 	wx_reply_on_air(0x41, '2', 0, 0);
+ 	radio_get_ysf_wx(&wx);
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_UNLINKED && wx.room == 0);
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 7b49069a846fc87258258ce4cff5514451fb3c1b..b59f61cfea16496929702908a6183c730b426954 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -3025,7 +3025,7 @@ static void step(void)
+ 	}
+ 	if (wx_timeout_due && now_ms >= wx_timeout_due) {
+ 		wx_timeout_due = 0;
+-		view.ysf.wx_state = RADIO_WX_TIMEOUT;
++		view.ysf.wx_state = wx_info.state == RADIO_WX_STILL_LINKED ? wx_info.state : RADIO_WX_TIMEOUT;
+ 		changed();
+ 	}
+ #endif
+@@ -4069,6 +4069,14 @@ static bool run_token(char *t, char *err, size_t len)
+ 		return true;
+ 	}
+ #if CONFIG_YSF
++	if (strcmp(t, "wxother") == 0 && view.ysf.wx_state == RADIO_WX_WAITING) {
++		wx_info.state = RADIO_WX_STILL_LINKED;
++		wx_info.node_id = 1234;
++		wx_info.room = 32453;
++		strcpy(wx_info.node, "YSFNODE");
++		strcpy(wx_info.name, "KC-WIDE");
++		return true;
++	}
+ 	if (strcmp(t, "wxpartial") == 0 && view.ysf.wx_state == RADIO_WX_WAITING) {
+ 		wx_info.rx_kind = YSF_DT_DATA_FR + 1;
+ 		wx_info.received = 1;
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 35b302f5505f0abaa9ab7320f7933e748fa9bfbb..42676687aa83fdb34e68cab3533b6ebb8934b1ea 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -104,6 +104,9 @@ static const flow_t flows[] = {
+ 	  "screen=quick shows=00 hides=00/99 aircode=0 temporary=1", 4, false },
+ 	{ "YSF WIRES-X: enter a five-digit room ID", "vfokey quick 4 4 back wait:4000", "quick 9 down ok 0 0 0 1 4 ok",
+ 	  "screen=wiresx shows=00014 shows=Waiting_for_node", 10, false },
++	{ "YSF WIRES-X: different room reported", "vfokey quick 4 4 back wait:4000",
++	  "quick 9 down ok 0 0 0 1 4 ok wait:2000 wxother wait:4300 down down down down",
++	  "screen=wiresx shows=Still_linked shows=32453 hides=No_reply", 14, false },
+ 	{ "YSF WIRES-X: incomplete reply", "vfokey quick 4 4 back wait:4000", "quick 9 ok wait:2000 wxpartial wait:4300",
+ 	  "screen=wiresx shows=No_reply shows=Data_FR_1/4", 3, false },
+ 	{ "YSF Quick: destination", "dlmode:ysf", "quick 8 back back back back back back ok",
