@@ -1,0 +1,2425 @@
+diff --git a/static/css/site.css b/static/css/site.css
+index e0156e4..ed64095 100644
+--- a/static/css/site.css
++++ b/static/css/site.css
+@@ -610,6 +610,8 @@ table.grid tr.selected td { background: var(--accent-soft); }
+ .grid-empty { text-align: center; padding: var(--space-5); }
+ .badge-bad { background: var(--bad-soft); color: var(--bad); }
+ dialog.editor-dialog { max-width: 52rem; max-height: calc(100vh - 4rem); overflow: auto; padding: var(--space-4); }
++.ed-log { margin: var(--space-3) 0; }
++.ed-log-lines { max-height: 16rem; overflow: auto; margin: var(--space-2) 0; padding-left: 0; list-style: none; font-family: var(--font-mono); }
+ .form-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: var(--space-2) var(--space-4); align-items: start; }
+ .form-note { grid-column: 1 / -1; margin: 0; }
+ /* one field per line: the input at a readable width, its help under it at the text's width */
+diff --git a/static/js/codeplug/fakecps.js b/static/js/codeplug/fakecps.js
+index a3777ed..f71f5a6 100644
+--- a/static/js/codeplug/fakecps.js
++++ b/static/js/codeplug/fakecps.js
+@@ -4,8 +4,13 @@
+ // (reads, sector writes, C 5), on a data flash with the codeplug at a base address. Writes outside the codeplug's
+ // room are refused as the radio refuses them (cps-protocol.md 2.3). For the tests and the page's #sim mode.
+ 
+-import { concat } from "../flasher/bytes.js?v=c16ffd9bbf";
++import { concat, crc32, le32 } from "../flasher/bytes.js?v=c16ffd9bbf";
+ import { frame, parseFrames } from "../flasher/link.js?v=c16ffd9bbf";
++import { decodeBlock, encodeBlock } from "../flasher/lz4.js?v=c16ffd9bbf";
++
++const BLOCK = 4096, EE_SIZE = 0x10000, FL_START = 0x20000;
++const SUMS_MAX = 16, DATA_MAX = 61, READ_MAX = 1000;	// the firmware's (cps_fast.h)
++const R = { RANGE: 1, NO_STAGING: 3, STATE: 6, CRC: 7, STREAM: 8, FLASH: 9 };
+ 
+ export class FakeCpsRadio {
+ 	// foreign: the settings region still holds another firmware's data until a STORAGE CLAIM (settings-store.md 5).
+@@ -14,16 +19,122 @@ export class FakeCpsRadio {
+ 	// release: VERSION's release, for a radio that runs one. gitTime: VERSION's git_time, 0 for none. noMap: a memory chip
+ 	// smaller than the board's flash map needs: no settings region (STORAGE answers unavailable). region: the STORAGE
+ 	// INFO region byte instead of ours or foreign (0: a map whose flash didn't start). radioInfo: area 9
+-	// answered, with the chip's size (core/cps/cps_openfw.c)
++	// answered, with the chip's size (core/cps/cps_openfw.c). With CPS_FAST in features the radio also speaks the fast
++	// codeplug protocol (docs/spec/cps-fast.md: direct sessions, no staging). failAfter: the radio refuses every block or
++	// sector write after that many, as a flash that fails or a write cut short would leave it
+ 	constructor({ board = "DM-1701", base = 0, end = 0xE00000, size = 0x1000000, image = null, cable = false, foreign = false, uid = 0x11,
+-		features = "FM,DMR", release = null, gitTime = 0, noMap = false, radioInfo = false, region = null, programmingLocked = false } = {}) {
+-		Object.assign(this, { board, base, end, cable, foreign, uid, features, release, gitTime, noMap, radioInfo, region, programmingLocked });
++		features = "FM,DMR", release = null, gitTime = 0, noMap = false, radioInfo = false, region = null, programmingLocked = false,
++		failAfter = Infinity } = {}) {
++		Object.assign(this, { board, base, end, cable, foreign, uid, features, release, gitTime, noMap, radioInfo, region, programmingLocked, failAfter });
+ 		this.spi = new Uint8Array(size).fill(0xFF);
+ 		if (image) this.spi.set(image.subarray(0, Math.min(image.length, end - base)), base);
+ 		this.writes = [];		// [addr, length] of every X 2
+ 		this.commits = 0;
+ 		this.reloads = 0;
+ 		this.readBytes = 0;
++		this.blocks = [];		// image address of every block the fast protocol wrote, in order
++		this.fast = null;		// the fast protocol's session
++	}
++
++	// Whether one more write takes (failAfter)
++	takes() {
++		if (this.failAfter <= 0) return false;
++		this.failAfter--;
++		return true;
++	}
++
++	// An image block the fast protocol may read and write (cps_fast.c block_ok)
++	blockOk(off) {
++		const end = this.end - this.base;
++		return off % BLOCK === 0 && (off < EE_SIZE || (off >= FL_START && off + BLOCK <= end)) && this.base + off + BLOCK <= this.spi.length;
++	}
++
++	// One CODEPLUG request (cps-fast.md 3): the reply's payload after the status, or a status (and reason) refused
++	fastAnswer(p) {
++		const u16 = (o) => p[o] | (p[o + 1] << 8), u32 = (o) => (p[o] | (p[o + 1] << 8) | (p[o + 2] << 16) | (p[o + 3] << 24)) >>> 0;
++		const le16 = (v) => [v & 0xFF, v >> 8];
++		const ok = (...b) => Uint8Array.from([0, ...b]);
++		const refuse = (why) => Uint8Array.of(7, why);
++		const block = (a) => this.spi.subarray(this.base + a, this.base + a + BLOCK);
++		const blank = (b) => b.every((x) => x === 0xFF);
++		const s = this.fast;
++		switch (p[0]) {
++		case 0:		// INFO
++			return ok(1, 2, ...le16(BLOCK), SUMS_MAX, DATA_MAX, ...le16(READ_MAX), ...le32(EE_SIZE), ...le32(FL_START), ...le32(this.end - this.base), ...le32(this.base), 0, 0);
++		case 1: {	// SUMS
++			const a = u32(1), n = p[5];
++			if (!n || n > SUMS_MAX) return Uint8Array.of(2);
++			for (let i = 0; i < n; i++) if (!this.blockOk(a + i * BLOCK)) return refuse(R.RANGE);
++			let mask = 0;
++			const crcs = [];
++			for (let i = 0; i < n; i++) {
++				const b = block(a + i * BLOCK);
++				if (blank(b)) mask |= 1 << i;
++				crcs.push(...le32(crc32(b)));
++			}
++			return ok(...le32(a), n, ...le16(mask), ...crcs);
++		}
++		case 2: {	// READ
++			const a = u32(1), off = u16(5);
++			if (!this.blockOk(a)) return refuse(R.RANGE);
++			const b = block(a), empty = blank(b);
++			const stream = empty ? new Uint8Array(0) : encodeBlock(b);
++			if (off > stream.length) return Uint8Array.of(2);
++			this.readBytes += BLOCK;
++			const part = stream.subarray(off, off + READ_MAX);
++			return ok(...le32(a), empty ? 2 : 1, ...le16(stream.length), ...le32(crc32(b)), ...le16(off), 0, ...part);
++		}
++		case 3:		// BEGIN
++			if (s) return refuse(R.STATE);
++			if (p[1]) return refuse(R.NO_STAGING);
++			this.fast = { block: null, written: 0 };
++			return ok(0, 0);
++		case 4: {	// BLOCK
++			if (!s) return refuse(R.STATE);
++			const a = u32(1);
++			if (!this.blockOk(a)) return refuse(R.RANGE);
++			s.block = { addr: a, format: p[5], length: u16(6), crc: u32(8), stream: new Uint8Array(0) };
++			return ok();
++		}
++		case 5: {	// DATA
++			if (!s?.block) return refuse(R.STATE);
++			const off = u16(1), data = p.subarray(3);
++			if (off + data.length > s.block.stream.length) {
++				if (off !== s.block.stream.length || off + data.length > s.block.length) return refuse(R.STREAM);
++				s.block.stream = concat(s.block.stream, data);
++			}
++			return ok(...le16(s.block.stream.length));
++		}
++		case 6: {	// END: the block decoded, checked and written
++			const b = s?.block;
++			if (!b) return refuse(R.STATE);
++			s.block = null;
++			let bytes;
++			try {
++				bytes = b.format === 2 ? new Uint8Array(BLOCK).fill(0xFF) : decodeBlock(b.stream, BLOCK);
++			} catch {
++				return refuse(R.STREAM);
++			}
++			if (crc32(bytes) !== b.crc) return refuse(R.CRC);
++			if (!this.takes()) return refuse(R.FLASH);
++			this.spi.set(bytes, this.base + b.addr);
++			this.blocks.push(b.addr);
++			s.written++;
++			return ok();
++		}
++		case 7:		// COMMIT
++			if (!s || s.block) return refuse(R.STATE);
++			this.fast = null;
++			this.commits++;
++			return ok();
++		case 8:		// STATUS
++			return ok(s ? 1 : 0, 0, ...le16(s?.written || 0), 0, 0, 0);
++		case 9:		// ABORT
++			this.fast = null;
++			return ok();
++		default:
++			return Uint8Array.of(1);
++		}
+ 	}
+ 
+ 	writable(a, n) {
+@@ -34,12 +145,16 @@ export class FakeCpsRadio {
+ 
+ 	answer(req) {
+ 		if (req[0] === 0xA5) {
+-			const f = parseFrames(req)[0];
++			// a window of requests sent in one write (fast DATA): each answered in turn
++			const all = parseFrames(req);
++			if (all.length > 1) return concat(...all.map((x) => this.answer(frame(x.cmd, x.seq, x.payload))));
++			const f = all[0];
+ 			if (f?.cmd === 0x02) {
+ 				const text = `proto=1\ngit=0123abcd\n${this.gitTime ? `git_time=${this.gitTime}\n` : ""}${this.release ? `release=${this.release}\n` : ""}board=${this.board}\nfeatures=${this.features}\ncodec=present\n${this.programmingLocked ? "programming_locked=1\n" : ""}`;
+ 				return frame(0x82, f.seq, concat(new Uint8Array([0]), new TextEncoder().encode(text)));
+ 			}
+ 			const ok = (...b) => frame(f.cmd | 0x80, f.seq, new Uint8Array([0, ...b]));
++			if (f?.cmd === 0x1C && this.features.split(",").includes("CPS_FAST")) return frame(0x9C, f.seq, this.fastAnswer(f.payload));
+ 			if (f?.cmd === 0x0B) return ok(...new Uint8Array(28).fill(this.uid));	// INFO_CHIP: the UID's low word 0x11111111 by default
+ 			if (f?.cmd === 0x0F && this.noMap) return frame(0x8F, f.seq, new Uint8Array([4]));
+ 			if (f?.cmd === 0x0F && f.payload[0] === 0) return ok(this.region ?? (this.foreign ? 2 : 1), 0, ...new Uint8Array(24));
+@@ -88,6 +203,10 @@ export class FakeCpsRadio {
+ 				return req.subarray(0, 2);
+ 			}
+ 			if (req[1] === 3 && this.sector) {
++				if (!this.takes()) {
++					this.sector = null;
++					return new Uint8Array([0x2D]);
++				}
+ 				this.spi.set(this.sector, this.pending);
+ 				this.sector = null;
+ 				this.commits++;
+diff --git a/static/js/codeplug/netdir.js b/static/js/codeplug/netdir.js
+new file mode 100644
+index 0000000..89fd3ad
+--- /dev/null
++++ b/static/js/codeplug/netdir.js
+@@ -0,0 +1,535 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The network directories' file (DM32-nxdn-p25 docs/spec/dmr-networks.md 4): talkgroup and reflector names for the
++// channel networks, and the NXDN ID list (4.1), in the last 512 KB of the radio's open-firmware area. The bytes must be
++// the ones tools/net_write.py encode_dirs makes for the same lists and build time; read_list and read_nxdn_ids are
++// followed rule for rule, so a list gives the same entries and the same warnings here as with the loader.
++//
++// A directory here: {tag (up to 8 characters), kind (0 talkgroups, 1 reflectors, 2 modules), strings (1 a name, 2 a name
++// and a second line), records: [[number, name bytes, line bytes]] sorted by number}. Image addresses as in image.js.
++
++import { crc32 } from "../flasher/bytes.js?v=c16ffd9bbf";
++import { FL } from "./image.js?v=c16ffd9bbf";
++
++export const PAGE = 4096;
++export const DIR_SIZE = 0x80000;		// the file's area: the last 512 KB of the image (net_dir.h NET_DIR_SIZE)
++export const RPT_SIZE = 0x20000;		// the repeater list's: the top 128 KB of it, never touched here
++export const DIR_FILE_MAX = DIR_SIZE - RPT_SIZE;
++export const DIR_MAX = 32;
++export const TAG_LEN = 8;
++export const NAME_MAX = 24;
++export const LINE_MAX = 40;
++const PAGE_FILL = 3686;				// a record page is closed at 90 %, as the ID database's
++const ROW = 24;
++const INDEX_ENTRY = 8;
++export const KINDS = { talkgroups: 0, reflectors: 1, modules: 2 };
++export const NXDN_ID_TAG = "NXDNID";		// the NXDN ID list's tag (4.1): no network may use it
++export const NXDN_ID_MAX = 65535;
++
++export class DirError extends Error {
++	constructor(code, params = {}) {
++		super(code);
++		this.name = "DirError";
++		this.code = code;
++		this.params = params;
++	}
++}
++
++// --- Where the file lives ---
++
++// The file's base as an image address for a codeplug room ending at end (an image address), or null when the room is
++// too small for it: net_dir.c net_dir_base, openfw_flash being the flash image's start
++export function dirBase(end) {
++	if (!Number.isFinite(end) || end < FL + 2 * DIR_SIZE || end % PAGE !== 0) return null;
++	return end - DIR_SIZE;
++}
++
++// Where the DMR ID database's room ends for a codeplug room ending at end: below the directories' area when the room
++// has one (dmr_iddb.c room_end)
++export function iddbRoomEnd(end) {
++	return dirBase(end) ?? end;
++}
++
++// --- Text (net_write.py radio_text) ---
++
++// Python's str.strip() whitespace, not JavaScript's trim() (which also takes U+FEFF and leaves U+001C-U+001F, U+0085)
++const WS = "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0                　";
++const isWs = (c) => WS.includes(c);
++export function pyStrip(s, chars = null) {
++	const set = chars === null ? isWs : (c) => chars.includes(c);
++	let a = 0, b = s.length;
++	while (a < b && set(s[a])) a++;
++	while (b > a && set(s[b - 1])) b--;
++	return s.slice(a, b);
++}
++const pyLstrip = (s) => {
++	let a = 0;
++	while (a < s.length && isWs(s[a])) a++;
++	return s.slice(a);
++};
++const isDigits = (s) => /^[0-9]+$/.test(s);
++// Python's str.isdigit() of one character: decimal digits of any script, and superscripts and other digit signs
++const pyIsDigit = (c) => c !== undefined && /[\p{Nd}\u00B2\u00B3\u00B9\u2070\u2074-\u2079\u2080-\u2089\u2460-\u2468\u2474-\u247C\u2488-\u2490\u24EA\u24F5-\u24FD\u24FF\u2776-\u277E\u2780-\u2788\u278A-\u2792\u1369-\u1371\u19DA\u{10A40}-\u{10A43}\u{1F100}-\u{1F10A}]/u.test(c);
++
++// s in the radio's text bytes (one a character: ASCII and Latin-1 0xA0-0xFF), at most limit. A character Latin-1 has
++// is kept, another is folded to its plain form, or to a space when it has none; spaces are collapsed. report counts the
++// names changed ("replaced") and cut ("cut")
++export function radioText(s, limit, report = null) {
++	const out = [];
++	let changed = false;
++	for (const ch of String(s).normalize("NFC")) {
++		const c = ch.codePointAt(0);
++		if ((c >= 0x20 && c < 0x7F) || (c >= 0xA0 && c <= 0xFF)) {
++			out.push(c);
++			continue;
++		}
++		changed = true;
++		const plain = [...ch.normalize("NFKD")].filter((x) => x.codePointAt(0) >= 0x20 && x.codePointAt(0) < 0x7F).join("");
++		for (const x of plain || " ") out.push(x.charCodeAt(0));
++	}
++	// bytes.split() and a join: the only whitespace byte left is the space
++	const words = [];
++	let w = [];
++	for (const c of out) {
++		if (c === 0x20) {
++			if (w.length) words.push(w);
++			w = [];
++		} else w.push(c);
++	}
++	if (w.length) words.push(w);
++	let text = [];
++	words.forEach((x, i) => {
++		if (i) text.push(0x20);
++		text.push(...x);
++	});
++	if (report && changed) report.replaced++;
++	if (text.length > limit) {
++		if (report) report.cut++;
++		text = text.slice(0, limit);
++		while (text.length && text[text.length - 1] === 0x20) text.pop();
++	}
++	return Uint8Array.from(text);
++}
++
++export const textOf = (b) => String.fromCharCode(...b);
++const ascii = (s) => Uint8Array.from([...s].map((c) => c.charCodeAt(0)));
++const sameBytes = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
++
++// A list's report: counts for the warnings, and log, every line left out or changed as {line, code, params} in
++// net_write.py's codes (log_line): heading, not_entry, sep, range, dup, split, replaced, cut
++export function newReport() {
++	return { replaced: 0, cut: 0, skipped: 0, unread: 0, dup: 0, split: 0, log: [] };
++}
++
++const SEP_NAMES = { ";": "';'", ",": "','", "\t": "a tab" };
++
++function logLine(report, line, code, params = {}) {
++	report.log?.push({ line, code, params });
++}
++
++// radioText(), with a log entry when s is changed (characters the radio can't show) or cut (net_write.py logged_text)
++function loggedText(s, limit, report, line, what = "name") {
++	const r = report.replaced, c = report.cut;
++	const b = radioText(s, limit, report);
++	if (report.replaced > r) logLine(report, line, "replaced", { what, text: s, stored: textOf(b) });
++	if (report.cut > c) logLine(report, line, "cut", { what, text: s, stored: textOf(b), limit });
++	return b;
++}
++
++// A line whose first column is no entry's: a heading or a line left out. When the second column is a number, the log
++// says the number belongs first (net_write.py not_entry)
++function notEntry(report, line, cols, modules, heading) {
++	const second = !modules && cols.length > 1 && isDigits(cols[1]) ? cols[1] : "";
++	logLine(report, line, heading ? "heading" : "not_entry", { first: cols[0], second, modules });
++}
++
++// --- D-STAR modules (net_write.py module_number, module_text) ---
++
++const MODULE_TYPES = { REF: 1, DCS: 2, XRF: 3 };
++
++export function moduleNumber(text) {
++	const s = String(text).toUpperCase().replaceAll(" ", "");
++	if (s.length !== 7 || !(s.slice(0, 3) in MODULE_TYPES) || !isDigits(s.slice(3, 6)) || !(s[6] >= "A" && s[6] <= "Z")) return null;
++	return MODULE_TYPES[s.slice(0, 3)] * 100000 + Number(s.slice(3, 6)) * 100 + s.charCodeAt(6) - 64;
++}
++
++export function moduleText(number) {
++	const kind = Math.floor(number / 100000), refl = Math.floor(number / 100) % 1000, mod = number % 100;
++	const name = Object.keys(MODULE_TYPES).find((k) => MODULE_TYPES[k] === kind);
++	return name && mod >= 1 && mod <= 26 ? `${name}${String(refl).padStart(3, "0")} ${String.fromCharCode(64 + mod)}` : "";
++}
++
++// --- List files (net_write.py read_list) ---
++
++// A list file's lines as Python's text mode gives them (universal newlines), the encoding's byte order mark dropped
++function lines(text) {
++	const s = String(text).replace(/^﻿/, "");
++	const out = s.split(/\r\n|\r|\n/);
++	if (out.length && out[out.length - 1] === "") out.pop();
++	return out;
++}
++
++// The separator of a list file, from a line of it: a tab, else whichever of ';' and ',' comes first
++export function listSep(line) {
++	line = pyStrip(line);
++	if (line.includes("\t")) return "\t";
++	const found = [";", ","].filter((c) => line.includes(c)).map((c) => [line.indexOf(c), c]).sort((a, b) => a[0] - b[0]);
++	return found.length ? found[0][1] : ",";
++}
++
++function looksLikeData(line, modules) {
++	const first = pyStrip(pyStrip(line, "\r\n").split(listSep(line))[0]);
++	return modules ? moduleNumber(first) !== null : isDigits(first);
++}
++
++function startsLikeData(line, modules) {
++	const s = pyStrip(line).toUpperCase();
++	return modules ? s.slice(0, 3) in MODULE_TYPES && /^[0-9]/.test(pyLstrip(s.slice(3))) : /^[0-9]/.test(s);
++}
++
++// Python's str.split(sep, maxsplit)
++function splitMax(s, sep, max) {
++	const out = [];
++	let rest = s;
++	while (out.length < max) {
++		const i = rest.indexOf(sep);
++		if (i < 0) break;
++		out.push(rest.slice(0, i));
++		rest = rest.slice(i + sep.length);
++	}
++	out.push(rest);
++	return out;
++}
++
++// [[number, name bytes, line bytes]] of a list file's text, sorted, the first of each number kept. modules: the first
++// column is a D-STAR reflector and module. report (newReport()) gains the names replaced or cut, the lines left out
++// for another separator than the file's (skipped) and the lines that begin as data but can't be read (unread)
++export function readList(text, { nameCol = 1, lineCol = null, stripPrefix = null, width = 6, modules = false, report = newReport() } = {}) {
++	const out = new Map(), firstLine = new Map();
++	let fileSep = null, seenData = false, heading = false, n = 0;
++	for (const raw of lines(text)) {
++		n++;
++		const row = pyStrip(raw);
++		if (!row || row.startsWith("#")) continue;
++		const sep = fileSep || listSep(row);
++		const cols = row.split(sep).map((c) => pyStrip(c));
++		let num;
++		if (modules) num = moduleNumber(cols[0]);
++		else num = isDigits(cols[0]) ? Number(cols[0]) : null;
++		if (num === null) {
++			if (fileSep !== null && looksLikeData(row, modules)) {
++				report.skipped++;
++				logLine(report, n, "sep", { sep: SEP_NAMES[listSep(row)], file_sep: SEP_NAMES[fileSep] });
++			} else if (!seenData && !heading && !startsLikeData(row, modules)) {
++				heading = true;
++				notEntry(report, n, cols, modules, true);
++			} else {
++				report.unread++;
++				notEntry(report, n, cols, modules, false);
++			}
++			continue;
++		}
++		seenData = true;
++		if (/[\t;,]/.test(row)) fileSep = sep;
++		if (stripPrefix !== null) {
++			if (Math.floor(num / 10 ** width) !== stripPrefix) continue;
++			num %= 10 ** width;
++		}
++		if (!(num > 0 && num <= 0xFFFFFF)) {
++			report.unread++;
++			logLine(report, n, "range", { number: cols[0], max: 0xFFFFFF });
++			continue;
++		}
++		if (out.has(num)) {
++			report.dup++;
++			logLine(report, n, "dup", { number: num, first_line: firstLine.get(num) });
++			continue;
++		}
++		firstLine.set(num, n);
++		if (sep === "," && lineCol !== null && cols.length > Math.max(nameCol, lineCol) + 1) {
++			report.split++;
++			logLine(report, n, "split");
++		}
++		let name;
++		if (sep === "," && lineCol === null) {
++			const parts = splitMax(row, sep, nameCol);
++			name = parts.length > nameCol ? parts[nameCol] : "";
++		} else name = cols.length > nameCol ? cols[nameCol] : "";
++		const line = lineCol !== null && cols.length > lineCol ? cols[lineCol] : "";
++		let nb = loggedText(name, NAME_MAX, report, n);
++		if (!nb.length) nb = ascii(modules ? moduleText(num) : String(num));
++		const lb = loggedText(line, LINE_MAX, report, n, "line");
++		out.set(num, [num, nb, sameBytes(lb, nb) ? new Uint8Array(0) : lb]);
++	}
++	return [...out.keys()].sort((a, b) => a - b).map((k) => out.get(k));
++}
++
++// --- The NXDN ID list (net_write.py read_nxdn_ids) ---
++
++// Rows of a CSV text as Python's csv.reader reads it (the excel dialect): quotes doubled inside a quoted field, a
++// quote inside an unquoted field kept, characters after a closing quote kept, a blank line an empty row
++export function csvRows(text) {
++	const s = String(text);
++	const rows = [];
++	let row = [], field = "", state = "start", i = 0, line = 1;
++	const endField = () => {
++		row.push(field);
++		field = "";
++	};
++	while (i < s.length) {
++		const c = s[i];
++		if (state === "quoted") {
++			if (c === '"' && s[i + 1] === '"') {
++				field += '"';
++				i += 2;
++				continue;
++			}
++			if (c === '"') state = "after";
++			else {
++				field += c;
++				if (c === "\n" || (c === "\r" && s[i + 1] !== "\n")) line++;
++			}
++			i++;
++			continue;
++		}
++		if (c === "\r" || c === "\n") {
++			if (state !== "start" || row.length) endField();
++			Object.defineProperty(row, "line", { value: line++ });	// (not enumerable: rows stay plain arrays)
++			rows.push(row);
++			row = [];
++			state = "start";
++			i += c === "\r" && s[i + 1] === "\n" ? 2 : 1;
++			continue;
++		}
++		if (c === ",") {
++			endField();
++			state = "fstart";
++		} else if (c === '"' && (state === "start" || state === "fstart")) state = "quoted";
++		else {
++			field += c;
++			state = "field";
++		}
++		i++;
++	}
++	if (state !== "start") {
++		endField();
++		Object.defineProperty(row, "line", { value: line });
++		rows.push(row);
++	}
++	return rows;
++}
++
++// [[id, name bytes, empty]] of radioid.net's NXDN list (RADIO_ID, CALLSIGN, FIRST_NAME, ...; a header line first): the
++// name is the call sign and first name. IDs past 65535, and lines that begin as an ID but aren't one, are counted in
++// report.unread, never kept; the first line of an ID is kept
++export function readNxdnIds(text, { report = newReport() } = {}) {
++	const out = new Map(), firstLine = new Map();
++	let heading = false;
++	for (const row of csvRows(String(text).replace(/^\uFEFF/, ""))) {
++		const n = row.line;
++		if (!row.length || !pyStrip(row[0]) || pyLstrip(row[0]).startsWith("#")) continue;
++		const first = pyStrip(row[0]);
++		if (!isDigits(first)) {
++			if (!out.size && !heading && !pyIsDigit(first[0])) {
++				heading = true;		// the header line
++				logLine(report, n, "heading", { first, second: "", modules: false });
++			} else {
++				report.unread++;
++				logLine(report, n, "not_entry", { first, second: "", modules: false });
++			}
++			continue;
++		}
++		const num = Number(first);
++		if (!(num > 0 && num <= NXDN_ID_MAX)) {
++			report.unread++;
++			logLine(report, n, "range", { number: first, max: NXDN_ID_MAX });
++			continue;
++		}
++		if (out.has(num)) {
++			report.dup++;
++			logLine(report, n, "dup", { number: num, first_line: firstLine.get(num) });
++			continue;
++		}
++		firstLine.set(num, n);
++		const words = row.slice(1, 3).map((c) => pyStrip(c)).filter(Boolean);
++		let name = loggedText(words.join(" "), NAME_MAX, report, n);
++		if (!name.length) name = ascii(String(num));
++		out.set(num, [num, name, new Uint8Array(0)]);
++	}
++	return [...out.keys()].sort((a, b) => a - b).map((k) => out.get(k));
++}
++
++// --- The file (net_write.py encode_dirs, decode_dirs) ---
++
++function leb(v) {
++	const out = [];
++	for (;;) {
++		const b = v % 128;
++		v = Math.floor(v / 128);
++		out.push(b | (v ? 0x80 : 0));
++		if (!v) return out;
++	}
++}
++
++const le16 = (v) => [v & 0xFF, (v >> 8) & 0xFF];
++const le32 = (v) => [v & 0xFF, (v >>> 8) & 0xFF, (v >>> 16) & 0xFF, (v >>> 24) & 0xFF];
++const filledPage = (bytes) => {
++	const p = new Uint8Array(PAGE).fill(0xFF);
++	p.set(bytes);
++	return p;
++};
++
++// A tag's 8 bytes: its characters padded with spaces
++export function tagBytes(tag) {
++	const s = String(tag);
++	if (s.length < 1 || s.length > TAG_LEN || !/^[\x21-\x7E]+$/.test(s) || s !== s.toUpperCase()) throw new DirError("dir_tag", { tag: s });
++	return ascii(s.padEnd(TAG_LEN, " "));
++}
++
++// The number of pages a directory takes (its index page and record pages), for the room check before an import
++export function dirPages(d) {
++	return encodePages(d).length;
++}
++
++// [index page, record pages...] of one directory, as encode_dirs lays it out from first (the index page's number)
++function encodePages(d, first = 1) {
++	const pages = [null];
++	const index = [];
++	let cur = [0, 0], count = 0, prev = 0, start = 0;
++	const close = () => {
++		if (count) {
++			cur[0] = count & 0xFF;
++			cur[1] = count >> 8;
++			index.push(...le32(start), ...le16(first + pages.length), ...le16(count));
++			pages.push(filledPage(cur));
++		}
++		cur = [0, 0];
++		count = 0;
++	};
++	for (const [num, name, line] of d.records) {
++		const tail = [name.length, ...name, ...(d.strings === 2 ? [line.length, ...line] : [])];
++		let body = [...leb(count ? num - prev : num), ...tail];
++		if (count && cur.length + body.length > PAGE_FILL) {
++			close();
++			body = [...leb(num), ...tail];
++		}
++		if (!count) start = num;
++		cur.push(...body);
++		count++;
++		prev = num;
++	}
++	close();
++	if (index.length > PAGE) throw new DirError("dir_index_full", { tag: d.tag });
++	pages[0] = filledPage(index);
++	pages.entries = index.length / INDEX_ENTRY;
++	return pages;
++}
++
++// The file's bytes for dirs, deterministic for one build time (seconds since 1970)
++export function encodeDirs(dirs, built) {
++	if (dirs.length > DIR_MAX) throw new DirError("dir_too_many", { n: dirs.length, max: DIR_MAX });
++	const pages = [null];
++	const rows = [];
++	for (const d of dirs) {
++		const tag = tagBytes(d.tag);
++		const indexPage = pages.length;
++		const own = encodePages(d, indexPage);
++		pages.push(...own);
++		const entries = own.entries;
++		rows.push(...tag, d.kind, d.strings, ...le16(d.records.length), ...le16(indexPage), ...le16(entries),
++			...le16(entries ? indexPage + 1 : 0), 0, 0, 0, 0, 0, 0);
++	}
++	if (pages.length * PAGE > DIR_FILE_MAX) throw new DirError("dir_too_big", { bytes: pages.length * PAGE, max: DIR_FILE_MAX });
++	const head = [0x4E, 0x44, 0x69, 0x72, 1, dirs.length, ...le16(pages.length), ...le32(crc32(Uint8Array.from(rows))), ...le32(built >>> 0)];
++	pages[0] = filledPage([...head, ...rows]);
++	const out = new Uint8Array(pages.length * PAGE);
++	pages.forEach((p, i) => out.set(p, i * PAGE));
++	return out;
++}
++
++// The header of a file, or null when data holds none: {count, pages, crc, built}
++export function readDirHeader(data) {
++	if (!data || data.length < 16 || data[0] !== 0x4E || data[1] !== 0x44 || data[2] !== 0x69 || data[3] !== 0x72 || data[4] !== 1 || data[5] > DIR_MAX) return null;
++	const pages = data[6] | (data[7] << 8);
++	if (!pages || pages * PAGE > DIR_SIZE) return null;
++	return { count: data[5], pages, crc: (data[8] | (data[9] << 8) | (data[10] << 16) | (data[11] << 24)) >>> 0,
++		built: (data[12] | (data[13] << 8) | (data[14] << 16) | (data[15] << 24)) >>> 0 };
++}
++
++// {built, list: [directory]} of a file, null when it is none (or damaged: its table's CRC or its pages wrong)
++export function decodeDirs(data) {
++	const h = readDirHeader(data);
++	if (!h || data.length < PAGE || crc32(data.subarray(16, 16 + ROW * h.count)) !== h.crc || h.pages * PAGE > data.length) return null;
++	const u16 = (a) => data[a] | (data[a + 1] << 8);
++	const u32 = (a) => (data[a] | (data[a + 1] << 8) | (data[a + 2] << 16) | (data[a + 3] << 24)) >>> 0;
++	const list = [];
++	try {
++		for (let i = 0; i < h.count; i++) {
++			const r = 16 + ROW * i;
++			const tag = textOf(data.subarray(r, r + TAG_LEN)).replace(/[\0\xFF ]+$/, "");
++			const kind = data[r + 8], strings = data[r + 9], ipage = u16(r + 12), entries = u16(r + 14);
++			if (strings < 1 || strings > 2 || (entries && (ipage < 1 || ipage >= h.pages))) return null;
++			const records = [];
++			for (let e = 0; e < entries; e++) {
++				const at = ipage * PAGE + e * INDEX_ENTRY, page = u16(at + 4), count = u16(at + 6);
++				if (page < 1 || page >= h.pages) return null;
++				let p = page * PAGE + 2, num = 0;
++				for (let k = 0; k < count; k++) {
++					let v = 0, mul = 1, b;
++					do {
++						b = data[p++];
++						v += (b & 0x7F) * mul;
++						mul *= 128;
++					} while (b & 0x80 && mul < 2 ** 35);
++					num = k === 0 ? v : num + v;
++					const texts = [];
++					for (let s = 0; s < strings; s++) {
++						const n = data[p];
++						texts.push(data.slice(p + 1, p + 1 + n));
++						p += 1 + n;
++					}
++					if (p > (page + 1) * PAGE) return null;
++					records.push([num, texts[0], strings === 2 ? texts[1] : new Uint8Array(0)]);
++				}
++			}
++			list.push({ tag, kind, strings, records });
++		}
++	} catch {
++		return null;
++	}
++	return { built: h.built, list };
++}
++
++// --- The editor's directories (model.dirs) ---
++// null: the radio's directories aren't known (a file opened, a new codeplug): a write leaves them as they are.
++// {built, list, raw}: the directories the radio is to hold. raw: the file as read, while nothing changed, so a write
++// compares the radio's own bytes and sends nothing; an edit drops it and the file is made again with a new build time
++
++// The file a write is to leave on the radio: bytes, or null for none (every directory removed: its header page erased)
++export function dirsFile(dirs) {
++	if (!dirs) return undefined;
++	if (dirs.raw) return dirs.raw;
++	return dirs.list.length ? encodeDirs(dirs.list, dirs.built) : null;
++}
++
++// dirs (or none yet) with the directory of tag replaced by d, or removed when d is null; a new object, for undo.
++// Throws DirError when the file would not fit
++export function withDirectory(dirs, tag, d, built = Math.floor(Date.now() / 1000)) {
++	const list = (dirs?.list ?? []).filter((x) => x.tag !== tag);
++	if (d) {
++		const at = (dirs?.list ?? []).findIndex((x) => x.tag === tag);
++		list.splice(at < 0 ? list.length : at, 0, { ...d, tag });
++	}
++	const next = { built, list, raw: null };
++	if (list.length) encodeDirs(list, built);	// the room and the count checked now, not at the write
++	return next;
++}
++
++export const findDir = (dirs, tag) => dirs?.list.find((d) => d.tag === tag) ?? null;
++
++// Bytes the file takes, and how many pages: for the room line
++export function dirsUse(dirs) {
++	const f = dirs ? dirsFile(dirs) : null;
++	const pages = f ? readDirHeader(f)?.pages ?? 0 : 0;
++	return { bytes: pages * PAGE, max: DIR_FILE_MAX, pages };
++}
+diff --git a/static/js/codeplug/netimport.js b/static/js/codeplug/netimport.js
+index dceb408..e21fd2e 100644
+--- a/static/js/codeplug/netimport.js
++++ b/static/js/codeplug/netimport.js
+@@ -176,6 +176,9 @@ export function radioText(s, limit) {
+ // default}), checked as the loader checks them. Throws ImportError
+ export function definitionsFrom(text) {
+ 	const defs = parseToml(text);
++	// The loader's top-level keys (net_write.py TOP_KEYS); nxdn_ids names a file the ID databases tab imports
++	for (const k of Object.keys(defs))
++		if (!["network", "repeater", "nxdn_ids", "built"].includes(k)) throw new ImportError(`no such key ${JSON.stringify(k)}`);
+ 	const nets = defs.network ?? [];
+ 	const reps = defs.repeater ?? [];
+ 	if (!Array.isArray(nets) || !Array.isArray(reps)) throw new ImportError("network and repeater must be [[tables]]");
+@@ -214,6 +217,7 @@ export function definitionsFrom(text) {
+ 			if (!(v >= 0 && v <= NUM_MAX)) throw new ImportError(`${what}: ${v} is not a number of the network`);
+ 		const tag = n.tag ? String(n.tag) : "";
+ 		if (tag && !tagValid(tag)) throw new ImportError(`${what}: tag ${JSON.stringify(tag)}: 1 to 8 capital letters or digits`);
++		if (tag === "NXDNID") throw new ImportError(`${what}: tag NXDNID is the NXDN ID list's`);
+ 		const ownId = intOf(n.own_id ?? 0, `${what} own_id`);
+ 		if (!(ownId >= 0 && ownId <= OWN_ID_MAX)) throw new ImportError(`${what}: own_id ${ownId} is not a DMR ID`);
+ 		return newNetwork({
+diff --git a/static/js/codeplug/sources/output.js b/static/js/codeplug/sources/output.js
+index 6298097..132970d 100644
+--- a/static/js/codeplug/sources/output.js
++++ b/static/js/codeplug/sources/output.js
+@@ -9,11 +9,14 @@ import { LIMITS } from "../records.js?v=4a6f63fa1c";
+ import { newContact } from "../model.js?v=1fd60e66a2";
+ import { format } from "./radioid.js?v=c16ffd9bbf";
+ import { foldLetters } from "../fields.js?v=c16ffd9bbf";
++import { iddbRoomEnd } from "../netdir.js";
+ 
+-// The room for the ID database: a radio's codeplug end as an image address (radios.json codeplug {base, end})
++// The room for the ID database: a radio's codeplug end as an image address (radios.json codeplug {base, end}), less
++// the network directories' area at its top when the room has one (netdir.js iddbRoomEnd, the firmware's dmr_iddb.c
++// room_end): a database written past it would run into the directories and the repeater list
+ export function iddbEnd(radio) {
+ 	const cp = radio?.codeplug;
+-	return cp && cp.end > cp.base ? cp.end - cp.base : Infinity;
++	return cp && cp.end > cp.base ? iddbRoomEnd(cp.end - cp.base) : Infinity;
+ }
+ 
+ // The ID database's size for these records ([{id, text}]) and how many fit before end. Format N: textLen characters
+diff --git a/static/js/codeplug/transport.js b/static/js/codeplug/transport.js
+index 9330922..c0a82d2 100644
+--- a/static/js/codeplug/transport.js
++++ b/static/js/codeplug/transport.js
+@@ -18,6 +18,7 @@ import { crc32, sleep } from "../flasher/bytes.js?v=c16ffd9bbf";
+ import { encodeBlock } from "../flasher/lz4.js?v=c16ffd9bbf";
+ import { FastLink, FastError, BLOCK, REASON } from "./fastlink.js?v=d7aaac3b33";
+ import { note } from "../diag.js?v=c16ffd9bbf";
++import { dirBase, iddbRoomEnd, readDirHeader, decodeDirs, PAGE, DIR_FILE_MAX } from "./netdir.js";
+ 
+ import { BOOT_COLOR_AREA } from "./bootimage.js?v=e2482525d8";
+ 
+@@ -350,7 +351,7 @@ export class CpsSerial {
+ 
+ 	// Write the plan; throws when the radio refuses a sector
+ 	async write(want, have, { iddb = false, progress = () => {}, signal } = {}) {
+-		if (iddb && idDbEnd(want.bytes) > this.end) throw new TransportError("iddb_too_big");
++		if (iddb && idDbEnd(want.bytes) > iddbRoomEnd(this.end)) throw new TransportError("iddb_too_big");
+ 		return this.fastOr(() => this.fastWrite(want, have, { iddb, progress, signal }), () => this.cpsWrite(want, have, { iddb, progress, signal }));
+ 	}
+ 
+@@ -554,6 +555,139 @@ export class CpsSerial {
+ 		}
+ 	}
+ 
++	// --- The network directories' file (DM32-nxdn-p25 docs/spec/dmr-networks.md 4, netdir.js) ---
++	// Its own 4 KB pages at the top of the radio's room, apart from the codeplug image: read and written page by page,
++	// never past the file's 384 KB, so never into the repeater list above it
++
++	// The file's first image address on this radio, or null when its room has none
++	get dirBase() {
++		return dirBase(this.end);
++	}
++
++	// Pages of the file's area, as image addresses: checked before any is read or written
++	dirPage(i) {
++		const base = this.dirBase;
++		if (base === null || !Number.isInteger(i) || i < 0 || (i + 1) * PAGE > DIR_FILE_MAX) throw new TransportError("dir_range", { page: i });
++		return base + i * PAGE;
++	}
++
++	// One page's bytes: blank or matching cache (the file as last read) without reading it again over the fast protocol
++	async dirGet(i, { cache = null, sums = null } = {}) {
++		const a = this.dirPage(i);
++		if (this.fast) {
++			const s = sums?.get(a) ?? (await this.fastSums([a])).get(a);
++			if (s.blank) return new Uint8Array(PAGE).fill(0xFF);
++			const c = cache?.length >= (i + 1) * PAGE ? cache.subarray(i * PAGE, (i + 1) * PAGE) : null;
++			if (c && crc32(c) === s.crc) return c.slice();
++			this.moved += PAGE;
++			return this.fl.read(a);
++		}
++		const r = await this.link.cpsDump(1, this.base + a, PAGE, { chunk: this.chunk });
++		if (!r.complete) throw new TransportError("read_refused", { addr: a });
++		this.moved += PAGE;
++		return r.data;
++	}
++
++	// The radio's directory file: {file} with its pages in use (the header says how many), file null when it holds
++	// none (no header, or a damaged one), or null when this radio's room has no area for it
++	async readDirs({ cache = null, signal, progress = () => {} } = {}) {
++		if (this.dirBase === null) return null;
++		const head = await this.dirGet(0, { cache });
++		const h = readDirHeader(head);
++		if (!h || h.pages * PAGE > DIR_FILE_MAX) return { file: null };
++		const file = new Uint8Array(h.pages * PAGE);
++		file.set(head);
++		const sums = this.fast && h.pages > 1 ? await this.fastSums(Array.from({ length: h.pages - 1 }, (_, k) => this.dirPage(k + 1))) : null;
++		progress(1, h.pages);
++		for (let i = 1; i < h.pages; i++) {
++			if (signal?.aborted) throw new TransportError("stopped");
++			file.set(await this.dirGet(i, { cache, sums }), i * PAGE);
++			progress(i + 1, h.pages);
++		}
++		return { file: decodeDirs(file) ? file : null };
++	}
++
++	// What leaving want on the radio takes: [[page, bytes]] of the pages that differ (want null: the header page
++	// erased, so no file). have: the file as last read from this radio, trusted over the CPS only while the radio's
++	// header page is still its header page. The fast protocol compares every page by its CRC
++	async planDirs(want, have = null) {
++		if (this.dirBase === null) throw new TransportError("dir_no_room");
++		const blank = new Uint8Array(PAGE).fill(0xFF);
++		const pages = want ? Array.from({ length: want.length / PAGE }, (_, i) => want.subarray(i * PAGE, (i + 1) * PAGE)) : [blank];
++		if (pages.length * PAGE > DIR_FILE_MAX || want?.length % PAGE) throw new TransportError("dir_range", { page: pages.length });
++		let differs;
++		if (this.fast) {
++			const sums = await this.fastSums(pages.map((_, i) => this.dirPage(i)));
++			differs = pages.map((p, i) => crc32(p) !== sums.get(this.dirPage(i)).crc);
++		} else {
++			const head = await this.dirGet(0);
++			const same = (a, b) => a.length === b.length && a.every((x, k) => x === b[k]);
++			if (same(head, pages[0])) differs = pages.map(() => false);
++			else {
++				const known = have && have.length >= PAGE && same(head, have.subarray(0, PAGE));
++				differs = pages.map((p, i) => i === 0 || !known || have.length < (i + 1) * PAGE || !same(p, have.subarray(i * PAGE, (i + 1) * PAGE)));
++			}
++		}
++		// the header page goes whenever anything does: it is erased first and written again last
++		if (differs.some(Boolean)) differs[0] = true;
++		const plan = pages.map((p, i) => [i, p]).filter((_, i) => differs[i]);
++		// what goes over the line: LZ4 streams with the fast protocol, the pages themselves with the CPS (the header
++		// page twice: erased, then written)
++		const size = (b) => (b.every((x) => x === 0xFF) ? 0 : this.fast ? encodedSize(b) : PAGE);
++		return { plan, pages: plan.length, bytes: plan.reduce((n, [, b]) => n + size(b), 0) + (plan.length && !this.fast ? PAGE : 0) };
++	}
++
++	// Write a planDirs() plan in the radio's safe order (dmr-networks.md 4): the header page erased first, the other
++	// pages, the header page last, so a write cut short leaves no file rather than a new header over old pages. Then
++	// each page is checked on the radio. Returns the pages written
++	async writeDirs({ plan }, { signal, progress = () => {} } = {}) {
++		if (!plan.length) return 0;
++		const blank = new Uint8Array(PAGE).fill(0xFF);
++		const head = plan.find(([i]) => i === 0)?.[1] ?? null;
++		const order = [[0, blank], ...plan.filter(([i]) => i !== 0)];
++		if (head && head.some((x) => x !== 0xFF)) order.push([0, head]);
++		const blocks = order.map(([i, b]) => [this.dirPage(i), b]);
++		let done = 0;
++		const step = () => progress(++done, blocks.length);
++		if (this.fast) {
++			try {
++				await this.fl.begin(false);
++			} catch (e) {
++				// a session another tool left open: ended, and begun again
++				if (!(e instanceof FastError && e.reason === REASON.STATE)) throw e;
++				await this.fl.abort();
++				await this.fl.begin(false);
++			}
++			try {
++				for (const [a, b] of blocks) {
++					if (signal?.aborted) throw new TransportError("stopped");
++					await this.fl.write(a, b);
++					step();
++				}
++				await this.fl.commit();
++			} catch (e) {
++				await this.fl.abort();
++				if (e instanceof FastError) throw new TransportError(e.status === "no answer" ? "write_no_answer" : "write_refused", { addr: 0, step: `directories ${e.what} (${e.message})` });
++				throw e;
++			}
++		} else {
++			for (const [a, b] of blocks) {
++				if (signal?.aborted) throw new TransportError("stopped");
++				await this.writeSector(a, [[a, b]]);
++				step();
++			}
++		}
++		// what the radio holds now, against what was written last at each page
++		const last = new Map(blocks);
++		const sums = this.fast ? await this.fastSums([...last.keys()].sort((x, y) => x - y)) : null;
++		for (const [a, b] of last) {
++			const got = sums ? null : await this.link.cpsDump(1, this.base + a, PAGE, { chunk: this.chunk });
++			const ok = sums ? sums.get(a).crc === crc32(b) : got.complete && got.data.every((x, k) => x === b[k]);
++			if (!ok) throw new TransportError("verify_failed", { addr: a });
++		}
++		return blocks.length;
++	}
++
+ 	// End the session: the radio reloads the codeplug (C 5) and shows the new channels without a restart
+ 	async finish() {
+ 		await this.link.cpsClose();
+diff --git a/static/js/editor/app.js b/static/js/editor/app.js
+index 08c2a3c..991afa8 100644
+--- a/static/js/editor/app.js
++++ b/static/js/editor/app.js
+@@ -14,7 +14,7 @@ import { CodeplugImage, IDDB_HEADER, EDITOR_REGIONS } from "../codeplug/image.js
+ import { decode, encode, empty, remove, validate, newChannel, newContact, numberAll, assignNumbers } from "../codeplug/model.js?v=1fd60e66a2";
+ import { LIMITS, decodeGeneral } from "../codeplug/records.js?v=4a6f63fa1c";
+ import { BOOT_IMAGE_EDGE, packBootImage, BOOT_COLOR_EDGE, packBootColor, bootColorForWrite } from "../codeplug/bootimage.js?v=e2482525d8";
+-import { CpsSerial, TransportError, estimate, keepIdentity, IDENTITY, iddbRanges } from "../codeplug/transport.js?v=c646c8ea83";
++import { CpsSerial, TransportError, estimate, keepIdentity, IDENTITY, iddbRanges, idDbEnd } from "../codeplug/transport.js?v=c646c8ea83";
+ import { FastError } from "../codeplug/fastlink.js?v=d7aaac3b33";
+ import { KEYS, RECORD_KEYS, SIG_STEPS, SIG_HZ_MAX, SIG_HZ_UNIT, SIG_MS_MAX, recordValid, sameRecord } from "../codeplug/kv.js?v=ad0b2d983d";
+ import { convert as convertDb, readHeader as dbHeader } from "../codeplug/iddb.js?v=c16ffd9bbf";
+@@ -27,6 +27,8 @@ import { bulkColumns, columns, channelForm, formDialog, membersDialog, refLabel,
+ import { systemsTab, systemsShown, modeSettingsPart, keyringPart } from "./modesview.js?v=121b47d6ea";
+ import { networkForm, blankNetwork, importDefinitions, importDmrGateway } from "./networksview.js";
+ import { NET_MAX } from "../codeplug/networks.js";
++import { directoriesPanel } from "./dirsview.js";
++import { decodeDirs, dirsFile } from "../codeplug/netdir.js";
+ import { drawBootPreview, BOOT_PREVIEW_WIDTH, BOOT_PREVIEW_HEIGHT } from "./bootpreview.js?v=e2482525d8";
+ import { syncModes, withoutSecrets } from "../codeplug/channelmodes.js?v=dfce712279";
+ import { openFile, saveBytes, secretFreeBytes, settingsForWrite, isRestrictedSnapshot, writeBaseline, tftpBytes, datedName, FileError, imageFrom, saveDraft, loadDraft, clearDraft } from "./files.js?v=4cdafb8752";
+@@ -101,7 +103,9 @@ function draftSoon() {
+ 	clearTimeout(draftTimer);
+ 	draftTimer = setTimeout(() => {
+ 		try {
+-			saveDraft({ bytes: secretFreeBytes(encode(S.model)), name: S.fileName, dirty: S.dirty, at: new Date().toISOString() });
++			// the network directories with it (a codeplug file doesn't carry them): the file to write, null for none
++			const dirs = S.model.dirs ? { file: dirsFile(S.model.dirs) } : null;
++			saveDraft({ bytes: secretFreeBytes(encode(S.model)), dirs, name: S.fileName, dirty: S.dirty, at: new Date().toISOString() });
+ 		} catch {
+ 			// an invalid model can't be encoded yet; the next change saves it
+ 		}
+@@ -201,6 +205,7 @@ function renderView(p) {
+ 	if (S.grid && S.grid.table === tab) {
+ 		S.grid.g.setRows(S.model[tab]);
+ 		S.grid.update();
++		S.grid.below?.replaceChildren(directoriesPanel(api()));
+ 		return;
+ 	}
+ 	const g = new Grid({
+@@ -230,9 +235,11 @@ function renderView(p) {
+ 		} });
+ 	const actions = h("div", { class: "ed-actions" });
+ 	const update = () => actions.replaceChildren(...tableActions(tab, g));
+-	S.grid = { table: tab, g, update };
++	// the Networks tab's directories, under its table (dirsview.js)
++	const below = tab === "networks" ? h("div", {}, directoriesPanel(api())) : null;
++	S.grid = { table: tab, g, update, below };
+ 	update();
+-	view.replaceChildren(h("div", { class: "ed-bar" }, actions, filter), g.el);
++	view.replaceChildren(h("div", { class: "ed-bar" }, actions, filter), g.el, ...(below ? [below] : []));
+ }
+ 
+ function tableActions(tab, g) {
+@@ -870,9 +877,12 @@ async function connect() {
+ 		// #sim-compact: firmware that reads a format C ID database; &release=vYY.M: a radio that runs that release;
+ 		// &git_time=N: a build of a commit from that time (Unix seconds)
+ 		const hash = location.hash;
+-		S.fake = S.fake || new FakeCpsRadio({ board: "DM-32UV", image: CodeplugImage.blank().bytes, foreign: hash === "#sim-foreign",
++		// the DM-32UV's data flash map (codeplug at 0x700000, its room to 0xF00000), so the network directories sit where
++		// the radio keeps them; &fast: a radio that speaks the fast codeplug protocol too
++		const fast = /[#&-]fast\b/.test(hash) ? ",CPS_FAST" : "";
++		S.fake = S.fake || new FakeCpsRadio({ board: "DM-32UV", base: 0x700000, end: 0xF00000, image: CodeplugImage.blank().bytes, foreign: hash === "#sim-foreign",
+ 			// #sim-modes: firmware that runs every channel mode the editor knows (modes.js)
+-			features: hash.startsWith("#sim-compact") ? "FM,DMR,SPLASH_COLOR,IDDB_COMPACT,SIG_TONES" : hash.startsWith("#sim-modes") ? "FM,DMR,SPLASH_COLOR,DMR_TRUNK,P25,P25_TRUNK,NXDN,SIG_TONES" : "FM,DMR,SPLASH_COLOR,SIG_TONES", release: hash.match(/[#&]release=([\w.]+)/)?.[1],
++			features: (hash.startsWith("#sim-compact") ? "FM,DMR,SPLASH_COLOR,IDDB_COMPACT,SIG_TONES" : hash.startsWith("#sim-modes") ? "FM,DMR,SPLASH_COLOR,DMR_TRUNK,P25,P25_TRUNK,NXDN,SIG_TONES" : "FM,DMR,SPLASH_COLOR,SIG_TONES") + fast, release: hash.match(/[#&]release=([\w.]+)/)?.[1],
+ 			gitTime: Number(hash.match(/[#&]git_time=(\d+)/)?.[1]) || 0 });
+ 		stream = S.fake.stream();
+ 	} else {
+@@ -1128,8 +1138,19 @@ async function readRadio() {
+ 			const readDb = dbBytes > 0 && (seconds < IDDB_ASK || await askIddb(c, db, dbBytes, seconds));
+ 			const t0 = performance.now(), moved = c.transport.moved;
+ 			// the header just read serves as the cache for its own block on a first read
+-			const img = await withProgress(t("editor.reading", { radio: c.radio.name }), (bar, signal) =>
+-				c.transport.read({ iddb: readDb, signal, cache: c.image || head, progress: (n, total) => bar.set(n, total) }));
++			let dirs = null;
++			const img = await withProgress(t("editor.reading", { radio: c.radio.name }), async (bar, signal) => {
++				const r = await c.transport.read({ iddb: readDb, signal, cache: c.image || head, progress: (n, total) => bar.set(n, total) });
++				// the network directories' file: only its pages in use, those unchanged since the last read not read again
++				// A radio that refuses the area (a firmware that serves less) leaves them unknown, so a write leaves them be
++				try {
++					dirs = await c.transport.readDirs({ cache: c.dirFile, signal, progress: (n, total) => bar.set(n, total, t("editor.dirs.reading")) });
++				} catch (e) {
++					if (signal?.aborted || c.transport.lost || !(e instanceof FastError || e?.code === "read_refused")) throw e;
++					diag.note("directories not read", { error: e.message });
++				}
++				return r;
++			});
+ 			// how fast this radio and cable read, for the next estimate (a read from the cache says nothing): by the bytes
+ 			// that crossed the link, not the progress, which also counts blank blocks the fast protocol skips. A read of a
+ 			// few blocks is mostly round trips: too few to tell
+@@ -1143,6 +1164,10 @@ async function readRadio() {
+ 				img.bytes.fill(0xFF, IDDB_HEADER[0], IDDB_HEADER[1]);
+ 			}
+ 			load(decode(img), `${c.radio.id}-codeplug`, { fromRadio: true, restricted });
++			// what the radio holds (null: this radio has no room for the file, so the editor doesn't know any)
++			c.dirFile = dirs?.file ?? null;
++			S.model.dirs = dirs ? dirsFrom(dirs.file) : null;
++			refresh();
+ 			c.dbKnown = !db || readDb;
+ 			S.iddbSkipped = db && !readDb ? { count: db.count, bytes: dbBytes, seconds } : null;
+ 			if (S.iddbSkipped) refresh();
+@@ -1207,6 +1232,32 @@ async function offerUpdate(c) {
+ 	}, () => {}, { cancel: t("editor.update.later") });
+ }
+ 
++// The model's directories from a file's bytes (null: none on the radio): {built, list, raw}. A file the editor can't
++// read (damaged, a later version) is unknown, never "none": a write must not erase it
++function dirsFrom(file) {
++	const d = file ? decodeDirs(file) : null;
++	return d ? { ...d, raw: file } : file ? null : { built: 0, list: [], raw: null };
++}
++
++// What a write does to the radio's network directories (dmr-networks.md 4): null when nothing (the model doesn't
++// know them, or the radio has no room: said once), else {want, plan}. Not over a DMR ID database of the radio's that
++// runs into their area: one an editor without this bound wrote
++async function planDirs(c, file, iddb) {
++	const want = dirsFile(S.model.dirs);
++	if (want === undefined) return null;
++	const base = c.transport.dirBase;
++	if (base === null) {
++		if (want) say(t("editor.dirs.no_room", { radio: c.radio.name }), "warn");
++		return null;
++	}
++	const top = iddb ? idDbEnd(file.bytes) : dbHeader(c.image.bytes) ? idDbEnd(c.image.bytes) : 0;
++	if (top > base) {
++		say(t("editor.dirs.iddb_overlap"), "warn");
++		return null;
++	}
++	return { want, plan: await c.transport.planDirs(want, c.dirFile ?? null) };
++}
++
+ function writeRadio() {
+ 	return exclusive(planWrite);
+ }
+@@ -1252,18 +1303,21 @@ async function planWrite() {
+ 		const kept = keepIdentity(file, c.image);
+ 		const differs = IDENTITY.some(([a, b]) => kept.bytes.subarray(a, b).some((x, i) => x !== file.bytes[a + i]));
+ 		const plans = { file: await c.transport.plan(file, c.image, { iddb }) };
++		stage = "plan directories";
++		const dirs = await planDirs(c, file, iddb);
+ 		plans.kept = differs ? await c.transport.plan(kept, c.image, { iddb }) : plans.file;
+ 		let keep = keepPref() && differs;
+ 		const choice = () => (keep ? { want: kept, ...plans.kept } : { want: file, ...plans.file });
+-		diag.note("write plan", { bytes: choice().bytes, sectors: choice().plan.length, iddb, keep });
++		diag.note("write plan", { bytes: choice().bytes, sectors: choice().plan.length, iddb, keep, dirPages: dirs?.plan.pages ?? null });
+ 		const prepared = c.prepared ? `${t("editor.storage.done", { radio: c.radio.name })} ` : "";
+ 		c.prepared = false;
+ 		// by the plan, not its bytes: a block written blank counts no bytes
+-		if (!choice().plan.length) return say(prepared + t("editor.write_nothing", { radio: c.radio.name }), "ok");
++		if (!choice().plan.length && !dirs?.plan.pages) return say(prepared + t("editor.write_nothing", { radio: c.radio.name }), "ok");
+ 		const summary = h("p", {});
+ 		const summarize = () => {
+-			const { bytes } = choice();
+-			const text = [t("editor.write_summary", { radio: c.radio.name, bytes: fmtNum(bytes), seconds: estimate(bytes, c.cable, choice().blocks) })];
++			const bytes = choice().bytes + (dirs?.plan.bytes || 0);
++			const text = [t("editor.write_summary", { radio: c.radio.name, bytes: fmtNum(bytes), seconds: estimate(bytes, c.cable, (choice().blocks || 0) + (dirs?.plan.pages || 0)) })];
++			if (dirs?.plan.pages) text.push(t("editor.dirs.write_summary", { n: dirs.plan.pages }));
+ 			if (iddb) text.push(t(c.transport.fast ? "editor.write_iddb_fast" : "editor.write_iddb", { n: dbHeader(file.bytes)?.count ?? 0 }));
+ 			if (older) text.push(t("editor.write_iddb_older"));
+ 			if (older?.dropped) text.push(t("editor.write_iddb_cut", { dropped: fmtNum(older.dropped) }));
+@@ -1284,7 +1338,7 @@ async function planWrite() {
+ 		}
+ 		dialog(t("editor.write"), body, t("editor.write"), (close) => {
+ 			close();
+-			writeChosen(c, choice(), iddb, prepared, editBase);
++			writeChosen(c, choice(), iddb, prepared, editBase, dirs);
+ 		});
+ 	} catch (e) {
+ 		await fail(stage, e);
+@@ -1315,7 +1369,7 @@ function keepPref(v) {
+ 	return !!v;
+ }
+ 
+-function writeChosen(c, { want }, iddb, prepared, editBase) {
++function writeChosen(c, { want }, iddb, prepared, editBase, dirs = null) {
+ 	return exclusive(async () => {
+ 		let step = "write codeplug";
+ 		try {
+@@ -1324,6 +1378,11 @@ function writeChosen(c, { want }, iddb, prepared, editBase) {
+ 				const r = await c.transport.write(want, iddb && !c.transport.fast ? null : c.image, { iddb, signal, progress: (n, total) => bar.set(n, total, t("editor.progress.write")) });
+ 				step = "verify codeplug";
+ 				await c.transport.verify(want, r.plan, { progress: (n, total) => bar.set(n, total, t("editor.progress.verify")) });
++				// the directories before the radio reloads the codeplug, so it reads the new file
++				if (dirs?.plan.pages) {
++					step = "write directories";
++					await c.transport.writeDirs(dirs.plan, { signal, progress: (n, total) => bar.set(n, total, t("editor.dirs.writing")) });
++				}
+ 				step = "finish write";
+ 				await c.transport.finish();
+ 				return r;
+@@ -1331,13 +1390,18 @@ function writeChosen(c, { want }, iddb, prepared, editBase) {
+ 			diag.note("write done", { bytes: res.bytes, sectors: res.sectors });
+ 			c.image = want.clone();
+ 			if (iddb) c.dbKnown = true;
++			if (dirs) {
++				c.dirFile = dirs.want;
++				// the file now on the radio: the next write compares it as read, and sends nothing for it
++				if (S.model.dirs) S.model.dirs = { ...S.model.dirs, raw: dirs.want };
++			}
+ 			S.iddbChanged = false;
+ 			S.model.base = editBase ?? want;
+ 			S.areaSource = c;
+ 			S.model.iddb = dbHeader(want.bytes);	// format N when it went to a radio that reads only that
+ 			S.dirty = false;
+ 			refresh();
+-			say(prepared + t("editor.write_done", { radio: c.radio.name, bytes: fmtNum(res.bytes) }), "ok", { offerSupport: true });
++			say(prepared + t("editor.write_done", { radio: c.radio.name, bytes: fmtNum(res.bytes + (dirs?.plan.pages ? dirs.plan.bytes : 0)) }), "ok", { offerSupport: true });
+ 		} catch (e) {
+ 			await fail(step, e);
+ 		}
+@@ -1469,6 +1533,7 @@ async function start() {
+ 	const draft = await loadDraft();
+ 	if (draft?.bytes) {
+ 		load(decode(imageFrom(draft.bytes)), draft.name || "codeplug");
++		if (draft.dirs) S.model.dirs = dirsFrom(draft.dirs.file);
+ 		S.dirty = !!draft.dirty;
+ 		refresh();
+ 		say(t("editor.draft_restored", { time: fmtDate(new Date(draft.at), { dateStyle: "medium", timeStyle: "short" }) }), "info");
+diff --git a/static/js/editor/dirsview.js b/static/js/editor/dirsview.js
+new file mode 100644
+index 0000000..b54d008
+--- /dev/null
++++ b/static/js/editor/dirsview.js
+@@ -0,0 +1,180 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The codeplug editor's network directories (DM32-nxdn-p25 docs/spec/dmr-networks.md 4): on the Networks tab, each
++// directory tag's talkgroup or reflector list (imported from a list file, as tools/net_write.py reads it). The lists
++// live in the model's dirs (netdir.js) and go to the radio with a write; a codeplug file doesn't carry them.
++
++import { readList, newReport, withDirectory, findDir, dirsUse, textOf, moduleText, DirError, KINDS, NXDN_ID_TAG, DIR_MAX } from "../codeplug/netdir.js";
++
++const KIND_NAMES = Object.keys(KINDS);
++const PREVIEW = 3;
++
++export function pickFile(accept, then) {
++	const input = document.createElement("input");
++	input.type = "file";
++	input.accept = accept;
++	input.addEventListener("change", async () => {
++		const f = input.files?.[0];
++		if (f) then(f.name, await f.text());
++	});
++	input.click();
++}
++
++// A directory's first entries as the radio shows them: "91 Worldwide, 93 North America, …"
++export function preview(d, n = PREVIEW) {
++	const one = ([num, name]) => {
++		const label = d.kind === KINDS.modules ? moduleText(num) || String(num) : String(num);
++		const text = textOf(name);
++		return text === label ? label : `${label} ${text}`;
++	};
++	return d.records.slice(0, n).map(one).join(", ") + (d.records.length > n ? ", …" : "");
++}
++
++// The warnings of a list's report, worded
++export function warnings(t, r) {
++	return [
++		r.skipped && t("editor.dirs.warn_skipped", { n: r.skipped }),
++		r.unread && t("editor.dirs.warn_unread", { n: r.unread }),
++		r.dup && t("editor.dirs.warn_dup", { n: r.dup }),
++		r.cut && t("editor.dirs.warn_cut", { n: r.cut }),
++		r.replaced && t("editor.dirs.warn_replaced", { n: r.replaced }),
++	].filter(Boolean);
++}
++
++// One log entry (netdir.js newReport) in words, as net_write.py's log_text has it
++export function logText(t, { code, params: p }) {
++	const what = t(p.modules ? "editor.dirs.log.what_module" : "editor.dirs.log.what_number");
++	const field = p.what === "line" ? t("editor.dirs.log.field_line") : t("editor.dirs.log.field_name");
++	const sepName = (x) => (x === "a tab" ? t("editor.dirs.log.tab") : x);
++	const hint = p.second ? t("editor.dirs.log.second", { second: p.second }) : "";
++	switch (code) {
++	case "heading": return t("editor.dirs.log.heading", { first: p.first, what }) + hint;
++	case "not_entry": return t("editor.dirs.log.not_entry", { first: p.first, what }) + hint;
++	case "sep": return t("editor.dirs.log.sep", { sep: sepName(p.sep), file_sep: sepName(p.file_sep) });
++	case "range": return t("editor.dirs.log.range", { number: p.number, max: p.max });
++	case "dup": return t("editor.dirs.log.dup", { number: p.number, line: p.first_line });
++	case "replaced": return p.stored ? t("editor.dirs.log.replaced", { field, text: p.text, stored: p.stored })
++		: t("editor.dirs.log.blank", { field, text: p.text });
++	case "cut": return t("editor.dirs.log.cut", { field, text: p.text, stored: p.stored, limit: p.limit });
++	case "split": return t("editor.dirs.log.split");
++	default: return code;
++	}
++}
++
++// The report's log, a line each ("Line 4: left out: ..."), in a box that scrolls, with a button that copies it all
++// (to fix the file, or to send to whoever made it). Nothing when the log is empty
++export function logView(api, fileName, report) {
++	const { t, h, button } = api;
++	if (!report.log?.length) return null;
++	const rows = report.log.map((e) => t("editor.dirs.log.line", { line: e.line, text: logText(t, e) }));
++	const copy = button(t("editor.dirs.log.copy"), async () => {
++		try {
++			await navigator.clipboard.writeText([fileName, ...rows].join("\n") + "\n");
++			copy.textContent = t("editor.dirs.log.copied");
++		} catch {
++			copy.textContent = t("editor.dirs.log.copy_failed");
++		}
++	}, { quiet: true });
++	return h("details", { class: "ed-log", open: true },
++		h("summary", {}, t("editor.dirs.log.title", { n: rows.length })),
++		h("ol", { class: "ed-log-lines small" }, ...rows.map((r) => h("li", {}, r))),
++		copy);
++}
++
++const dirError = (t, e) => t(`editor.dirs.err.${e.code}`, { ...e.params, max: e.params.max ?? DIR_MAX });
++
++// Put (or with d null, take out) the directory of tag as one undoable change; false when it doesn't fit
++export function apply(api, label, tag, d) {
++	const { t, change, say, model: m } = api;
++	let next;
++	try {
++		next = withDirectory(m.dirs, tag, d);
++	} catch (e) {
++		if (!(e instanceof DirError)) throw e;
++		say(dirError(t, e), "bad");
++		return false;
++	}
++	return change(label, () => {
++		m.dirs = next;
++	});
++}
++
++// The room line and, for directories the radio wasn't read for, what a write will do
++export function status(api) {
++	const { t, h, model: m } = api;
++	const use = dirsUse(m.dirs);
++	return [
++		h("p", { class: "small muted" }, t("editor.dirs.use", { used: Math.ceil(use.bytes / 1024), max: use.max / 1024 })),
++		m.dirs ? null : h("p", { class: "notice warn small" }, t("editor.dirs.unknown")),
++	];
++}
++
++// --- The Networks tab ---
++
++// The Directories section under the networks: one row a tag the networks use, then the file's other directories
++export function directoriesPanel(api) {
++	const { t, h, button, model: m } = api;
++	const tags = new Map();
++	for (const n of m.networks ?? []) {
++		if (!n.tag || n.tag === NXDN_ID_TAG) continue;
++		if (!tags.has(n.tag)) tags.set(n.tag, { kind: n.kind, names: [] });
++		tags.get(n.tag).names.push(n.name);
++	}
++	for (const d of m.dirs?.list ?? []) if (d.tag !== NXDN_ID_TAG && !tags.has(d.tag)) tags.set(d.tag, { kind: d.kind, names: [], unused: true });
++	const rows = [...tags.entries()].map(([tag, u]) => {
++		const d = findDir(m.dirs, tag);
++		return h("tr", {},
++			h("td", {}, h("strong", {}, tag)),
++			h("td", {}, u.unused ? h("span", { class: "muted" }, t("editor.dirs.unused")) : u.names.join(", ")),
++			h("td", {}, t(`editor.net.kind.${KIND_NAMES[d?.kind ?? u.kind] ?? "talkgroups"}`)),
++			h("td", { class: "num" }, d ? String(d.records.length) : h("span", { class: "muted" }, t("editor.dirs.empty"))),
++			h("td", { class: "small" }, d ? preview(d) : ""),
++			h("td", {},
++				u.unused ? null : button(t("editor.dirs.import"), () => importList(api, tag, u.kind), { quiet: true }),
++				d ? button(t("editor.dirs.remove"), () => apply(api, t("editor.dirs.undo_remove"), tag, null), { quiet: true, danger: true }) : null));
++	});
++	const head = ["editor.dirs.col.tag", "editor.dirs.col.networks", "editor.net.col.kind", "editor.dirs.col.entries", "editor.dirs.col.preview", ""];
++	return h("section", { class: "ed-dirs" },
++		h("h3", {}, t("editor.dirs.title")),
++		h("p", { class: "small" }, t("editor.dirs.lead")),
++		rows.length ? h("div", { class: "table-wrap" }, h("table", { class: "data" },
++			h("thead", {}, h("tr", {}, ...head.map((k) => h("th", {}, k ? t(k) : "")))),
++			h("tbody", {}, ...rows))) : h("p", { class: "small muted" }, t("editor.dirs.none_tagged")),
++		...status(api));
++}
++
++// A list file for tag: read as net_write.py reads it, shown, then put in place of the tag's directory
++export function importList(api, tag, kind) {
++	const { t, h, dialog, model: m } = api;
++	pickFile(".txt,.csv,.tsv,*", (fileName, text) => {
++		const report = newReport();
++		const modules = kind === KINDS.modules;
++		const records = readList(text, { modules, report });
++		const kindName = t(`editor.net.kind.${KIND_NAMES[kind] ?? "talkgroups"}`);
++		if (!records.length) {
++			return dialog(t("editor.dirs.import_title", { tag }), [h("p", { class: "notice bad" }, t("editor.dirs.import_none", { file: fileName })),
++				h("p", { class: "small muted" }, t("editor.dirs.import_help")), logView(api, fileName, report)].filter(Boolean),
++				t("editor.close"), (close) => close());
++		}
++		const had = findDir(m.dirs, tag);
++		const body = [
++			h("p", {}, t("editor.dirs.import_summary", { file: fileName, n: records.length, tag, kind: kindName })),
++			h("p", { class: "small" }, preview({ kind, records }, 5)),
++			...warnings(t, report).map((w) => h("p", { class: "notice warn small" }, w)),
++			logView(api, fileName, report),
++			had ? h("p", { class: "small muted" }, t("editor.dirs.replace", { n: had.records.length })) : null,
++			m.dirs ? null : h("p", { class: "notice warn small" }, t("editor.dirs.unknown")),
++		];
++		dialog(t("editor.dirs.import_title", { tag }), body.filter(Boolean), t("editor.net.import"), (close) => {
++			close();
++			apply(api, t("editor.dirs.undo_import"), tag, { kind, strings: 1, records });
++		});
++	});
++}
++
++// The networks table's Directory column: the entries of the network's tag
++export function directoryColumn(m, t) {
++	return { key: "dirEntries", label: t("editor.dirs.col"), type: "text", readOnly: true, numeric: true,
++		get: (r) => (r.tag ? findDir(m.dirs, r.tag)?.records.length ?? null : null),
++		format: (v, r) => (v != null ? String(v) : r.tag ? t("editor.dirs.empty") : "") };
++}
+diff --git a/static/js/editor/networksview.js b/static/js/editor/networksview.js
+index 06b7e4d..c2441fe 100644
+--- a/static/js/editor/networksview.js
++++ b/static/js/editor/networksview.js
+@@ -6,6 +6,8 @@
+ 
+ import { KINDS, MODES, FAV_MAX, NAME_MAX, NUM_MAX, ID_MAX, DEFAULT_WIDTH, OWN_ID_MAX, newNetwork, fits, netMode, numberOut, sends, tagValid } from "../codeplug/networks.js";
+ import { definitionsFrom, fromDmrGateway, ImportError } from "../codeplug/netimport.js";
++import { NXDN_ID_TAG } from "../codeplug/netdir.js";
++import { directoryColumn } from "./dirsview.js";
+ 
+ const MODE_NAMES = { dmr: "DMR", p25: "P25", nxdn: "NXDN", dstar: "D-STAR" };
+ 
+@@ -26,6 +28,7 @@ const netName = (t) => (r, k, v) => {
+ const tag = (t) => (r, k, v) => {
+ 	v = String(v ?? "").trim().toUpperCase();
+ 	if (v && !tagValid(v)) return t("editor.net.err_tag");
++	if (v === NXDN_ID_TAG) return t("editor.dirs.tag_reserved");
+ 	r[k] = v;
+ };
+ const favorites = (t) => (r, k, v) => {
+@@ -56,6 +59,7 @@ export function networkColumns(m, t) {
+ 		{ key: "number", label: "#", type: "number", get: (r) => r.number, readOnly: true, width: "3.5rem", format: (v) => v ?? "–" },
+ 		col("name", "editor.col.name", "text", netName(t)),
+ 		col("tag", "editor.net.col.tag", "text", tag(t), { format: (v) => v || t("editor.none") , editValue: (v) => v }),
++		directoryColumn(m, t),
+ 		col("kind", "editor.net.col.kind", "select", (r, k, v) => { r[k] = v; }, { options: () => kindOptions(t) }),
+ 		col("dialed", "editor.net.col.select", "select", (r, k, v) => { r[k] = v; }, { options: () => [[false, t("editor.net.direct")], [true, t("editor.net.dialed")]] }),
+ 		col("gateway", "editor.net.col.gateway", "text", num(t), { numeric: true, format: (v) => v || "" }),
+diff --git a/static/js/editor/undo.js b/static/js/editor/undo.js
+index a9c58db..2eec9ea 100644
+--- a/static/js/editor/undo.js
++++ b/static/js/editor/undo.js
+@@ -4,7 +4,7 @@
+ // a shallow copy of every record. Records hold plain values and references to other records (never shared arrays),
+ // so restoring the copies into the same objects brings back the codeplug exactly, references included. The image
+ // under the model (base, which holds the DMR ID database) is kept by reference: a change to it puts a new image in
+-// place, never edits the old one.
++// place, never edits the old one. The network directories (dirs, netdir.js) likewise: an edit puts a new object in place.
+ 
+ const TABLES = ["channels", "zones", "contacts", "rxLists", "dtmfContacts", "aprs", "systems", "networks"];
+ const LIMIT = 100;
+@@ -17,7 +17,7 @@ function snapshot(m) {
+ 		for (const r of tables[t]) objects.set(r, copy(r));
+ 	}
+ 	for (const v of m.vfo) if (v) objects.set(v, copy(v));
+-	return { tables, objects, general: { ...m.general }, modeSettings: { ...m.modeSettings }, base: m.base, iddb: m.iddb };
++	return { tables, objects, general: { ...m.general }, modeSettings: { ...m.modeSettings }, base: m.base, iddb: m.iddb, dirs: m.dirs };
+ }
+ 
+ function copy(r) {
+@@ -36,6 +36,7 @@ function restore(m, s) {
+ 	m.modeSettings = { ...s.modeSettings };
+ 	m.base = s.base;
+ 	m.iddb = s.iddb;
++	m.dirs = s.dirs;
+ }
+ 
+ export class History {
+diff --git a/tests/fixtures/netdir/comma.csv b/tests/fixtures/netdir/comma.csv
+new file mode 100644
+index 0000000..d754425
+--- /dev/null
++++ b/tests/fixtures/netdir/comma.csv
+@@ -0,0 +1,6 @@
++ID,Name,Extra
++3100,USA, Nationwide
++91,"Worldwide"
++311,Café ﬁne
++2,Tab	inside
++3;semi line
+diff --git a/tests/fixtures/netdir/expected.json b/tests/fixtures/netdir/expected.json
+new file mode 100644
+index 0000000..b597a4d
+--- /dev/null
++++ b/tests/fixtures/netdir/expected.json
+@@ -0,0 +1,554 @@
++{
++ "built": 1765000000,
++ "lists": {
++  "talkgroups": {
++   "file": "talkgroups.txt",
++   "options": {},
++   "records": [
++    [
++     1,
++     "41206e616d6520746861742069732066617220746f6f206c",
++     ""
++    ],
++    [
++     91,
++     "576f726c6477696465",
++     ""
++    ],
++    [
++     93,
++     "4e6f72746820416d6572696361",
++     ""
++    ],
++    [
++     202,
++     "323032",
++     ""
++    ],
++    [
++     2602,
++     "f3647a2c20506f6c736b61",
++     ""
++    ],
++    [
++     2621,
++     "5afc72696368204f7374",
++     ""
++    ],
++    [
++     3100,
++     "555341202d204e6174696f6e77696465",
++     ""
++    ],
++    [
++     4000,
++     "737061636564206f7574206e616d65",
++     ""
++    ],
++    [
++     5000,
++     "35303030",
++     ""
++    ],
++    [
++     9990,
++     "506172726f74206563686f",
++     ""
++    ],
++    [
++     31665,
++     "54474946204e6574776f726b",
++     ""
++    ],
++    [
++     16777215,
++     "4c617267657374",
++     ""
++    ]
++   ],
++   "report": {
++    "replaced": 3,
++    "cut": 1,
++    "skipped": 1,
++    "unread": 4,
++    "dup": 1,
++    "split": 0,
++    "log": [
++     {
++      "line": 2,
++      "code": "heading",
++      "params": {
++       "first": "Number",
++       "second": "",
++       "modules": false
++      }
++     },
++     {
++      "line": 5,
++      "code": "dup",
++      "params": {
++       "number": 91,
++       "first_line": 3
++      }
++     },
++     {
++      "line": 10,
++      "code": "replaced",
++      "params": {
++       "what": "name",
++       "text": "\u0395\u03bb\u03bb\u03ac\u03b4\u03b1",
++       "stored": ""
++      }
++     },
++     {
++      "line": 11,
++      "code": "replaced",
++      "params": {
++       "what": "name",
++       "text": "\u0141\u00f3d\u017a, Polska",
++       "stored": "\u00f3dz, Polska"
++      }
++     },
++     {
++      "line": 12,
++      "code": "replaced",
++      "params": {
++       "what": "name",
++       "text": "Parrot \ud83e\udd9c echo",
++       "stored": "Parrot echo"
++      }
++     },
++     {
++      "line": 13,
++      "code": "cut",
++      "params": {
++       "what": "name",
++       "text": "A name that is far too long for the radio's 24 characters",
++       "stored": "A name that is far too l",
++       "limit": 24
++      }
++     },
++     {
++      "line": 16,
++      "code": "not_entry",
++      "params": {
++       "first": "91 Worldwide",
++       "second": "",
++       "modules": false
++      }
++     },
++     {
++      "line": 17,
++      "code": "not_entry",
++      "params": {
++       "first": "3100x",
++       "second": "",
++       "modules": false
++      }
++     },
++     {
++      "line": 18,
++      "code": "range",
++      "params": {
++       "number": "0",
++       "max": 16777215
++      }
++     },
++     {
++      "line": 19,
++      "code": "range",
++      "params": {
++       "number": "16777216",
++       "max": 16777215
++      }
++     },
++     {
++      "line": 21,
++      "code": "sep",
++      "params": {
++       "sep": "','",
++       "file_sep": "';'"
++      }
++     }
++    ]
++   }
++  },
++  "comma": {
++   "file": "comma.csv",
++   "options": {},
++   "records": [
++    [
++     2,
++     "54616220696e73696465",
++     ""
++    ],
++    [
++     91,
++     "22576f726c647769646522",
++     ""
++    ],
++    [
++     311,
++     "436166e92066696e65",
++     ""
++    ],
++    [
++     3100,
++     "5553412c204e6174696f6e77696465",
++     ""
++    ]
++   ],
++   "report": {
++    "replaced": 2,
++    "cut": 0,
++    "skipped": 1,
++    "unread": 0,
++    "dup": 0,
++    "split": 0,
++    "log": [
++     {
++      "line": 1,
++      "code": "heading",
++      "params": {
++       "first": "ID",
++       "second": "",
++       "modules": false
++      }
++     },
++     {
++      "line": 4,
++      "code": "replaced",
++      "params": {
++       "what": "name",
++       "text": "Caf\u00e9 \ufb01ne",
++       "stored": "Caf\u00e9 fine"
++      }
++     },
++     {
++      "line": 5,
++      "code": "replaced",
++      "params": {
++       "what": "name",
++       "text": "Tab\tinside",
++       "stored": "Tab inside"
++      }
++     },
++     {
++      "line": 6,
++      "code": "sep",
++      "params": {
++       "sep": "';'",
++       "file_sep": "','"
++      }
++     }
++    ]
++   }
++  },
++  "tabs": {
++   "file": "tabs.txt",
++   "options": {},
++   "records": [
++    [
++     91,
++     "576f726c6477696465",
++     ""
++    ],
++    [
++     92,
++     "4575726f7065",
++     ""
++    ],
++    [
++     93,
++     "4e6f72746820416d6572696361",
++     ""
++    ]
++   ],
++   "report": {
++    "replaced": 0,
++    "cut": 0,
++    "skipped": 1,
++    "unread": 0,
++    "dup": 0,
++    "split": 0,
++    "log": [
++     {
++      "line": 3,
++      "code": "sep",
++      "params": {
++       "sep": "';'",
++       "file_sep": "a tab"
++      }
++     }
++    ]
++   }
++  },
++  "reflectors": {
++   "file": "reflectors.txt",
++   "options": {
++    "lineCol": 2
++   },
++   "records": [
++    [
++     4001,
++     "584c58303031",
++     "4f68696f207265666c6563746f72"
++    ],
++    [
++     4002,
++     "584c58303032",
++     ""
++    ],
++    [
++     4003,
++     "4b656e7475636b79",
++     "4c6578696e67746f6e2c204b656e7475636b792c205553412c20612076657279206c6f6e67207365"
++    ],
++    [
++     4004,
++     "53686f7274",
++     ""
++    ]
++   ],
++   "report": {
++    "replaced": 0,
++    "cut": 1,
++    "skipped": 0,
++    "unread": 0,
++    "dup": 0,
++    "split": 0,
++    "log": [
++     {
++      "line": 4,
++      "code": "cut",
++      "params": {
++       "what": "line",
++       "text": "Lexington, Kentucky, USA, a very long second line that gets cut",
++       "stored": "Lexington, Kentucky, USA, a very long se",
++       "limit": 40
++      }
++     }
++    ]
++   }
++  },
++  "modules": {
++   "file": "modules.txt",
++   "options": {
++    "modules": true
++   },
++   "records": [
++    [
++     100103,
++     "5245463030312043",
++     ""
++    ],
++    [
++     220802,
++     "4463732054776f",
++     ""
++    ],
++    [
++     375701,
++     "5852463735372041",
++     ""
++    ],
++    [
++     399926,
++     "4c617374",
++     ""
++    ]
++   ],
++   "report": {
++    "replaced": 0,
++    "cut": 0,
++    "skipped": 0,
++    "unread": 2,
++    "dup": 0,
++    "split": 0,
++    "log": [
++     {
++      "line": 4,
++      "code": "not_entry",
++      "params": {
++       "first": "REF1A",
++       "second": "",
++       "modules": true
++      }
++     },
++     {
++      "line": 5,
++      "code": "not_entry",
++      "params": {
++       "first": "REF12X",
++       "second": "",
++       "modules": true
++      }
++     }
++    ]
++   }
++  },
++  "prefixed": {
++   "file": "prefixed.txt",
++   "options": {
++    "stripPrefix": 5,
++    "width": 6
++   },
++   "records": [
++    [
++     91,
++     "5447203931207669612035",
++     ""
++    ],
++    [
++     3100,
++     "555341207669612035",
++     ""
++    ]
++   ],
++   "report": {
++    "replaced": 0,
++    "cut": 0,
++    "skipped": 0,
++    "unread": 0,
++    "dup": 0,
++    "split": 0,
++    "log": []
++   }
++  }
++ },
++ "nxdn": {
++  "file": "nxdn.csv",
++  "records": [
++   [
++    7,
++    "37",
++    ""
++   ],
++   [
++    42,
++    "514a394a4a4a204a6f",
++    ""
++   ],
++   [
++    43,
++    "514b314b4b4b204d756c7469206c696e65",
++    ""
++   ],
++   [
++    44,
++    "514c314c4c4c20412076657279206c6f6e67206669727374",
++    ""
++   ],
++   [
++    1001,
++    "51413141414120416e6e",
++    ""
++   ],
++   [
++    1002,
++    "51423242424220426f622022426f62627922",
++    ""
++   ],
++   [
++    65535,
++    "5144344444442044eb65",
++    ""
++   ]
++  ],
++  "report": {
++   "replaced": 1,
++   "cut": 1,
++   "skipped": 0,
++   "unread": 4,
++   "dup": 1,
++   "split": 0,
++   "log": [
++    {
++     "line": 1,
++     "code": "heading",
++     "params": {
++      "first": "RADIO_ID",
++      "second": "",
++      "modules": false
++     }
++    },
++    {
++     "line": 4,
++     "code": "dup",
++     "params": {
++      "number": 1001,
++      "first_line": 2
++     }
++    },
++    {
++     "line": 6,
++     "code": "range",
++     "params": {
++      "number": "65536",
++      "max": 65535
++     }
++    },
++    {
++     "line": 7,
++     "code": "range",
++     "params": {
++      "number": "70000",
++      "max": 65535
++     }
++    },
++    {
++     "line": 8,
++     "code": "not_entry",
++     "params": {
++      "first": "12x",
++      "second": "",
++      "modules": false
++     }
++    },
++    {
++     "line": 14,
++     "code": "replaced",
++     "params": {
++      "what": "name",
++      "text": "QK1KKK Multi\r\nline",
++      "stored": "QK1KKK Multi line"
++     }
++    },
++    {
++     "line": 15,
++     "code": "cut",
++     "params": {
++      "what": "name",
++      "text": "QL1LLL A very long first name indeed",
++      "stored": "QL1LLL A very long first",
++      "limit": 24
++     }
++    },
++    {
++     "line": 16,
++     "code": "range",
++     "params": {
++      "number": "0",
++      "max": 65535
++     }
++    }
++   ]
++  }
++ },
++ "file": "eNrt3cFrI2UYx/H3nWQzTdJtdWXZvflQQTxUSLqWsjcnnbQ0mSZNm2LcnqbppBmaziwz063d88J68iL+AT2K6B+g7EE86cG/QNCLoHj0Iihb37ZxXW/ixW34fgZC+IW8gWdO7zzv+6blhom2Z9XX33z6xdtf3Qm7jtdc3WxvKz2ttLksdWm5vb7uiIjSeZUzeX6cd53allzkOXXN5IVxvllf8erL3ba28so2+dQ4X2+72159SywzTtHkpXG+Yb6w1qu7SluqbPLpcd7qua0193x8W103+cw4PwMAAAAAAP+aNnNpy8y2qQQAAAAAAJPLdPlvOxL5h4FkQz+TMJWBn0gWxzK6V3wnTkZ7x+FeYF1vxUk2FOcwSMK+f5hbqCz8cKP8697DedmIR+mB/0rp3h/mo6G00+z73EvbW468KS0/C+PofIBH9mx63+8HexIfZRe/95OdX6xUKk9fL2/4SRJnEvSH8Scf6+nu6tqKtILsOE4Ovn3/qW17frIfpBk3CwAAAACA/+h8fX/eXFQCAAAAAIDJlVdWqevvShilpkv/bnnuWct/7jtdXPYHP8sgjIIfb86ajv78cw19SgcAAAAAwJWxY/r/BXOiH5UAAAAAAGBy5dTO37v8daF+lMT3A/3P3f5UCQAAAACAq+10Vpn/5mP/PwAAAAAAZxO9///01ULP61Uq1Zn2MIwlCQajoJ/Fib6MF5SeagZRdtQ/OHnDC94Lo/0sjublr2xeLg4G8OVBkJzIKI72JQ30ta2hWUHAUwUAAAAAAF4I9mOtSvT/AQAAAAA4m+z+/+MPClOb9RWzAECWf//Mtt1+Kt3j+MPPi1O9zZWlxSVxTp/ovOenGeUCAAAAAODsqp7/P60s+v8AAAAAAEwwS+2Uu6tytyoPQl8Wv7xVNNv5L99THAAAAAAAJoRt+v8zyqb/DwAAAADARM//bb30WrHTuNtoNKQR65c7zWqz2ZT1o1EWyiiMAn2741U9zxPnuTP+B2GSZk/sUsepOo4jThTpG53aQq1Wk1q8K3PmZfdk7qPfcqWO+5bruuL+ElBtAAAAAAD+H38CNjrXiw==",
++ "big": {
++  "records": 2500,
++  "report": {
++   "replaced": 0,
++   "cut": 0,
++   "skipped": 0,
++   "unread": 0,
++   "dup": 0,
++   "split": 0,
++   "log": []
++  },
++  "file": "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",
++  "pages": 36
++ },
++ "empty": "eNrtwTENACAMALBNEwY4uPGxF4sIg2CDtJ2jVkbG03erAwAAAHznArSJ5AA="
++}
+diff --git a/tests/fixtures/netdir/modules.txt b/tests/fixtures/netdir/modules.txt
+new file mode 100644
+index 0000000..c87a411
+--- /dev/null
++++ b/tests/fixtures/netdir/modules.txt
+@@ -0,0 +1,6 @@
++REF001C;REF001 C
++DCS 208 B;Dcs Two
++xrf757a;
++REF1A;bad
++REF12X;bad too
++XRF999 Z;Last
+diff --git a/tests/fixtures/netdir/nxdn.csv b/tests/fixtures/netdir/nxdn.csv
+new file mode 100644
+index 0000000..9219664
+--- /dev/null
++++ b/tests/fixtures/netdir/nxdn.csv
+@@ -0,0 +1,16 @@
++﻿RADIO_ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY
++1001,QA1AAA,Ann,Example,Town,ST,Nowhere
++1002,QB2BBB,"Bob ""Bobby""",Ex,"City, Big",ST,Nowhere
++1001,QC3CCC,Dup,,,,
++65535,QD4DDD,Dëe,,,,
++65536,QE5EEE,TooBig,,,,
++70000,QF6FFF,TooBig,,,,
++12x,QG7GGG,Bad,,,,
++# comment,QH8HHH,No
++
++7,,,,,,
++ 42 ,  QJ9JJJ  ,  Jo  ,,,,
++43,QK1KKK,"Multi
++line",,,,
++44,QL1LLL,A very long first name indeed,,,,
++0,QM1MMM,Zero,,,,
+diff --git a/tests/fixtures/netdir/prefixed.txt b/tests/fixtures/netdir/prefixed.txt
+new file mode 100644
+index 0000000..f686335
+--- /dev/null
++++ b/tests/fixtures/netdir/prefixed.txt
+@@ -0,0 +1,4 @@
++5000091;TG 91 via 5
++5003100;USA via 5
++4000091;other prefix
++91;no prefix
+diff --git a/tests/fixtures/netdir/reflectors.txt b/tests/fixtures/netdir/reflectors.txt
+new file mode 100644
+index 0000000..ac0a191
+--- /dev/null
++++ b/tests/fixtures/netdir/reflectors.txt
+@@ -0,0 +1,5 @@
++# number;name;second line
++4001;XLX001;Ohio reflector
++4002;XLX002;XLX002
++4003;Kentucky;Lexington, Kentucky, USA, a very long second line that gets cut
++4004;Short
+diff --git a/tests/fixtures/netdir/regen.py b/tests/fixtures/netdir/regen.py
+new file mode 100644
+index 0000000..f502a7c
+--- /dev/null
++++ b/tests/fixtures/netdir/regen.py
+@@ -0,0 +1,79 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: MIT
++# Copyright (c) 2026 The RadioFoundry Authors
++"""Expected results for tests/netdir.test.mjs, made by the firmware repository's tools/net_write.py itself (read_list,
++read_nxdn_ids, encode_dirs). Run it again when net_write.py changes:
++
++  python3 tests/fixtures/netdir/regen.py PATH/TO/DM32-nxdn-p25/build/current/tools
++"""
++import base64
++import json
++import os
++import sys
++import tempfile
++import zlib
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, sys.argv[1])
++import net_write as nw  # noqa: E402
++
++BUILT = 1765000000
++CASES = [  # name, file, options
++    ("talkgroups", "talkgroups.txt", {}),
++    ("comma", "comma.csv", {}),
++    ("tabs", "tabs.txt", {}),
++    ("reflectors", "reflectors.txt", {"lineCol": 2}),
++    ("modules", "modules.txt", {"modules": True}),
++    ("prefixed", "prefixed.txt", {"stripPrefix": 5, "width": 6}),
++]
++
++
++def big_text():
++    """The same text tests/netdir.test.mjs makes: enough records for several record pages, two strings each"""
++    return "".join(f"{1 + i * 977 + i * i % 613};Talkgroup {1 + i * 977 + i * i % 613} name;Line for record {i}\n"
++                   for i in range(2500))
++
++
++def rec_json(recs):
++    return [[n, a.hex(), b.hex()] for n, a, b in recs]
++
++
++def report_json(rep):
++    """The report as netdir.js newReport() keeps it: the counts, and the log without the file's name"""
++    count = lambda k: sum(n for _, n in rep.get(k, []))  # noqa: E731
++    return {"replaced": rep["replaced"], "cut": rep["cut"], "skipped": count("skipped"), "unread": count("unread"),
++            "dup": count("dup"), "split": count("split"),
++            "log": [{"line": n, "code": code, "params": params} for _, n, code, params in rep.get("log", [])]}
++
++
++def packed(data):
++    return base64.b64encode(zlib.compress(data, 9)).decode()
++
++
++out = {"built": BUILT, "lists": {}}
++dirs = []
++for name, fn, opts in CASES:
++    rep = {"replaced": 0, "cut": 0}
++    recs = nw.read_list(os.path.join(HERE, fn), line_col=opts.get("lineCol"), strip_prefix=opts.get("stripPrefix"),
++                        width=opts.get("width", 6), report=rep, modules=opts.get("modules", False))
++    out["lists"][name] = {"file": fn, "options": opts, "records": rec_json(recs), "report": report_json(rep)}
++    kind = 2 if opts.get("modules") else 1 if name == "reflectors" else 0
++    dirs.append((name.upper()[:8].encode().ljust(8), kind, 2 if opts.get("lineCol") is not None else 1, recs))
++rep = {"replaced": 0, "cut": 0}
++nx = nw.read_nxdn_ids(os.path.join(HERE, "nxdn.csv"), rep)
++out["nxdn"] = {"file": "nxdn.csv", "records": rec_json(nx), "report": report_json(rep)}
++dirs.append((nw.NXDN_ID_TAG, 0, 1, nx))
++out["file"] = packed(nw.encode_dirs(dirs, BUILT))
++with tempfile.TemporaryDirectory() as tmp:
++    p = os.path.join(tmp, "big.txt")
++    with open(p, "w", encoding="utf-8") as f:
++        f.write(big_text())
++    rep = {"replaced": 0, "cut": 0}
++    big = nw.read_list(p, line_col=2, report=rep)
++big_file = nw.encode_dirs([(b"BIG     ", 0, 2, big), (b"SMALL   ", 1, 1, big[:3]), (b"EMPTY   ", 0, 1, [])], BUILT + 1)
++out["big"] = {"records": len(big), "report": report_json(rep), "file": packed(big_file), "pages": len(big_file) // nw.PAGE}
++out["empty"] = packed(nw.encode_dirs([], BUILT))
++with open(os.path.join(HERE, "expected.json"), "w") as f:
++    json.dump(out, f, indent=1)
++    f.write("\n")
++print(f"expected.json: {len(dirs)} directories, big file {len(big_file)} bytes")
+diff --git a/tests/fixtures/netdir/tabs.txt b/tests/fixtures/netdir/tabs.txt
+new file mode 100644
+index 0000000..353fce0
+--- /dev/null
++++ b/tests/fixtures/netdir/tabs.txt
+@@ -0,0 +1,4 @@
++91	Worldwide	
++92	Europe
++93;Not tab93	North America
++	
+diff --git a/tests/fixtures/netdir/talkgroups.txt b/tests/fixtures/netdir/talkgroups.txt
+new file mode 100644
+index 0000000..1acbfac
+--- /dev/null
++++ b/tests/fixtures/netdir/talkgroups.txt
+@@ -0,0 +1,22 @@
++# A made-up talkgroup list for the tests
++Number;Name
++91;Worldwide
++93;North America
++91;Worldwide again (a repeat: the first is kept)
++
++3100;USA - Nationwide
++31665;TGIF Network
++2621;Zürich Ost
++202;Ελλάδα
++2602;Łódź, Polska
++9990;Parrot 🦜 echo
++1;A name that is far too long for the radio's 24 characters
++4000;   spaced    out   name   
++5000;
++91 Worldwide
++3100x;USA
++0;Zero
++16777216;Too big
++16777215;Largest
++3101,Comma line in a semicolon file
++  #  not a comment once stripped? yes it is
+diff --git a/tests/netdir.test.mjs b/tests/netdir.test.mjs
+new file mode 100644
+index 0000000..da2669d
+--- /dev/null
++++ b/tests/netdir.test.mjs
+@@ -0,0 +1,272 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The network directories' file and the NXDN ID list in the codeplug editor (DM32-nxdn-p25 docs/spec/dmr-networks.md 4,
++// 4.1): the same entries, warnings and bytes as tools/net_write.py (fixtures/netdir/expected.json, made by regen.py
++// from net_write.py itself), the DMR ID database stopping below the file's area, and the file read from and written to
++// a simulated radio in the radio's safe order, over the fast protocol and over the CPS.
++import assert from "node:assert/strict";
++import { test } from "node:test";
++import { readFileSync } from "node:fs";
++import { inflateSync } from "node:zlib";
++import {
++	DIR_SIZE, DIR_FILE_MAX, PAGE, NXDN_ID_TAG, dirBase, iddbRoomEnd, readList, readNxdnIds, encodeDirs, decodeDirs,
++	radioText, newReport, withDirectory, dirsFile, readDirHeader, DirError, csvRows,
++} from "../static/js/codeplug/netdir.js";
++import { iddbEnd } from "../static/js/codeplug/sources/output.js";
++import { capacity, recordSize } from "../static/js/codeplug/iddb.js";
++import { FakeCpsRadio } from "../static/js/codeplug/fakecps.js";
++import { CpsSerial } from "../static/js/codeplug/transport.js";
++
++const DIR = new URL("./fixtures/netdir/", import.meta.url);
++const X = JSON.parse(readFileSync(new URL("expected.json", DIR), "utf8"));
++const text = (f) => readFileSync(new URL(f, DIR), "utf8");
++const unpack = (b64) => new Uint8Array(inflateSync(Buffer.from(b64, "base64")));
++const hex = (b) => Buffer.from(b).toString("hex");
++const recs = (list) => list.map(([n, a, b]) => [n, hex(a), hex(b)]);
++const fromHex = (list) => list.map(([n, a, b]) => [n, Uint8Array.from(Buffer.from(a, "hex")), Uint8Array.from(Buffer.from(b, "hex"))]);
++const BIG = Array.from({ length: 2500 }, (_, i) => {
++	const n = 1 + i * 977 + (i * i) % 613;
++	return `${n};Talkgroup ${n} name;Line for record ${i}\n`;
++}).join("");
++
++// --- Lists and the NXDN ID list: net_write.py's entries and warnings ---
++
++for (const [name, c] of Object.entries(X.lists)) {
++	test(`list file ${c.file}: net_write.py's entries and warnings`, () => {
++		const report = newReport();
++		const got = readList(text(c.file), { ...c.options, report });
++		assert.deepEqual(recs(got), c.records);
++		assert.deepEqual(report, c.report, name);
++	});
++}
++
++test("radioid.net's NXDN list: header skipped, IDs 1-65535, call sign and first name, the first of an ID kept", () => {
++	const report = newReport();
++	const got = readNxdnIds(text(X.nxdn.file), { report });
++	assert.deepEqual(recs(got), X.nxdn.records);
++	assert.deepEqual(report, X.nxdn.report);
++	// no ID past 16 bits, ever: a DMR ID in the NXDN list is someone else's number
++	assert.ok(got.every(([n]) => n >= 1 && n <= 65535));
++});
++
++test("CSV rows as Python's csv module reads them", () => {
++	assert.deepEqual(csvRows('a,"b ""c""",d\r\n\r\n"x\ny",z"q\n"ab"cd,\n'), [["a", 'b "c"', "d"], [], ["x\ny", 'z"q'], ["abcd", ""]]);
++});
++
++test("radio text: Latin-1 kept, others folded or a space, spaces collapsed, cut at the limit", () => {
++	const r = newReport();
++	assert.equal(Buffer.from(radioText("  Zürich Öst  ", 24, r)).toString("latin1"), "Zürich Öst");
++	assert.equal(Buffer.from(radioText("ﬁne Łx", 24, r)).toString("latin1"), "fine x");
++	assert.equal(Buffer.from(radioText("abcdefghij klm", 11, r)).toString("latin1"), "abcdefghij");
++	assert.deepEqual(r, { ...newReport(), replaced: 1, cut: 1 });
++});
++
++// --- The file's bytes ---
++
++test("the directory file is net_write.py encode_dirs' bytes, and reads back", () => {
++	const dirs = Object.entries(X.lists).map(([name, c]) => ({
++		tag: name.toUpperCase().slice(0, 8), kind: c.options.modules ? 2 : name === "reflectors" ? 1 : 0,
++		strings: c.options.lineCol != null ? 2 : 1, records: fromHex(c.records),
++	}));
++	dirs.push({ tag: NXDN_ID_TAG, kind: 0, strings: 1, records: fromHex(X.nxdn.records) });
++	const want = unpack(X.file);
++	const got = encodeDirs(dirs, X.built);
++	assert.equal(got.length, want.length);
++	assert.ok(Buffer.from(got).equals(Buffer.from(want)), "bytes differ from net_write.py's");
++	const back = decodeDirs(got);
++	assert.equal(back.built, X.built);
++	assert.deepEqual(back.list.map((d) => [d.tag, d.kind, d.strings, recs(d.records)]), dirs.map((d) => [d.tag, d.kind, d.strings, recs(d.records)]));
++});
++
++test("a large list over many record pages, two strings, and an empty directory: the same bytes", () => {
++	const report = newReport();
++	const big = readList(BIG, { lineCol: 2, report });
++	assert.equal(big.length, X.big.records);
++	assert.deepEqual(report, X.big.report);
++	const got = encodeDirs([{ tag: "BIG", kind: 0, strings: 2, records: big }, { tag: "SMALL", kind: 1, strings: 1, records: big.slice(0, 3) },
++		{ tag: "EMPTY", kind: 0, strings: 1, records: [] }], X.built + 1);
++	assert.equal(got.length / PAGE, X.big.pages);
++	assert.ok(Buffer.from(got).equals(Buffer.from(unpack(X.big.file))));
++	assert.equal(decodeDirs(got).list[0].records.length, 2500);
++	assert.ok(Buffer.from(encodeDirs([], X.built)).equals(Buffer.from(unpack(X.empty))));
++});
++
++test("the file's limits: 32 directories, 384 KB, a damaged table is no file", () => {
++	const one = { tag: "A", kind: 0, strings: 1, records: [[1, Uint8Array.of(0x41), new Uint8Array(0)]] };
++	assert.throws(() => encodeDirs(Array.from({ length: 33 }, (_, i) => ({ ...one, tag: `T${i}` })), 0), (e) => e instanceof DirError && e.code === "dir_too_many");
++	const huge = Array.from({ length: 30000 }, (_, i) => [i + 1, new Uint8Array(24).fill(0x41), new Uint8Array(0)]);
++	assert.throws(() => encodeDirs([{ ...one, records: huge }], 0), (e) => e.code === "dir_too_big");
++	assert.throws(() => withDirectory(null, "HUGE", { kind: 0, strings: 1, records: huge }), (e) => e.code === "dir_too_big");
++	const f = encodeDirs([one], 5);
++	f[16] ^= 1;
++	assert.equal(decodeDirs(f), null);
++	assert.equal(decodeDirs(new Uint8Array(PAGE).fill(0xFF)), null);
++});
++
++test("an edit makes the file again with a new build time; no directories left is no file", () => {
++	const raw = encodeDirs([{ tag: "TG", kind: 0, strings: 1, records: [[91, Uint8Array.of(0x57), new Uint8Array(0)]] }], 100);
++	const read = { ...decodeDirs(raw), raw };
++	assert.equal(dirsFile(read), raw);
++	const added = withDirectory(read, NXDN_ID_TAG, { kind: 0, strings: 1, records: [[1001, Uint8Array.of(0x51), new Uint8Array(0)]] }, 200);
++	assert.equal(readDirHeader(dirsFile(added)).built, 200);
++	assert.deepEqual(decodeDirs(dirsFile(added)).list.map((d) => d.tag), ["TG", NXDN_ID_TAG]);
++	const gone = withDirectory(withDirectory(added, "TG", null, 300), NXDN_ID_TAG, null, 400);
++	assert.equal(dirsFile(gone), null);
++	assert.equal(dirsFile(null), undefined);
++});
++
++// --- Where things are ---
++
++test("the DMR ID database stops below the directories' area, as the firmware's room_end", () => {
++	const dm32 = { codeplug: { base: 0x700000, end: 0xF00000 } };
++	assert.equal(dirBase(0x800000), 0x780000);
++	assert.equal(iddbEnd(dm32), 0x800000 - DIR_SIZE);
++	assert.equal(iddbRoomEnd(0x800000), 0x780000);
++	// too small a room for the area, or not on a page: the room is the codeplug's end
++	assert.equal(dirBase(0x20000 + 2 * DIR_SIZE - PAGE), null);
++	assert.equal(iddbRoomEnd(0x120000), 0xA0000);
++	assert.equal(iddbRoomEnd(0x100000), 0x100000);
++	assert.equal(iddbEnd({ codeplug: { base: 0, end: 0x100000 } }), 0x100000);
++	assert.equal(iddbEnd(null), Infinity);
++	// the database's records never reach the file
++	const rec = recordSize(32), n = capacity(rec, iddbEnd(dm32));
++	assert.ok(0xD8000 + (n - Math.floor((0x40000 - 12) / rec)) * rec <= 0x780000);
++	assert.ok(DIR_FILE_MAX === 0x60000);
++});
++
++// --- On a simulated radio ---
++
++const CODEPLUG = { names: ["DM-32UV"], base: 0x700000, end: 0xF00000 };
++const BASE = 0x780000;		// the file's image address on this radio
++const RPT = BASE + DIR_FILE_MAX;	// the repeater list's
++
++async function radio(fast, opts = {}) {
++	const fake = new FakeCpsRadio({ board: "DM-32UV", base: CODEPLUG.base, end: CODEPLUG.end, features: fast ? "FM,DMR,CPS_FAST" : "FM,DMR", ...opts });
++	const tr = new CpsSerial(fake.stream());
++	await tr.identify([{ codeplug: CODEPLUG }]);
++	assert.equal(!!tr.fast, fast);
++	return { fake, tr };
++}
++const onRadio = (fake, a, n = PAGE) => fake.spi.subarray(CODEPLUG.base + a, CODEPLUG.base + a + n);
++const tgDir = (n, built) => ({ tag: "TG", kind: 0, strings: 1, records: Array.from({ length: n }, (_, i) => [i * 7 + 1, Uint8Array.from(Buffer.from(`Talkgroup ${i}`)), new Uint8Array(0)]) });
++
++for (const fast of [true, false]) {
++	const how = fast ? "the fast protocol" : "the CPS";
++
++	test(`over ${how}: a file read, changed and written back, only the pages that differ, never the repeater list`, async () => {
++		const { fake, tr } = await radio(fast);
++		// the repeater list's first page holds something of its own
++		const rpt = new Uint8Array(PAGE).fill(0x5A);
++		fake.spi.set(rpt, CODEPLUG.base + RPT);
++		assert.equal(tr.dirBase, BASE);
++		assert.deepEqual(await tr.readDirs(), { file: null });
++
++		const first = encodeDirs([tgDir(600), { tag: NXDN_ID_TAG, kind: 0, strings: 1, records: [[1001, Uint8Array.of(0x51), new Uint8Array(0)]] }], 1000);
++		const plan = await tr.planDirs(first, null);
++		assert.equal(plan.pages, first.length / PAGE);
++		const writes = fake.writes.length, blocks = fake.blocks.length;
++		await tr.writeDirs(plan);
++		assert.ok(Buffer.from(onRadio(fake, BASE, first.length)).equals(Buffer.from(first)));
++		// header erased first, written last
++		const order = fast ? fake.blocks.slice(blocks) : fake.writes.slice(writes).map(([a]) => Math.floor((a - CODEPLUG.base) / PAGE) * PAGE).filter((a, i, all) => a !== all[i - 1]);
++		assert.equal(order[0], BASE);
++		assert.equal(order[order.length - 1], BASE);
++		assert.ok(Buffer.from(onRadio(fake, RPT)).equals(Buffer.from(rpt)));
++
++		const read = await tr.readDirs();
++		assert.ok(Buffer.from(read.file).equals(Buffer.from(first)));
++		assert.deepEqual(decodeDirs(read.file).list.map((d) => [d.tag, d.records.length]), [["TG", 600], [NXDN_ID_TAG, 1]]);
++		// nothing to write for the same file
++		assert.equal((await tr.planDirs(first, read.file)).pages, 0);
++
++		// one more record in the NXDN list: its pages and the header, not the talkgroups' pages
++		const dirs = withDirectory({ ...decodeDirs(read.file), raw: read.file }, NXDN_ID_TAG,
++			{ kind: 0, strings: 1, records: [[1001, Uint8Array.of(0x51), new Uint8Array(0)], [1002, Uint8Array.of(0x52), new Uint8Array(0)]] }, 2000);
++		const second = dirsFile(dirs);
++		const p2 = await tr.planDirs(second, read.file);
++		const tgPages = 1 + 1 + Math.ceil(600 * 12 / 3686);
++		assert.ok(p2.plan.every(([i]) => i === 0 || i >= tgPages - 1), `pages ${p2.plan.map(([i]) => i)}`);
++		assert.ok(p2.pages < second.length / PAGE);
++		await tr.writeDirs(p2);
++		assert.ok(Buffer.from((await tr.readDirs({ cache: read.file })).file).equals(Buffer.from(second)));
++
++		// every directory removed: the header page erased, nothing else touched
++		const p3 = await tr.planDirs(null, second);
++		assert.deepEqual(p3.plan.map(([i]) => i), [0]);
++		await tr.writeDirs(p3);
++		assert.deepEqual(await tr.readDirs(), { file: null });
++		assert.equal((await tr.planDirs(null, null)).pages, 0);
++		assert.ok(Buffer.from(onRadio(fake, RPT)).equals(Buffer.from(rpt)));
++	});
++
++	test(`over ${how}: a write cut short leaves no file, and the next write puts the whole file back`, async () => {
++		const { fake, tr } = await radio(fast);
++		const old = encodeDirs([tgDir(50)], 10);
++		await tr.writeDirs(await tr.planDirs(old, null));
++		const want = encodeDirs([tgDir(900)], 20);
++		fake.failAfter = 3;	// the header erased and two pages, then the flash refuses
++		await assert.rejects(tr.writeDirs(await tr.planDirs(want, old)), (e) => e.code === "write_refused");
++		assert.deepEqual(await tr.readDirs(), { file: null });
++		fake.failAfter = Infinity;
++		const again = await tr.planDirs(want, old);
++		await tr.writeDirs(again);
++		assert.ok(Buffer.from((await tr.readDirs()).file).equals(Buffer.from(want)));
++	});
++}
++
++test("the file's pages are checked against its area before anything is read or written", async () => {
++	const { tr } = await radio(true);
++	assert.throws(() => tr.dirPage(DIR_FILE_MAX / PAGE), (e) => e.code === "dir_range");
++	assert.throws(() => tr.dirPage(-1), (e) => e.code === "dir_range");
++	await assert.rejects(tr.planDirs(new Uint8Array(DIR_FILE_MAX + PAGE).fill(0xFF), null), (e) => e.code === "dir_range");
++	// a radio whose room is too small for the area has none
++	const small = new FakeCpsRadio({ board: "DM-32UV", base: 0x700000, end: 0x700000 + 0x20000 + DIR_SIZE, features: "FM,DMR,CPS_FAST" });
++	const t2 = new CpsSerial(small.stream());
++	await t2.identify([{ codeplug: CODEPLUG }]);
++	assert.equal(t2.dirBase, null);
++	assert.equal(await t2.readDirs(), null);
++	await assert.rejects(t2.planDirs(null), (e) => e.code === "dir_no_room");
++});
++
++test("the simulated radio's fast protocol carries a codeplug write as its CPS does", async () => {
++	const { fake, tr } = await radio(true);
++	const before = await tr.read({ iddb: false });
++	const want = before.clone();
++	want.bytes.set(Buffer.from("QX1ABC"), 0x20000 + 0x100);
++	const r = await tr.write(want, before);
++	assert.ok(r.plan.fast);
++	await tr.verify(want, r.plan);
++	assert.equal(Buffer.from(onRadio(fake, 0x20100, 6)).toString(), "QX1ABC");
++	assert.ok(fake.blocks.includes(0x20000));
++});
++
++test("a networks file can't take the NXDN ID list's tag or keys the loader refuses", async () => {
++	const { definitionsFrom, ImportError } = await import("../static/js/codeplug/netimport.js");
++	assert.throws(() => definitionsFrom('[[network]]\nname = "X"\ntag = "NXDNID"'), (e) => e instanceof ImportError && /NXDNID/.test(e.message));
++	assert.throws(() => definitionsFrom('nxdn_id = "x"'), (e) => e instanceof ImportError && /nxdn_id/.test(e.message));
++	assert.equal(definitionsFrom('nxdn_ids = "nxdn.csv"\nbuilt = 1').networks.length, 0);
++});
++
++test("the import log: each line left out or changed, by its line number, and the number put first", () => {
++	// A list with the name first (number in column 2), CRLF line ends, a comment and a blank line among them
++	const text = "Name,TG,TS\r\n# comment\r\n91,91,2\r\nLocal,2,1\r\n\r\nRegional,8,1\r\n2;Again\r\n91,Other\r\n3,Caf\u00e9 \u2013 North\r\n";
++	const report = newReport();
++	const got = readList(text, { report });
++	assert.deepEqual(got.map((r) => r[0]), [3, 91]);
++	assert.deepEqual(report.log.map((e) => [e.line, e.code]),
++		[[1, "heading"], [4, "not_entry"], [6, "not_entry"], [7, "sep"], [8, "dup"], [9, "replaced"]]);
++	assert.deepEqual(report.log[1].params, { first: "Local", second: "2", modules: false });
++	assert.deepEqual(report.log[3].params, { sep: "';'", file_sep: "','" });
++	assert.deepEqual(report.log[4].params, { number: 91, first_line: 3 });
++	assert.equal(report.log[5].params.stored, "Caf\u00e9 North");
++	assert.equal(report.unread, 2);
++	assert.equal(report.dup, 1);
++});
++
++test("CSV rows carry their line, the last of a quoted field across lines, as csv.reader's line_num", () => {
++	const rows = csvRows('a,b\r\n"x\ny",z\n\nlast');
++	assert.deepEqual(rows.map((r) => r.line), [1, 3, 4, 5]);
++	const report = newReport();
++	readNxdnIds("RADIO_ID,CALLSIGN\n2001,QX2NX\n2001,QX2NY\nbad,QX0\n70000,QX7\n", { report });
++	assert.deepEqual(report.log.map((e) => [e.line, e.code]), [[1, "heading"], [3, "dup"], [4, "not_entry"], [5, "range"]]);
++});
