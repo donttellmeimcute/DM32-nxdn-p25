@@ -200,10 +200,21 @@ index 1a5b888..9106767 100644
  	uint32_t monitor_probe_ms, monitor_clock;
  	uint32_t monitor_hold_clear_ms;
 diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
-index 3bbbece..2cb0c6a 100644
+index 3bbbece..dc8cade 100644
 --- a/core/ui/ui_app.c
 +++ b/core/ui/ui_app.c
-@@ -3210,6 +3210,9 @@ void ui_app_key(const input_event_t *ev)
+@@ -2632,6 +2632,10 @@ static void list_draw(const ui_scr_def_t *d)
+ 	ui_list_t l;
+ 	memset(&l, 0, sizeof l);
+ 	l.prefix = tr(d->prefix);	// a screen definition's text is a key (TRN): translated here
++#if CONFIG_MONITOR_SCAN
++	if (f->scr == SCR_MONITOR_SCAN && view->monitor_scan.freq_copy)
++		l.prefix = "Copy";
++#endif
+ 	l.name = list_title_name(d);
+ 	l.count = d->count();
+ 	l.focus = f->focus;
+@@ -3210,6 +3214,9 @@ void ui_app_key(const input_event_t *ev)
  			stack[sp].scr != SCR_DIAG && stack[sp].scr != SCR_HOME && !typing &&
  #if CONFIG_CHANNEL_EDIT
  			!(stack[sp].scr == SCR_CHANNEL && ui_channel_wants_star()) &&	// * types the row's key
@@ -214,7 +225,7 @@ index 3bbbece..2cb0c6a 100644
  			!ON_BL_TEST()) {	// * steps the rate in the backlight tests
  		ui_push(SCR_QUICK, 0);
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index b851643..61b0033 100644
+index b851643..43c3f03 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
 @@ -8208,7 +8208,7 @@ static void tools_select(uint16_t row, bool hold)
@@ -307,7 +318,7 @@ index b851643..61b0033 100644
 +				it->flags |= UI_ITEM_DIM;
 +			break;
 +		case MCOPY_STOP:
-+			label = TR(MSCAN_STOP, "Stop sweep");
++			label = TR(MSCAN_COPY_STOP, "Stop");
 +			break;
 +		case MCOPY_RETRY:
 +			label = m->state == MC_PAUSED || m->state == MC_HELD ?
@@ -430,7 +441,7 @@ index b851643..61b0033 100644
 +	if (!monitor_active())
  		return NULL;
 +	if (m->hz == 0)
-+		return m->freq_copy ? (m->copy_uhf ? "UHF Copy" : "VHF Copy") : NULL;
++		return m->freq_copy ? (m->copy_uhf ? "UHF" : "VHF") : NULL;
  	sbuf_t b;
  	sb_init(&b, title, sizeof title);
  	sb_freq(&b, m->hz);
