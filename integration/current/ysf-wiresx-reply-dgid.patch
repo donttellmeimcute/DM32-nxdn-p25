@@ -1,0 +1,220 @@
+diff --git a/core/radio/radio_ysf.c b/core/radio/radio_ysf.c
+index 544b50bc415c87f0335240aed88124d695e57b27..2bfa0d6257cd3b1f04dd88f10c6254a617b38cc0 100644
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -51,6 +51,7 @@ static struct {
+ 	radio_ysf_wx_view_t view;
+ 	ysf_wx_rx_t rx;
+ 	uint8_t progress;  // provider to radio task: total in upper nibble, contiguous FN in lower
++	uint8_t rejected_dgid;  // provider to radio task: complete filtered response
+ 	ysf_wx_reply_t reply;
+ 	uint32_t room, started_ms;
+ 	uint8_t unit[YSF_WX_UNIT], sequence, command, expected;
+@@ -369,12 +370,12 @@ static bool vw_next(uint8_t imbe[FEC_IMBE88_BYTES], void *ctx)
+ }
+ #endif
+ 
+-static void wx_frame(const ysf_rx_frame_t *f, void *ctx)
++static void wx_frame(const ysf_rx_frame_t *f, bool allowed, void *ctx)
+ {
+ 	(void)ctx;
+ 	uint8_t expected = __atomic_load_n(&wx.expected, __ATOMIC_ACQUIRE);
+ 
+-	if (!f || !expected || ((expected & YSF_WX_OPEN_DGID) && f->fich.sc != 0)) {
++	if (!f || !expected) {
+ 		wx.rx.next = 0;
+ 		return;
+ 	}
+@@ -386,13 +387,21 @@ static void wx_frame(const ysf_rx_frame_t *f, void *ctx)
+ 	bool last = h->fi == YSF_FI_COMMUNICATION && h->fn == h->ft && h->fn == wx.rx.next &&
+ 		    h->ft == wx.rx.count && h->sc == wx.rx.dgid && h->fn >= 2;
+ 	bool valid = ysf_wx_rx_frame(&wx.rx, f, &wx.reply);
+-	if (wx.rx.next || last)
+-		__atomic_store_n(&wx.progress, (uint8_t)((h->ft << 4) | h->fn), __ATOMIC_RELAXED);
+-	else if (h->ft >= 2 && !__atomic_load_n(&wx.progress, __ATOMIC_RELAXED))
+-		__atomic_store_n(&wx.progress, (uint8_t)(h->ft << 4), __ATOMIC_RELAXED);
++	if (expected & YSF_WX_OPEN_DGID)
++		allowed = h->sc == 0;
++	if (allowed) {
++		if (wx.rx.next || last)
++			__atomic_store_n(&wx.progress, (uint8_t)((h->ft << 4) | h->fn), __ATOMIC_RELAXED);
++		else if (h->ft >= 2 && !__atomic_load_n(&wx.progress, __ATOMIC_RELAXED))
++			__atomic_store_n(&wx.progress, (uint8_t)(h->ft << 4), __ATOMIC_RELAXED);
++	}
+ 	uint8_t command = expected & ~YSF_WX_OPEN_DGID;
+-	if (valid && wx.reply.command == (command == YSF_WX_DX ? YSF_WX_DX : YSF_WX_LINK))
++	if (!valid || wx.reply.command != (command == YSF_WX_DX ? YSF_WX_DX : YSF_WX_LINK))
++		return;
++	if (allowed)
+ 		__atomic_store_n(&wx.ready, true, __ATOMIC_RELEASE);
++	else
++		__atomic_store_n(&wx.rejected_dgid, h->sc, __ATOMIC_RELAXED);
+ }
+ 
+ static void wx_reset(void)
+@@ -416,6 +425,7 @@ bool radio_ysf_wx_stage(uint8_t command, uint32_t room, uint32_t now_ms)
+ 	wx.started_ms = now_ms;
+ 	memset(&wx.view, 0, sizeof(wx.view));
+ 	__atomic_store_n(&wx.progress, 0, __ATOMIC_RELAXED);
++	__atomic_store_n(&wx.rejected_dgid, 0, __ATOMIC_RELAXED);
+ 	wx.view.state = RADIO_WX_WAITING;
+ 	wx.unconfirmed = false;
+ 	wx.staged = true;
+@@ -471,7 +481,10 @@ void radio_ysf_wx_tick(uint32_t now_ms)
+ 	if (wx.view.state == RADIO_WX_WAITING && now_ms - wx.started_ms >= 6000u) {
+ 		__atomic_store_n(&wx.expected, 0, __ATOMIC_RELEASE);
+ 		uint8_t progress = __atomic_load_n(&wx.progress, __ATOMIC_RELAXED);
+-		if (progress) {
++		wx.view.rx_dgid = __atomic_load_n(&wx.rejected_dgid, __ATOMIC_RELAXED);
++		if (wx.view.rx_dgid) {
++			wx.view.rx_kind = RADIO_WX_RX_FILTERED;
++		} else if (progress) {
+ 			wx.view.rx_kind = YSF_DT_DATA_FR + 1;
+ 			wx.view.received = progress & 15;
+ 			wx.view.total = progress >> 4;
+diff --git a/core/radio/radio_ysf.h b/core/radio/radio_ysf.h
+index e2efecbea792f5afc391870a56692678162eac87..8b1dcc91f99a3609e3bf399b5991436f06de7401 100644
+--- a/core/radio/radio_ysf.h
++++ b/core/radio/radio_ysf.h
+@@ -52,6 +52,7 @@ typedef struct {
+ 	uint8_t state;
+ 	// On timeout: the observed YSF type + 1, or a DG-ID rejection.
+ 	uint8_t rx_kind, received, total;
++	uint8_t rx_dgid;	// DG-ID on a valid but filtered reply, 0 if unknown
+ } radio_ysf_wx_view_t;
+ enum { RADIO_WX_RX_FILTERED = 5 };
+ 
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 3009c55ed6d9c740e1c815f72d4576014dfb32e7..9b136c87bf065491bfd765f8e7c6f8eb59124671 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -11226,7 +11226,10 @@ static void wx_item(uint16_t i, ui_item_t *it)
+ 			       info.rx_kind == YSF_DT_DATA_FR + 1 ? "Data FR" :
+ 			       info.rx_kind == YSF_DT_VD_MODE2 + 1 ? "DN" :
+ 			       info.rx_kind == YSF_DT_VOICE_FR + 1 ? "VW" : "V/D-1");
+-			if (info.total) {
++			if (info.rx_dgid) {
++				sb_chr(&b, ' ');
++				sb_u32(&b, info.rx_dgid, 2);
++			} else if (info.total) {
+ 				sb_chr(&b, ' ');
+ 				sb_u32(&b, info.received, 1);
+ 				sb_chr(&b, '/');
+diff --git a/core/ysf/ysf_engine.c b/core/ysf/ysf_engine.c
+index b80f794355c0aec96a5f64b94bed38cb1e9ba4b0..b57e7ea3352e89d8de6b606ef0eaa85379945faf 100644
+--- a/core/ysf/ysf_engine.c
++++ b/core/ysf/ysf_engine.c
+@@ -263,7 +263,7 @@ static void on_frame(const ysf_rx_frame_t *f, void *ctx)
+ 	bool accept = wanted(e, &f->fich);
+ 	// A node can also answer on the outgoing DG-ID of a split channel.
+ 	if (f->fich.dt == YSF_DT_DATA_FR && e->hooks.rx_fr)
+-		e->hooks.rx_fr(accept || f->fich.sc == e->cfg.tx_dgid ? f : NULL, e->ctx);
++		e->hooks.rx_fr(f, accept || f->fich.sc == e->cfg.tx_dgid, e->ctx);
+ 	// A DG-ID the squelch does not take ends the call in hand: it is a
+ 	// different transmission, not a continuation of this one.
+ 	if (!accept) {
+@@ -326,7 +326,7 @@ static void on_lost(void *ctx)
+ 	ysf_engine_t *e = ctx;
+ 
+ 	if (e->hooks.rx_fr)
+-		e->hooks.rx_fr(NULL, e->ctx);
++		e->hooks.rx_fr(NULL, false, e->ctx);
+ 
+ 	if (e->view.rx_active)
+ 		end_call(e);
+diff --git a/core/ysf/ysf_engine.h b/core/ysf/ysf_engine.h
+index b2446f0d99b5f63c4a80096eac198fc4f6b5879e..e7f5dc34be95c4cb07d8d8a4a129b363fa64ab08 100644
+--- a/core/ysf/ysf_engine.h
++++ b/core/ysf/ysf_engine.h
+@@ -74,7 +74,8 @@ typedef struct {
+ 	void (*rx_update)(const ysf_call_t *c, void *ctx);
+ 	void (*rx_voice)(const uint8_t vch[9], void *ctx);
+ 	void (*rx_end)(void *ctx);
+-	void (*rx_fr)(const ysf_rx_frame_t *f, void *ctx); // Data FR on RX or TX DG-ID, NULL on loss or mismatch
++	// Data FR and whether the channel or split TX DG-ID allows it. NULL on loss.
++	void (*rx_fr)(const ysf_rx_frame_t *f, bool allowed, void *ctx);
+ 	void (*rx_data)(void *ctx, unsigned index, const uint8_t *data, unsigned len);
+ 	// Transmit, from the provider's task: the next 9-byte AMBE frame, false
+ 	// when none is ready. NULL: every block is `silence`
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+index 9b1760fa0c3fe218f99c483d8be6688ad96607fa..f2173dacd9b13348719498cc790eba2bdb2c0d93 100644
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -481,8 +481,11 @@ Yaesu's separate HRI-200 DG-ID sub-ID negotiation is not implemented.
+ If **No reply** has an **RX** row, check what the radio heard. **Data FR 1/4**
+ means it received the first of four expected message frames in sequence.
+ Even with all four frames, the message must pass its checksum and match the
+-request. **DG-ID** means the receive filter rejected traffic. **DN**, **VW**
+-and **V/D-1** identify voice modes. A new request clears the previous node.
++request. **DG-ID** means the receive filter rejected traffic. A number, for
++example **DG-ID 07**, identifies the group of a checksum-valid reply for the
++pending command type. The WIRES-X sub-ID is a separate setting.
++**DN**, **VW** and **V/D-1** identify voice modes. A new request clears the
++previous node.
+ 
+ ### Leaving the VFO
+ 
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 8e65771ac48ccfa8cae9588a1074e94fa260cbcc..c29279159f2786e316308bb3c0ab9876086cc97e 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13424,11 +13424,28 @@ static void test_ysf_wiresx(void)
+ 	run(6100);
+ 	CHECK(!hw.keyed && sm.view.ysf.wx_state == RADIO_WX_TIMEOUT);
+ 	radio_get_ysf_wx(&wx);
+-	CHECK(wx.rx_kind == RADIO_WX_RX_FILTERED && !wx.total);
++	CHECK(wx.rx_kind == RADIO_WX_RX_FILTERED && wx.rx_dgid == 42 && !wx.total);
+ 
+ 	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz + 100));
+ 	CHECK(!hw.keyed && sm.view.ysf.wx_state == RADIO_WX_TIMEOUT);
+ 
++	// A foreign DG-ID is reported only when a whole matching reply passes its checks.
++	CHECK(radio_req_ysf_wx(YSF_WX_DX | YSF_WX_OPEN_DGID, 0, hz));
++	run(1500);
++	wx_reply_on_air(0x51, '2', 7, 3);
++	wx_reply_on_air(0x41, '2', 7, 0);
++	run(6100);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_TIMEOUT && !wx.rx_dgid && !wx.node[0]);
++
++	CHECK(radio_req_ysf_wx(YSF_WX_DX | YSF_WX_OPEN_DGID, 0, hz));
++	run(1500);
++	wx_reply_on_air(0x51, '2', 7, 0);
++	run(6100);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_TIMEOUT && wx.rx_kind == RADIO_WX_RX_FILTERED &&
++	      wx.rx_dgid == 7 && !wx.node[0]);
++
+ 	// The open-node selection neither takes the channel's replies nor changes its voice settings.
+ 	CHECK(radio_req_ysf_wx(YSF_WX_DX | YSF_WX_OPEN_DGID, 0, hz));
+ 	run(1500);
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 1eea8bda3eb2e82939a463b60ac114e9123cf3f1..9597e186486ab57d2dd7bd68512e5126ad72c5c8 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -4078,6 +4078,11 @@ static bool run_token(char *t, char *err, size_t len)
+ 		strcpy(wx_info.name, "KC-WIDE");
+ 		return true;
+ 	}
++	if (strcmp(t, "wxwrongdgid") == 0 && view.ysf.wx_state == RADIO_WX_WAITING) {
++		wx_info.rx_kind = RADIO_WX_RX_FILTERED;
++		wx_info.rx_dgid = 7;
++		return true;
++	}
+ 	if (strcmp(t, "wxpartial") == 0 && view.ysf.wx_state == RADIO_WX_WAITING) {
+ 		wx_info.rx_kind = YSF_DT_DATA_FR + 1;
+ 		wx_info.received = 1;
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index fa071f062a3182d1e7b47ccd62bc66d8f1fb094e..f69c0bfa746d89ed775751c2d78721b3217ba127 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -110,6 +110,9 @@ static const flow_t flows[] = {
+ 	{ "YSF WIRES-X: open-node DG-ID", "vfokey quick 4 4 back wait:4000",
+ 	  "quick 9 down down down down down down ok",
+ 	  "screen=wiresx shows=Node_DG-ID shows=00_(open)", 9, false },
++	{ "YSF WIRES-X: detected reply DG-ID", "vfokey quick 4 4 back wait:4000",
++	  "quick 9 ok wait:2000 wxwrongdgid wait:4300",
++	  "screen=wiresx shows=No_reply shows=DG-ID_07", 3, false },
+ 	{ "YSF WIRES-X: incomplete reply", "vfokey quick 4 4 back wait:4000", "quick 9 ok wait:2000 wxpartial wait:4300",
+ 	  "screen=wiresx shows=No_reply shows=Data_FR_1/4", 3, false },
+ 	{ "YSF Quick: destination", "dlmode:ysf", "quick 8 back back back back back back ok",
