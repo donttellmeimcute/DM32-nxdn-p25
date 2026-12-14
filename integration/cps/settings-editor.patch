@@ -1,0 +1,1598 @@
+diff --git a/static/css/site.css b/static/css/site.css
+index e0156e4..4ae078a 100644
+--- a/static/css/site.css
++++ b/static/css/site.css
+@@ -641,6 +641,27 @@ dialog.editor-dialog { max-width: 52rem; max-height: calc(100vh - 4rem); overflo
+ .form-table .ed-actions .btn { padding: 0 0.45em; min-width: 1.9rem; }
+ .form-table > .btn { margin-top: 2px; padding-left: 0; }
+ .ed-radio-form { max-width: 60rem; }
++/* The Settings area: its sub-tabs, and each setting's "Radio's setting" box beside its control */
++.ed-subtabs { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 var(--space-2); padding-bottom: var(--space-2); border-bottom: 1px solid var(--border); }
++.ed-subtabs button { font: inherit; font-size: var(--text-sm); background: none; color: var(--muted); border: 1px solid transparent; border-radius: var(--radius-sm); padding: 2px 10px; cursor: pointer; }
++.ed-subtabs button:hover { color: var(--text); border-color: var(--border); }
++.ed-subtabs button[aria-selected="true"] { color: var(--accent); border-color: var(--accent); background: var(--accent-soft, transparent); }
++.set-section + .set-section { margin-top: var(--space-4); }
++.set-section > h3 { margin-bottom: var(--space-2); }
++.set-line { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-3); align-items: center; }
++.form-row .set-src { display: inline-flex; gap: 4px; align-items: center; font-weight: 400; white-space: nowrap; }
++.set-radio > label:first-child { color: var(--muted); }
++.set-range, .set-fields { display: inline-flex; flex-wrap: wrap; gap: 4px var(--space-2); align-items: center; }
++.set-range input[type="range"] { width: 9rem; }
++.set-out { font-family: var(--font-mono); min-width: 4ch; }
++.set-fields label { font-weight: 400; }
++.set-hex { font-family: var(--font-mono); max-width: 100%; }
++.set-zones { display: grid; grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); gap: 2px var(--space-3); width: 100%; }
++.form-row .set-zone { font-weight: 400; }
++.set-grid > [data-setting="fmMdcId"], .set-grid > [data-setting="defaultPrivacy"], .set-grid > [data-setting="fixedPosition"],
++.set-grid > [data-setting="scanLimits"], .set-grid > [data-setting="crashReport"], .set-grid > [data-setting="aprsMore"],
++.set-grid > [data-setting="roamZones"], .set-grid > [data-setting="backlight"] { grid-column: 1 / -1; }
++.set-keys select { max-width: 100%; }
+ /* Signaling tone sequences */
+ .sig-section { display: grid; gap: var(--space-2); }
+ .sig-section > h3, .sig-section > p { margin: 0; }
+diff --git a/static/js/codeplug/channelmodes.js b/static/js/codeplug/channelmodes.js
+index 7b60c36..fc25220 100644
+--- a/static/js/codeplug/channelmodes.js
++++ b/static/js/codeplug/channelmodes.js
+@@ -16,7 +16,7 @@
+ // fields, raw}], secret (the module's fields, {raw} for a type without, null for none), flagsRaw, raw}.
+ // m.modeSettings: {kind id: the module's fields}.
+ 
+-import { decodeArea, getValue, setValue, deleteValue, dedupe, putArea, KV_ADDR, KV_SIZE, KV_HDR, KEYS, getKey, keyValid, keyValue, RECORD_KEYS, getRecord, sameRecord, recordValid, recordValue } from "./kv.js";
++import { decodeArea, getValue, setValue, deleteValue, dedupe, putArea, KV_ADDR, KV_SIZE, KV_HDR, KEYS, getKey, keyValid, keyValue, RECORD_KEYS, getRecord, sameRecord, recordValid, recordValue, FIELD_RECORDS, RAW_KEYS, getFieldRecord, sameFieldRecord, fieldRecordValid, fieldRecordValue, roamBit } from "./kv.js";
+ import { BOOT_IMAGE_KEY, bootImageValid } from "./bootimage.js?v=e2482525d8";
+ import { getName, putName } from "./fields.js?v=c16ffd9bbf";
+ import { redactDmrBasicKeys, aniByte, LIMITS } from "./records.js?v=4a6f63fa1c";
+@@ -425,6 +425,21 @@ export function modeEntries(m, entries, baseNames = () => new Map()) {
+ 			if (value === null) del(row.key);
+ 			else if (recordValid(row, value)) set(row.key, recordValue(value, getValue(out, row.key)));
+ 		}
++		for (const row of FIELD_RECORDS) {
++			if (!(row.name in m.general)) continue;
++			const value = m.general[row.name];
++			if (sameFieldRecord(row, getFieldRecord(out, row), value)) continue;
++			if (value === null) del(row.key);
++			else if (fieldRecordValid(row, value)) set(row.key, fieldRecordValue(row, value, getValue(out, row.key)));
++		}
++		for (const row of RAW_KEYS) {
++			if (!(row.name in m.general)) continue;
++			let value = m.general[row.name];
++			// the zones' own checkboxes, by the slot each zone is written to (model order)
++			if (row.name === "roamZones" && value != null) value = roamValue(m.zones ?? [], value);
++			if (value === null) del(row.key);
++			else if (value.length <= row.maxLen) set(row.key, value);
++		}
+ 		const image = m.general.bootImage;
+ 		if (bootImageValid(image)) set(BOOT_IMAGE_KEY, image);
+ 		else if (image === null && bootImageValid(getValue(out, BOOT_IMAGE_KEY))) del(BOOT_IMAGE_KEY);
+@@ -432,6 +447,20 @@ export function modeEntries(m, entries, baseNames = () => new Map()) {
+ 	return out;
+ }
+ 
++// A roamZones value with each zone's bit (zone.roam) at the slot it is written to: the zones' slots set from the
++// model, the bits past them kept as stored; the stored bytes as they are when every zone's bit already reads so
++export function roamValue(zones, stored) {
++	if (zones.every((z, i) => roamBit(stored, i) === !!z.roam)) return stored;
++	const n = Math.min(zones.length, LIMITS.zones);
++	const v = new Uint8Array(Math.max(stored.length, Math.ceil(n / 8)));
++	v.set(stored);
++	for (let i = 0; i < Math.min(LIMITS.zones, v.length * 8); i++) {
++		const on = i < n && !!zones[i].roam;
++		v[i >> 3] = on ? v[i >> 3] | (1 << (i & 7)) : v[i >> 3] & ~(1 << (i & 7));
++	}
++	return v;
++}
++
+ // The model's modes written into the image's settings area, only when they change it. An area of a newer version is
+ // never written (validate() warns)
+ export function encodeModes(m, b, baseNames) {
+@@ -588,7 +617,24 @@ export const validKeyHex = (alg, s) => keyAlg(alg) != null && typeof s === "stri
+ 
+ // The families that hold secrets: system secrets and traffic keys
+ const SECRET_FAMILIES = [[MODE_KEY.secret, 0x100], [0x1900, 0x400]];
+-const isSecret = (key) => SECRET_FAMILIES.some(([b, n]) => inFamily(key, b, n));
++// and the settings records marked secret (the default DMR privacy key)
++const SECRET_KEYS = new Set(FIELD_RECORDS.filter((r) => r.secret).map((r) => r.key));
++const isSecret = (key) => SECRET_KEYS.has(key) || SECRET_FAMILIES.some(([b, n]) => inFamily(key, b, n));
++
++// The settings records marked private (the fixed position): how many an image holds, and the image without them (an
++// export that leaves them out)
++const PRIVATE_KEYS = new Set(FIELD_RECORDS.filter((r) => r.private).map((r) => r.key));
++export function countPrivate(b) {
++	const a = decodeArea(b);
++	return a.state === "valid" ? dedupe(a.entries).filter((e) => PRIVATE_KEYS.has(e.key)).length : 0;
++}
++export function withoutPrivate(b) {
++	const a = decodeArea(b);
++	if (a.state !== "valid") return;
++	const entries = dedupe(a.entries);
++	const kept = entries.filter((e) => !PRIVATE_KEYS.has(e.key));
++	if (kept.length !== entries.length) putArea(b, kept);
++}
+ 
+ // How many secrets an image's settings area holds
+ export function countSecrets(b) {
+diff --git a/static/js/codeplug/kv.js b/static/js/codeplug/kv.js
+index bf40d49..720f53c 100644
+--- a/static/js/codeplug/kv.js
++++ b/static/js/codeplug/kv.js
+@@ -18,7 +18,7 @@ export const ID_MAX = 16776415;
+ 
+ // The scalar keys the editor knows (3), one row each: the codeplug model's field, the key, its type (3.1: uint, int,
+ // bool, enum or id), the bytes a writer stores and the setting's range. A key's meaning never changes. A new key is
+-// a row here, a row in the spec's table and a field on the Radio tab; decoding, encoding and validation follow the row
++// a row here, a row in the spec's table and a field in Settings; decoding, encoding and validation follow the row
+ export const KEYS = [
+ 	{ name: "arsServer", key: 0x0001, type: "id", size: 4, min: 0, max: ID_MAX },
+ 	{ name: "ipGateway", key: 0x0002, type: "id", size: 4, min: 0, max: ID_MAX },
+@@ -26,6 +26,109 @@ export const KEYS = [
+ 	{ name: "totWarnTone", key: 0x0004, type: "bool", size: 1, min: 0, max: 1 },
+ 	{ name: "batteryTone", key: 0x0005, type: "bool", size: 1, min: 0, max: 1 },
+ 	{ name: "txDenyTone", key: 0x0006, type: "bool", size: 1, min: 0, max: 1 },
++	// The radio's own settings (DM32-nxdn-p25 docs/plans/settings-keys.json; private range 0xD900-0xD9FF): each key
++	// overrides the radio's copy while present, and the radio's menu writes it back. values: an enum's choices (a stored
++	// value in range but not among them is kept and shown as it is); step: what the editor offers between min and max
++	...[
++		["keyBeep", 0xD900, "bool"],
++		["beepLevel", 0xD901, "uint", 1, 0, 10],
++		["talkPermit", 0xD902, "enum", 1, 0, 3, [0, 1, 2, 3]],
++		["scanStopTone", 0xD903, "bool"],
++		["emergencyTone", 0xD904, "bool"],
++		["messageTone", 0xD905, "bool"],
++		["fmRoger", 0xD906, "enum", 1, 0, 2, [0, 1, 2]],
++		["dmrReleaseBeep", 0xD908, "bool"],
++		["digitalRxLevel", 0xD909, "enum", 1, 0, 7, [0, 1, 2, 3, 4, 5, 6, 7]],
++		["digitalBass", 0xD90A, "int", 1, -12, 12, null, 3],
++		["digitalTreble", 0xD90B, "int", 1, -12, 12, null, 3],
++		["brightness", 0xD910, "uint", 1, 10, 100, null, 10],
++		["backlight", 0xD911, "enum", 1, 0, 9, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]],
++		["theme", 0xD912, "enum", 1, 0, 4, [0, 1, 2, 3, 4]],
++		["highlight", 0xD913, "enum", 1, 0, 7, [0, 1, 2, 3, 4, 5, 6, 7]],
++		["statusBar", 0xD914, "enum", 1, 0, 1, [0, 1]],
++		["largeText", 0xD915, "bool"],
++		["hintRow", 0xD916, "bool"],
++		["tgNameFirst", 0xD917, "bool"],
++		["visualStyle", 0xD918, "enum", 1, 0, 3, [0, 1, 2, 3]],
++		["largeChannelName", 0xD919, "bool"],
++		["statusLeds", 0xD91A, "enum", 1, 0, 2, [0, 1, 2]],
++		["zoneNameHome", 0xD91B, "bool"],
++		["homeTextColor", 0xD91C, "enum", 1, 0, 7, [0, 1, 2, 3, 4, 5, 6, 7]],
++		["hideSecondPane", 0xD91D, "bool"],
++		["scanNumber", 0xD91E, "bool"],
++		["units", 0xD91F, "enum", 1, 0, 1, [0, 1]],
++		["language", 0xD920, "enum", 1, 0, 4, [0, 1, 2, 3, 4]],
++		// 0-30 s, or 255: the codeplug's hang time
++		["replyWindow", 0xD930, "uint", 1, 0, 255],
++		["txTimeout", 0xD931, "enum", 2, 0, 600, [0, 30, 60, 120, 180, 300, 600]],
++		["defaultSquelch", 0xD932, "uint", 1, 0, 9],
++		["vfoStep", 0xD933, "enum", 4, 0, 100000, [0, 2500, 5000, 6250, 8330, 10000, 12500, 20000, 25000, 50000, 100000]],
++		["broadcastStep", 0xD934, "enum", 1, 0, 1, [0, 1]],
++		["micGain", 0xD935, "uint", 1, 0, 10],
++		["micAgc", 0xD936, "bool"],
++		["micNoiseReduction", 0xD937, "bool"],
++		["hearAllDefault", 0xD938, "bool"],
++		["showTalkerAlias", 0xD939, "bool"],
++		["dualTalkBack", 0xD93A, "bool"],
++		["dualDelay", 0xD93B, "enum", 2, 500, 5000, [500, 1000, 1500, 2000, 3000, 5000]],
++		["sfrReceive", 0xD93C, "enum", 1, 0, 2, [0, 1, 2]],
++		["sfrCwId", 0xD93D, "enum", 1, 0, 30, [0, 5, 10, 15, 30]],
++		["voxLevel", 0xD93E, "uint", 1, 1, 10],
++		["voxDelay", 0xD93F, "uint", 2, 0, 5000, null, 100],
++		["vox", 0xD940, "enum", 1, 0, 2, [0, 1, 2]],
++		["dstarTxTone", 0xD941, "enum", 1, 0, 3, [0, 1, 2, 3]],
++		["totWarning", 0xD942, "uint", 1, 0, 60],
++		// 0 off, 1 a carrier, 2 a carrier without the channel's RX tone (radio_bcl_t)
++		["busyLockout", 0xD943, "enum", 1, 0, 2, [0, 1, 2]],
++		["txInhibit", 0xD944, "bool"],
++		["gps", 0xD960, "bool"],
++		["positionFormat", 0xD961, "enum", 1, 0, 3, [0, 1, 2, 3]],
++		["answerLocation", 0xD962, "bool"],
++		["positionSource", 0xD963, "enum", 1, 0, 3, [0, 1, 2, 3]],
++		["positionInCalls", 0xD965, "bool"],
++		["aprsBeacons", 0xD968, "bool"],
++		["aprsFrequency", 0xD969, "enum", 1, 0, 7, [0, 1, 2, 3, 4, 5, 6, 7]],
++		["aprsPower", 0xD96A, "uint", 1, 0, 15],
++		["aprsInterval", 0xD96B, "enum", 1, 0, 30, [0, 1, 2, 5, 10, 30]],
++		["aprsSmartBeaconing", 0xD96C, "bool"],
++		["aprsSendVia", 0xD96D, "enum", 1, 0, 2, [0, 1, 2]],
++		["aprsKiss", 0xD96E, "bool"],
++		["answerRadioCheck", 0xD980, "bool"],
++		["answerCallAlert", 0xD981, "bool"],
++		["messageFormat", 0xD982, "enum", 1, 0, 2, [0, 1, 2]],
++		["batterySaver", 0xD990, "uint", 1, 0, 3],
++		["batterySaverIdle", 0xD991, "uint", 2, 0, 3600],
++		["autoPowerOff", 0xD992, "enum", 1, 0, 120, [0, 30, 60, 120]],
++		["lowBatteryWarning", 0xD993, "uint", 1, 5, 30, null, 5],
++		["batteryOff", 0xD994, "uint", 2, 0, 3600],
++		["longPress", 0xD9A0, "uint", 2, 400, 1200, null, 100],
++		["keyRepeat", 0xD9A1, "uint", 2, 60, 300, null, 20],
++		["upDownHome", 0xD9A2, "enum", 1, 0, 2, [0, 1, 2]],
++		["autoLock", 0xD9A3, "enum", 2, 0, 300, [0, 30, 60, 300]],
++		["pttLocked", 0xD9A4, "bool"],
++		["zoneDwell", 0xD9B1, "enum", 2, 25, 500, [25, 50, 75, 100, 150, 250, 500]],
++		["resumeAfterCall", 0xD9B2, "enum", 2, 0, 10000, [0, 500, 1000, 2000, 3000, 5000, 10000]],
++		// provisional: the firmware lists its values
++		// scan_resume_t: after the hold time, when the signal ends, stop on a signal
++		["scanResume", 0xD9B3, "enum", 1, 0, 2, [0, 1, 2]],
++		["scanHold", 0xD9B4, "uint", 1, 0, 255],
++		["vfoScanDwell", 0xD9B5, "uint", 2, 0, 5000],
++		// provisional: the firmware defines it
++		// a bool on the radio: zone scan revisits the start channel between the others
++		["scanPriority", 0xD9B6, "uint", 1, 0, 1, [0, 1]],
++		["roamSurvey", 0xD9C0, "enum", 1, 0, 2, [0, 1, 2]],
++		// provisional: the radio's list
++		// seconds, 0 none; Tools > Roaming's list (the radio takes 10-600, raising 1-9 to 10)
++		["roamBeaconInterval", 0xD9C1, "uint", 2, 0, 600, [0, 10, 15, 20, 30, 60, 120, 300, 600]],
++		["roamBeaconLength", 0xD9C2, "uint", 1, 1, 10],
++		["roamProbe", 0xD9C3, "bool"],
++		["roamRssi", 0xD9C4, "int", 1, -128, 0],
++		["roamHysteresis", 0xD9C5, "uint", 1, 0, 30],
++		["roamCheck", 0xD9C6, "uint", 2, 0, 3600],
++		["rptBeacon", 0xD9C7, "bool"],
++		["rxPastBands", 0xD9D1, "bool"],
++	].map(([name, key, type, size = 1, min = 0, max = 1, values = null, step = null]) =>
++		({ name, key, type, size, min, max, ...(values ? { values } : {}), ...(step ? { step } : {}) })),
+ ];
+ export const KEY = Object.fromEntries(KEYS.map((k) => [k.name, k.key]));
+ 
+@@ -50,6 +153,94 @@ export const RECORD_KEYS = [
+ ];
+ const SCALAR_MAX = 8;	// a scalar's widest value
+ 
++// The settings records with a layout of fields (settings-keys.json "record" rows): each field an integer of size
++// bytes, little endian, at offset; signed fields two's complement. In the model a record is {field: value}; null is an
++// absent key. A shorter stored value reads with the missing fields zero, a longer one (a later version's) from the
++// front, and a writer keeps the bytes after the layout. check: what the fields must hold together. secret: left out of
++// an export without keys; private: the export offers to leave it out
++export const FIELD_RECORDS = [
++	{ name: "fmMdcId", key: 0xD907, size: 3, fields: [
++		{ name: "when", offset: 0, size: 1, min: 0, max: 3 },
++		{ name: "id", offset: 1, size: 2, min: 0, max: 0xFFFF }] },
++	// Basic Privacy: 1 Motorola (keys 1-255), 2 Anytone (16-bit); 0 off
++	{ name: "defaultPrivacy", key: 0xD950, size: 3, secret: true, fields: [
++		{ name: "type", offset: 0, size: 1, min: 0, max: 2 },
++		{ name: "key", offset: 1, size: 2, min: 0, max: 0xFFFF }],
++	check: (r) => r.type !== 1 || (r.key >= 1 && r.key <= 255) },
++	// 1e-7 degree units
++	{ name: "fixedPosition", key: 0xD964, size: 8, private: true, fields: [
++		{ name: "lat", offset: 0, size: 4, signed: true, min: -900000000, max: 900000000 },
++		{ name: "lon", offset: 4, size: 4, signed: true, min: -1800000000, max: 1800000000 }] },
++	// Hz, 0 the band edge
++	{ name: "scanLimits", key: 0xD9B0, size: 8, fields: [
++		{ name: "lo", offset: 0, size: 4, min: 0, max: 0xFFFFFFFF },
++		{ name: "hi", offset: 4, size: 4, min: 0, max: 0xFFFFFFFF }],
++	check: (r) => !r.lo || !r.hi || r.lo < r.hi },
++	// The APRS settings with no radio row (settings-keys.md): taken only whole
++	{ name: "aprsMore", key: 0xD96F, size: 18, fields: [
++		{ name: "flags", offset: 0, size: 1, min: 0, max: 255 },
++		{ name: "dest", offset: 1, size: 4, min: 0, max: ID_MAX },
++		{ name: "distance", offset: 5, size: 2, min: 0, max: 0xFFFF },
++		{ name: "symTable", offset: 7, size: 1, min: 33, max: 126 },
++		{ name: "symCode", offset: 8, size: 1, min: 33, max: 126 },
++		{ name: "afsk", offset: 9, size: 1, min: 0, max: 100 },
++		{ name: "txDelay", offset: 10, size: 1, min: 0, max: 255 },
++		{ name: "ambiguity", offset: 11, size: 1, min: 0, max: 4 },
++		{ name: "altitude", offset: 12, size: 2, signed: true, min: -32768, max: 32767 },
++		{ name: "freq", offset: 14, size: 4, min: 0, max: 0xFFFFFFFF }] },
++	// contact: a contact's number, 0 none
++	{ name: "crashReport", key: 0xD9D0, size: 3, fields: [
++		{ name: "mode", offset: 0, size: 1, min: 0, max: 2 },
++		{ name: "contact", offset: 1, size: 2, min: 0, max: 0xFFFF }] },
++];
++
++// Records whose layout the firmware settles later (settings-keys.json): the model holds their bytes (a Uint8Array, null
++// absent) and the editor shows them raw; roamZones is a bitmask by zone slot, bit z % 8 of byte z / 8 (settings_t
++// roam_zones)
++export const RAW_KEYS = [
++	{ name: "roamZones", key: 0xD9C8, maxLen: 32 },
++];
++// Every key of the settings area that only the editor's settings keep (for a check that each round-trips)
++export const SETTING_NAMES = () => [...KEYS, ...FIELD_RECORDS, ...RAW_KEYS].map((r) => r.name);
++
++const intAt = (b, o, n, signed) => {
++	let v = 0;
++	for (let i = 0; i < n; i++) v += b[o + i] * 2 ** (8 * i);
++	return signed && v >= 2 ** (8 * n - 1) ? v - 2 ** (8 * n) : v;
++};
++
++// Whether rec is what a field record's row takes
++export function fieldRecordValid(row, rec) {
++	return rec != null && typeof rec === "object" && row.fields.every((f) => Number.isInteger(rec[f.name]) && rec[f.name] >= f.min && rec[f.name] <= f.max)
++		&& (!row.check || row.check(rec));
++}
++
++// A field record's setting: null when absent, or holding what the setting can't take (reads as absent, 3.1)
++export function getFieldRecord(entries, row) {
++	const v = getValue(entries, row.key);
++	if (!v || v.length === 0) return null;
++	const b = new Uint8Array(row.size);
++	b.set(v.subarray(0, row.size));
++	const rec = Object.fromEntries(row.fields.map((f) => [f.name, intAt(b, f.offset, f.size, f.signed)]));
++	return fieldRecordValid(row, rec) ? rec : null;
++}
++
++// The value a writer stores for a field record: its bytes, after them what a longer stored value had (4)
++export function fieldRecordValue(row, rec, old = null) {
++	const b = new Uint8Array(Math.max(row.size, old ? old.length : 0));
++	if (old) b.set(old);
++	for (const f of row.fields) {
++		const n = rec[f.name] < 0 ? rec[f.name] + 2 ** (8 * f.size) : rec[f.name];
++		for (let i = 0; i < f.size; i++) b[f.offset + i] = Math.floor(n / 2 ** (8 * i)) & 0xFF;
++	}
++	return b;
++}
++
++export const sameFieldRecord = (row, a, b) => a === b || (a != null && b != null && row.fields.every((f) => a[f.name] === b[f.name]));
++
++// A zone's roaming bit in a roamZones value
++export const roamBit = (v, slot) => v != null && slot >> 3 < v.length && (v[slot >> 3] & (1 << (slot & 7))) !== 0;
++
+ const u16 = (b, o) => b[o] | (b[o + 1] << 8);
+ const u32 = (b, o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
+ 
+diff --git a/static/js/codeplug/mode_dstar.js b/static/js/codeplug/mode_dstar.js
+index 198ff63..ea2464e 100644
+--- a/static/js/codeplug/mode_dstar.js
++++ b/static/js/codeplug/mode_dstar.js
+@@ -23,6 +23,25 @@ export function dstarCallValid(key, raw) {
+ 	return !value || (value.length === CALL_LEN && /^[A-Z0-9]+ *[A-Z]$/.test(value));
+ }
+ 
++// The radio-wide record (key 0x0A00 + 9, dstar_codeplug.h DSTAR_MESSAGE_KEY): the TX message, up to 20 characters of
++// printable ASCII with no terminator; none is no key
++export const DSTAR_MESSAGE_CHARS = 20;
++export const dstarMessageOk = (s) => s.length <= DSTAR_MESSAGE_CHARS && /^[\x20-\x7E]*$/.test(s);
++const dstarSettings = {
++	key: "dstar",
++	decode: (b) => ({ message: b ? String.fromCharCode(...b.subarray(0, DSTAR_MESSAGE_CHARS)) : "" }),
++	encode(s, prev = null) {
++		const text = s.message ?? "";
++		if (!text) return null;
++		const v = Uint8Array.from(text, (ch) => ch.charCodeAt(0));
++		return prev && prev.length === v.length && prev.every((x, i) => x === v[i]) ? prev : v;
++	},
++	fields: [{ key: "message", label: "editor.dstar.message", type: "text", help: "editor.dstar.message_help" }],
++	validate(s, problem) {
++		if (!dstarMessageOk(s.message ?? "")) problem.err("message", "dstar_message");
++	},
++};
++
+ export const dstarKind = {
+ 	id: 9,
+ 	feature: "DSTAR",
+@@ -57,4 +76,5 @@ export const dstarKind = {
+ 				problem.err(key, "dstar_rpt_format");
+ 		}
+ 	},
++	settings: dstarSettings,
+ };
+diff --git a/static/js/codeplug/model.js b/static/js/codeplug/model.js
+index cfa652f..8fade85 100644
+--- a/static/js/codeplug/model.js
++++ b/static/js/codeplug/model.js
+@@ -17,7 +17,7 @@ import {
+ } from "./records.js?v=4a6f63fa1c";
+ import { parseTone } from "./fields.js?v=c16ffd9bbf";
+ import { readHeader } from "./iddb.js?v=c16ffd9bbf";
+-import { decodeArea, dedupe, keyValid, KEYS, RECORD_KEYS, recordValid } from "./kv.js?v=0b03c0496e";
++import { decodeArea, dedupe, keyValid, KEYS, RECORD_KEYS, recordValid, FIELD_RECORDS, fieldRecordValid, RAW_KEYS, roamBit } from "./kv.js?v=0b03c0496e";
+ import { decodeModes, encodeModes, modeEntries, syncModes, setKind, removeModes, validateModes, MODE_LIMITS } from "./channelmodes.js?v=dfce712279";
+ 
+ import { encodeBootColor } from "./bootimage.js?v=e2482525d8";
+@@ -69,7 +69,7 @@ export function decode(image) {
+ 		const r = b.subarray(ZONE_DATA + slot * rec, ZONE_DATA + (slot + 1) * rec);
+ 		if (r[0] === 0x00 || r[0] === 0xFF) continue;
+ 		const z = decodeZone(r, per);
+-		m.zones.push({ name: z.name, channels: z.channels.map((x) => find(m.channels, x)), slot });
++		m.zones.push({ name: z.name, channels: z.channels.map((x) => find(m.channels, x)), slot, roam: roamBit(m.general.roamZones, slot) });
+ 	}
+ 	return m;
+ }
+@@ -333,6 +333,14 @@ export function validate(m, { bands = null, features = null } = {}) {
+ 	for (const row of areaKeys) {
+ 		if (!keyValid(row, g[row.name])) err("general", null, row.name, "range", { min: row.min, max: row.max });
+ 	}
++	for (const row of FIELD_RECORDS.filter((r) => g[r.name] != null)) {
++		if (!fieldRecordValid(row, g[row.name])) err("general", null, row.name, "setting_record");
++		areaKeys.push(row);
++	}
++	for (const row of RAW_KEYS.filter((r) => g[r.name] != null)) {
++		if (g[row.name].length > row.maxLen) err("general", null, row.name, "too_long", { max: row.maxLen });
++		areaKeys.push(row);
++	}
+ 	const recKeys = RECORD_KEYS.filter((row) => g[row.name] != null);
+ 	for (const row of recKeys) {
+ 		if (!recordValid(row, g[row.name])) err("general", null, row.name, "sig_range", { hz: 3400, ms: 900 });
+diff --git a/static/js/codeplug/quickkeys.js b/static/js/codeplug/quickkeys.js
+new file mode 100644
+index 0000000..e271c4b
+--- /dev/null
++++ b/static/js/codeplug/quickkeys.js
+@@ -0,0 +1,135 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The side key assignment (RadioFoundry core/input/keyassign.h, docs/spec/ui.md 3.1): what the DM-32UV's
++// reassignable keys do on a press and on a long press, kept in the open-firmware codeplug's ten quick-key slots
++// (EEPROM 0x7524, 10 x 2 bytes little endian). Slot 0 holds the marker 0x4B03; slot 1 + role then holds the role's
++// press in its low byte and its long press in its high byte, in the upstream fork's numbers (layout 3). Marker 0x4B02
++// is the same layout with this branch's earlier numbers: 23 is read as Link (27) and 24 as Timeslot (28). Marker 0x4B01
++// is the first layout (slot 1 + 2 role the press, 2 + 2 role the long press, three roles), read as it is. Both are
++// rewritten as layout 3 by the first change; slots without a marker are another firmware's and read as Default
++// everywhere. The roles are the board's side keys top to
++// bottom, then its home keys (boards/dm32/board.c: SK1, SK2, then P1 and P2, the arrows left and right of the 4-way key).
++
++import { EE } from "./image.js?v=c16ffd9bbf";
++
++export const QUICK_KEYS = EE + 0x7524;
++export const QUICK_SLOTS = 10;
++export const KEY_MARKER = 0x4B03, KEY_MARKER_V2 = 0x4B02, KEY_MARKER_V1 = 0x4B01;
++const ROLES = 9, V1_ROLES = 3;
++// Layout 2's numbers that moved: this branch's earlier Link and Timeslot
++const V2_FN = new Map([[23, 27], [24, 28]]);
++
++// The functions (keyfn_t: stored numbers, never renumbered). press / hold: where one may go; home: allowed on a home key
++// (an arrow: nothing held for as long as the key is, no Emergency); feature: the VERSION switch it needs, where one says
++export const KEY_FNS = [
++	{ fn: 0, token: "default" },
++	{ fn: 1, token: "none" },
++	{ fn: 2, token: "monitor", hold: false, home: false },
++	{ fn: 3, token: "talk_target" },
++	{ fn: 4, token: "power" },
++	{ fn: 5, token: "zone_up" },
++	{ fn: 6, token: "zone_down" },
++	{ fn: 7, token: "scan", feature: "SCAN" },
++	{ fn: 8, token: "emergency", press: false, home: false },
++	// 9 and 10 are retired: they read as Default
++	{ fn: 11, token: "key_lock" },
++	{ fn: 12, token: "call_back" },
++	{ fn: 13, token: "home_zone" },
++	{ fn: 14, token: "copy_vfo", feature: "VFO" },
++	{ fn: 15, token: "dual_watch" },
++	{ fn: 16, token: "ab" },
++	{ fn: 17, token: "vfo_toggle", feature: "VFO" },
++	{ fn: 18, token: "tone_burst", hold: false, home: false, feature: "FM_TX_TONES" },
++	{ fn: 19, token: "talk_label", feature: "DMR" },
++	{ fn: 20, token: "replay" },
++	{ fn: 21, token: "scan_skip", feature: "SCAN" },
++	{ fn: 22, token: "monitor_toggle" },
++	{ fn: 23, token: "dgid_up", feature: "YSF" },
++	{ fn: 24, token: "dgid_down", feature: "YSF" },
++	{ fn: 25, token: "talkaround", feature: "TALKAROUND" },
++	{ fn: 26, token: "bcast_fm", feature: "BCAST_FM" },
++	{ fn: 27, token: "link", feature: "DMR_NETWORKS" },
++	{ fn: 28, token: "timeslot", feature: "DMR_NETWORKS" },
++];
++const FN = new Map(KEY_FNS.map((f) => [f.fn, f]));
++
++// The DM-32UV's keys: role, a home key or not, and what Default does there (press, then hold; the token of a function
++// or a phrase of its own). SK1's hold follows its press: a key whose press is changed from Monitor has no long press
++export const DM32_KEYS = [
++	{ token: "sk1", role: 0, home: false, press: "monitor", hold: "monitor_held" },
++	{ token: "sk2", role: 1, home: false, press: "ab", hold: "dual_watch" },
++	{ token: "p1", role: 2, home: true, press: "zone_down", hold: "zone_down" },
++	{ token: "p2", role: 3, home: true, press: "zone_up", hold: "zone_up" },
++];
++
++// Whether fn may go in a press (hold false) or long press slot of a key (home: one of the home keys)
++export function keyFnAllowed(fn, hold, home = false) {
++	const f = FN.get(fn);
++	if (!f) return false;
++	if (home && f.home === false) return false;
++	return hold ? f.hold !== false : f.press !== false;
++}
++
++const slotsOf = (b) => Array.from({ length: QUICK_SLOTS }, (_, i) => b[QUICK_KEYS + 2 * i] | (b[QUICK_KEYS + 2 * i + 1] << 8));
++
++// The function in a role's press or long press slot, as the firmware reads it: Default without a marker, or for a value
++// not allowed there
++function getFn(slots, role, hold, home) {
++	let v;
++	if ((slots[0] === KEY_MARKER || slots[0] === KEY_MARKER_V2) && role < ROLES) {
++		v = hold ? slots[1 + role] >> 8 : slots[1 + role] & 0xFF;
++		if (slots[0] === KEY_MARKER_V2) v = V2_FN.get(v) ?? v;
++	}
++	else if (slots[0] === KEY_MARKER_V1 && role < V1_ROLES) v = slots[1 + 2 * role + (hold ? 1 : 0)];
++	else return 0;
++	return keyFnAllowed(v, hold, home) ? v : 0;
++}
++
++// The DM-32 keys' assignment in an image: {sk1: {press, hold}, ...}
++export function decodeKeyAssign(b) {
++	const slots = slotsOf(b);
++	return Object.fromEntries(DM32_KEYS.map((k) => [k.token, { press: getFn(slots, k.role, false, k.home), hold: getFn(slots, k.role, true, k.home) }]));
++}
++
++// keyassign_set: a role's slot set, the slots converted to layout 3 first (another firmware's: cleared)
++function setFn(slots, role, hold, fn, home) {
++	if (slots[0] !== KEY_MARKER) {
++		const now = Array(QUICK_SLOTS).fill(0);
++		now[0] = KEY_MARKER;
++		const roles = slots[0] === KEY_MARKER_V2 ? ROLES : V1_ROLES;
++		for (let r = 0; r < roles; r++) now[1 + r] = getFn(slots, r, false, false) | (getFn(slots, r, true, false) << 8);
++		slots.splice(0, QUICK_SLOTS, ...now);
++	}
++	const v = keyFnAllowed(fn, hold, home) ? fn : 0;
++	slots[1 + role] = hold ? (slots[1 + role] & 0xFF) | (v << 8) : (slots[1 + role] & 0xFF00) | v;
++}
++
++// The assignment written into an image's bytes: only the slots of keys that changed, so an unedited image keeps its
++// bytes (another firmware's slots too)
++export function encodeKeyAssign(assign, b) {
++	if (!assign) return;
++	const was = decodeKeyAssign(b);
++	const slots = slotsOf(b);
++	let changed = false;
++	for (const k of DM32_KEYS) {
++		for (const hold of [false, true]) {
++			const want = assign[k.token]?.[hold ? "hold" : "press"] ?? 0;
++			if (want === was[k.token][hold ? "hold" : "press"]) continue;
++			setFn(slots, k.role, hold, want, k.home);
++			changed = true;
++		}
++	}
++	if (!changed) return;
++	slots.forEach((v, i) => {
++		b[QUICK_KEYS + 2 * i] = v & 0xFF;
++		b[QUICK_KEYS + 2 * i + 1] = v >> 8;
++	});
++}
++
++// What Default does on key k with the press it has: the token of a phrase (editor.keys_fn.default_<token>). SK1's
++// long press is Monitor while held only while its press is Default or Monitor; otherwise it does nothing
++export function defaultMeaning(k, hold, press) {
++	if (!hold) return k.press;
++	if (k.hold === "monitor_held" && press !== 0 && press !== 2) return "none";
++	return k.hold;
++}
+diff --git a/static/js/codeplug/records.js b/static/js/codeplug/records.js
+index 7095190..4c58291 100644
+--- a/static/js/codeplug/records.js
++++ b/static/js/codeplug/records.js
+@@ -9,7 +9,8 @@ import { EE, FL } from "./image.js?v=c16ffd9bbf";
+ import {
+ 	getFreq, putFreq, getBcdId, putBcdId, getTone, putTone, getName, putName, getCoord, coordBytes, u16, put16,
+ } from "./fields.js?v=c16ffd9bbf";
+-import { decodeArea, getKey, getValue, getRecord, KEYS, RECORD_KEYS } from "./kv.js";
++import { decodeKeyAssign, encodeKeyAssign } from "./quickkeys.js";
++import { decodeArea, getKey, getValue, getRecord, KEYS, RECORD_KEYS, FIELD_RECORDS, RAW_KEYS, getFieldRecord } from "./kv.js";
+ import { BOOT_IMAGE_KEY, bootImageValid, decodeBootColor } from "./bootimage.js?v=e2482525d8";
+ 
+ export const LIMITS = {
+@@ -393,8 +394,11 @@ export function decodeGeneral(b) {
+ 		bootLine2: getName(b, BOOT_TEXT + 16, 16),
+ 		...(bootImageValid(bootImage) ? { bootImage } : {}),
+ 		...(bootColor ? { bootColor } : {}),
++		keyAssign: decodeKeyAssign(b),
+ 		...Object.fromEntries(KEYS.map((row) => [row.name, getKey(kv, row)])),
+ 		...Object.fromEntries(RECORD_KEYS.map((row) => [row.name, getRecord(kv, row)])),
++		...Object.fromEntries(FIELD_RECORDS.map((row) => [row.name, getFieldRecord(kv, row)])),
++		...Object.fromEntries(RAW_KEYS.map((row) => [row.name, getValue(kv, row.key)?.slice() ?? null])),
+ 	};
+ }
+ 
+@@ -410,4 +414,5 @@ export function encodeGeneral(s, b) {
+ 	if (was.privateHang !== s.privateHang) g[0x19] = s.privateHang & 0xFF;
+ 	if (was.bootLine1 !== s.bootLine1) putName(b, BOOT_TEXT, 16, s.bootLine1);
+ 	if (was.bootLine2 !== s.bootLine2) putName(b, BOOT_TEXT + 16, 16, s.bootLine2);
++	encodeKeyAssign(s.keyAssign, b);
+ }
+diff --git a/static/js/editor/app.js b/static/js/editor/app.js
+index 08c2a3c..6b1b08c 100644
+--- a/static/js/editor/app.js
++++ b/static/js/editor/app.js
+@@ -16,19 +16,20 @@ import { LIMITS, decodeGeneral } from "../codeplug/records.js?v=4a6f63fa1c";
+ import { BOOT_IMAGE_EDGE, packBootImage, BOOT_COLOR_EDGE, packBootColor, bootColorForWrite } from "../codeplug/bootimage.js?v=e2482525d8";
+ import { CpsSerial, TransportError, estimate, keepIdentity, IDENTITY, iddbRanges } from "../codeplug/transport.js?v=c646c8ea83";
+ import { FastError } from "../codeplug/fastlink.js?v=d7aaac3b33";
+-import { KEYS, RECORD_KEYS, SIG_STEPS, SIG_HZ_MAX, SIG_HZ_UNIT, SIG_MS_MAX, recordValid, sameRecord } from "../codeplug/kv.js?v=ad0b2d983d";
++import { RECORD_KEYS, SIG_STEPS, SIG_HZ_MAX, SIG_HZ_UNIT, SIG_MS_MAX, recordValid, sameRecord } from "../codeplug/kv.js?v=ad0b2d983d";
+ import { convert as convertDb, readHeader as dbHeader } from "../codeplug/iddb.js?v=c16ffd9bbf";
+ import { convertIddb, iddbEnd } from "../codeplug/sources/output.js?v=57be309ad3";
+ import { FakeCpsRadio } from "../codeplug/fakecps.js?v=f2317c7c75";
+ import { Grid } from "./grid.js?v=d3b7e6377e";
+ import { holdChannels, canPasteChannels, planChannelPaste } from "./channelclipboard.js?v=d515e574f9";
+ import { History } from "./undo.js?v=c16ffd9bbf";
+-import { bulkColumns, columns, channelForm, formDialog, membersDialog, refLabel, parseAreaKey } from "./views.js?v=023abcf07e";
++import { bulkColumns, columns, channelForm, formDialog, membersDialog, refLabel } from "./views.js?v=023abcf07e";
+ import { systemsTab, systemsShown, modeSettingsPart, keyringPart } from "./modesview.js?v=121b47d6ea";
+ import { networkForm, blankNetwork, importDefinitions, importDmrGateway } from "./networksview.js";
+ import { NET_MAX } from "../codeplug/networks.js";
+ import { drawBootPreview, BOOT_PREVIEW_WIDTH, BOOT_PREVIEW_HEIGHT } from "./bootpreview.js?v=e2482525d8";
+-import { syncModes, withoutSecrets } from "../codeplug/channelmodes.js?v=dfce712279";
++import { syncModes, withoutSecrets, countPrivate, withoutPrivate } from "../codeplug/channelmodes.js?v=dfce712279";
++import { settingsArea, tabOfField, buildFeatures } from "./settingsview.js";
+ import { openFile, saveBytes, secretFreeBytes, settingsForWrite, isRestrictedSnapshot, writeBaseline, tftpBytes, datedName, FileError, imageFrom, saveDraft, loadDraft, clearDraft } from "./files.js?v=4cdafb8752";
+ import { extensions } from "./extensions.js?v=c16ffd9bbf";
+ import "./parts.js?v=5ee27a7c00";
+@@ -38,7 +39,7 @@ import { updateFor } from "../flasher/version.js?v=c16ffd9bbf";
+ 
+ // Keep common adapters for reconnect, and let the user select any vendor on first connection.
+ const CABLES = [0x0403, 0x1A86, 0x10C4, 0x067B].map((usbVendorId) => ({ usbVendorId }));
+-const TABS = ["radio", "channels", "zones", "contacts", "rxLists", "dtmfContacts", "aprs", "systems", "networks", "iddb", "problems"];
++const TABS = ["settings", "channels", "zones", "contacts", "rxLists", "dtmfContacts", "aprs", "systems", "networks", "iddb", "problems"];
+ const TABLE_MAX = { channels: LIMITS.channels, zones: LIMITS.zones, contacts: LIMITS.contacts, rxLists: LIMITS.rxLists, dtmfContacts: LIMITS.dtmfContacts, aprs: LIMITS.aprs, networks: NET_MAX };
+ 
+ const S = {
+@@ -46,7 +47,8 @@ const S = {
+ 	history: new History(),
+ 	fileName: "codeplug",
+ 	dirty: false,
+-	tab: location.hash === "#startup-image" ? "radio" : "channels",
++	tab: location.hash === "#startup-image" ? "settings" : "channels",
++	setTab: "identity",	// the Settings area's sub-tab
+ 	grid: null,
+ 	channelClipboard: null,
+ 	radios: [],
+@@ -147,7 +149,7 @@ function refresh() {
+ 	// the Systems tab only where a mode that has systems is offered, or the codeplug has systems
+ 	tabs.replaceChildren(...TABS.filter((k) => k !== "systems" || systemsShown(S.model, features())).map((k) => {
+ 		const b = h("button", { type: "button", role: "tab", "aria-selected": String(S.tab === k), class: k === "problems" && errors ? "has-errors" : "",
+-			onclick: () => show(k) }, t(`editor.tab.${k}`), k in counts && k !== "radio" ? h("span", { class: "ed-count" }, String(counts[k])) : null);
++			onclick: () => show(k) }, t(`editor.tab.${k}`), k in counts && k !== "settings" ? h("span", { class: "ed-count" }, String(counts[k])) : null);
+ 		return b;
+ 	}));
+ 	const conn = S.conn ? t("editor.status.connected", { radio: S.conn.radio.name }) : "";
+@@ -193,7 +195,7 @@ function renderToolbar(errors) {
+ 
+ function renderView(p) {
+ 	const tab = S.tab;
+-	if (tab === "radio") return view.replaceChildren(radioTab());
++	if (tab === "settings") return view.replaceChildren(settingsTab());
+ 	if (tab === "iddb") return view.replaceChildren(extensions.iddbTab(api()));
+ 	if (tab === "systems") return view.replaceChildren(systemsTab(api(), features()));
+ 	if (tab === "problems") return view.replaceChildren(problemsTab(p));
+@@ -496,7 +498,7 @@ function bootImageField(g) {
+ 		h("span", { class: "small muted" }, t("editor.general.boot_image_help")), err);
+ }
+ 
+-function radioTab() {
++function settingsTab() {
+ 	const g = S.model.general;
+ 	const field = (key, label, max, help, parse) => {
+ 		const input = h("input", { type: "text", value: g[key] ?? "", maxlength: max, id: "g-" + key, spellcheck: "false" });
+@@ -517,72 +519,52 @@ function radioTab() {
+ 		const n = Number(v.trim() || 0);
+ 		return Number.isInteger(n) && n >= lo && n <= hi ? { value: n } : { error: t("editor.err.range", { min: lo, max: hi }) };
+ 	};
+-	// a number kept as a key of the settings area (kv.js KEYS): the row gives its range, empty is an absent key
+-	const areaKey = (name) => (v) => parseAreaKey(KEYS.find((row) => row.name === name), v, t);
+-	// a bool kept as a key of the settings area: Not set (an absent key, the radio keeps its own), On or Off
+-	const onOff = (key, label) => {
+-		const sel = h("select", { id: "g-" + key },
+-			h("option", { value: "" }, t("editor.general.not_set")),
+-			h("option", { value: "1" }, t("editor.general.on")),
+-			h("option", { value: "0" }, t("editor.general.off")));
+-		sel.value = g[key] == null ? "" : g[key] ? "1" : "0";
+-		sel.addEventListener("change", () => change(t("editor.undo.edit"),
+-			() => (S.model.general = { ...S.model.general, [key]: sel.value === "" ? null : sel.value === "1" })));
+-		return h("div", { class: "form-row" }, h("label", { for: "g-" + key }, label), sel,
+-			h("span", { class: "small muted" }, t("editor.general.tone_help")));
+-	};
+-	// one section: a heading and its fields in a grid
+-	const section = (title, ...children) => h("div", {},
+-		h("h3", {}, title), h("div", { class: "form-grid" }, ...children));
+ 	// the boot screen as the radio shows it, drawn from the model on every render: refresh() rebuilds the tab
+ 	// after each change, so an edited boot line shows in the preview at once
+-	const preview = h("canvas", { width: BOOT_PREVIEW_WIDTH, height: BOOT_PREVIEW_HEIGHT,
+-		style: "display: block; width: 100%; max-width: 220px; height: auto;",
+-		role: "img", "aria-label": t("editor.general.boot_preview") }, t("editor.general.boot_preview"));
+-	const pctx = preview.getContext("2d");
+-	if (pctx) {
+-		drawBootPreview(pctx, { line1: g.bootLine1 ?? "", line2: g.bootLine2 ?? "",
+-			model: S.conn?.radio?.name ?? "DM-32UV", version: S.conn?.probe?.git ?? "",
+-			photoLabel: t("editor.general.boot_preview_photo"), bootImage: g.bootImage, bootColor: g.bootColor });
+-	}
+-	const modeRows = modeSettingsPart(api(), features());
+-	const keyRows = keyringPart(api(), features());
+-	const parts = [
+-		h("div", { class: "ed-radio-form" },
+-			section(t("editor.general.section_identity"),
+-				field("dmrId", t("editor.general.dmr_id"), 8, t("editor.general.dmr_id_help"), num(0, 0xFFFFFF)),
+-				field("radioName", t("editor.general.radio_name"), LIMITS.radioName, t("editor.general.radio_name_help"), text(LIMITS.radioName))),
+-			section(t("editor.general.section_boot"),
+-				field("bootLine1", t("editor.general.boot1"), LIMITS.bootText, null, text(LIMITS.bootText)),
+-				field("bootLine2", t("editor.general.boot2"), LIMITS.bootText, null, text(LIMITS.bootText)),
+-				bootImageField(g),
+-				h("div", { class: "form-note" },
+-					h("p", { class: "small muted" }, t("editor.general.boot_preview")),
+-					preview,
+-					g.bootImage ? null : h("p", { class: "small muted" }, t("editor.general.boot_preview_note")))),
+-			section(t("editor.general.section_times"),
+-				field("groupHang", t("editor.general.group_hang"), 3, t("editor.general.hang_help"), num(0, 255)),
+-				field("privateHang", t("editor.general.private_hang"), 3, t("editor.general.hang_help"), num(0, 255))),
+-			h("p", { class: "small muted" }, t("editor.general.on_radio_display_help")),
+-			section(t("editor.general.section_audio"),
+-				onOff("callEndTone", t("editor.general.call_end_tone")),
+-				onOff("totWarnTone", t("editor.general.tot_warn_tone")),
+-				onOff("batteryTone", t("editor.general.battery_tone")),
+-				onOff("txDenyTone", t("editor.general.tx_deny_tone"))),
+-			signalingTones(g),
+-			section(t("editor.general.section_network"),
+-				field("arsServer", t("editor.general.ars_server"), 8, t("editor.general.ars_server_help"), areaKey("arsServer")),
+-				field("ipGateway", t("editor.general.ip_gateway"), 8, t("editor.general.ip_gateway_help"), areaKey("ipGateway"))),
+-			...(modeRows.length ? [section(t("editor.general.section_modes"), ...modeRows)] : []),
+-			...(keyRows.length ? [h("div", {}, ...keyRows)] : [])),
+-	];
+-	if (S.conn) {
++	const bootParts = () => {
++		const preview = h("canvas", { width: BOOT_PREVIEW_WIDTH, height: BOOT_PREVIEW_HEIGHT,
++			style: "display: block; width: 100%; max-width: 220px; height: auto;",
++			role: "img", "aria-label": t("editor.general.boot_preview") }, t("editor.general.boot_preview"));
++		const pctx = preview.getContext("2d");
++		if (pctx) {
++			drawBootPreview(pctx, { line1: g.bootLine1 ?? "", line2: g.bootLine2 ?? "",
++				model: S.conn?.radio?.name ?? "DM-32UV", version: S.conn?.probe?.git ?? "",
++				photoLabel: t("editor.general.boot_preview_photo"), bootImage: g.bootImage, bootColor: g.bootColor });
++		}
++		return [
++			field("bootLine1", t("editor.general.boot1"), LIMITS.bootText, null, text(LIMITS.bootText)),
++			field("bootLine2", t("editor.general.boot2"), LIMITS.bootText, null, text(LIMITS.bootText)),
++			bootImageField(g),
++			h("div", { class: "form-note" },
++				h("p", { class: "small muted" }, t("editor.general.boot_preview")),
++				preview,
++				g.bootImage ? null : h("p", { class: "small muted" }, t("editor.general.boot_preview_note"))),
++		];
++	};
++	const connected = () => {
++		if (!S.conn) return null;
+ 		const p = S.conn.probe;
+-		parts.push(h("h3", {}, t("editor.connected_radio")), h("dl", { class: "specs" },
++		return h("dl", { class: "specs" },
+ 			h("dt", {}, t("editor.radio_model")), h("dd", {}, S.conn.radio.name),
+-			h("dt", {}, t("editor.firmware")), h("dd", {}, p?.git || "?")));
+-	}
+-	return h("div", {}, ...parts);
++			h("dt", {}, t("editor.firmware")), h("dd", {}, p?.git || "?"));
++	};
++	return settingsArea({
++		api: api(), t, h, model: S.model, build: buildFeatures(S.conn?.probe ?? null),
++		tab: S.setTab, setTab: (id) => {
++			S.setTab = id;
++			refresh();
++		},
++		parts: {
++			dmrId: () => field("dmrId", t("editor.general.dmr_id"), 8, t("editor.general.dmr_id_help"), num(0, 0xFFFFFF)),
++			radioName: () => field("radioName", t("editor.general.radio_name"), LIMITS.radioName, t("editor.general.radio_name_help"), text(LIMITS.radioName)),
++			boot: bootParts,
++			// the per-mode IDs and call signs; the D-STAR message is a Location setting
++			modeIds: () => modeSettingsPart(api(), features(), (key) => key !== "dstar"),
++			signaling: () => signalingTones(g),
++			keyring: () => keyringPart(api(), features()),
++			connected,
++		},
++	});
+ }
+ 
+ // --- Signaling tone roll and preview ---
+@@ -646,7 +628,7 @@ function signalingTones(general) {
+ 				h("span", { class: tone.hz[i] === 0 ? "sig-pause" : "", style:
+ 					`width:${ms / SIG_MS_MAX * 100}%;height:${Math.max(8, tone.hz[i] / SIG_HZ_MAX * 100)}%` })));
+ 		}
+-		summary.textContent = t(current == null ? "editor.general.not_set" : "editor.sig.saved");
++		summary.textContent = t(current == null ? "editor.set.radios" : "editor.sig.saved");
+ 		update();
+ 		return h("details", { class: "sig-card", open: current != null },
+ 			h("summary", {}, h("strong", {}, title), summary),
+@@ -703,11 +685,14 @@ async function playSignalingTone(tone, row) {
+ function problemsTab(p) {
+ 	if (!p.length) return notice(t("editor.problems.none"), "ok");
+ 	const rows = p.map((x) => {
+-		const what = x.item ? (x.item.number ? `${t(`editor.tab.${x.table}`)} ${x.item.number} · ${x.item.name}` : `${t(`editor.tab.${x.table}`)} · ${x.item.name}`) : t(`editor.tab.${x.table === "general" ? "radio" : x.table}`);
++		const what = x.item ? (x.item.number ? `${t(`editor.tab.${x.table}`)} ${x.item.number} · ${x.item.name}` : `${t(`editor.tab.${x.table}`)} · ${x.item.name}`) : x.table === "general" ? `${t("editor.tab.settings")} · ${t(`editor.set.tab.${tabOfField(x.field)}`)}` : t(`editor.tab.${x.table}`);
+ 		const go = x.item ? button(t("editor.problems.show"), () => {
+ 			show(x.table);
+ 			S.grid?.g.focusRow(x.item);
+-		}, { quiet: true }) : button(t("editor.problems.show"), () => show(x.table === "general" ? "radio" : x.table), { quiet: true });
++		}, { quiet: true }) : button(t("editor.problems.show"), () => {
++			if (x.table === "general") S.setTab = tabOfField(x.field);
++			show(x.table === "general" ? "settings" : x.table);
++		}, { quiet: true });
+ 		const actions = [go];
+ 		if (x.table === "channels" && x.code === "duplicate") {
+ 			const label = t("editor.problems.unique");
+@@ -830,7 +815,15 @@ function saveFile(kind) {
+ 	if (errors.length) return say(t("editor.err.fix_first", { n: errors.length }), "bad");
+ 	const img = encode(S.model);
+ 	withoutSecrets(img.bytes);
+-	saveImage(kind, img);
++	// the fixed position is where the owner lives: offered to be left out of the file
++	if (!countPrivate(img.bytes)) return saveImage(kind, img);
++	const leave = h("input", { type: "checkbox", id: "save-private", checked: true });
++	dialog(t("editor.private.title"), [h("p", {}, t("editor.private.text")),
++		h("label", { for: leave.id }, leave, " ", t("editor.private.leave_out"))], t("editor.save"), (close) => {
++		close();
++		if (leave.checked) withoutPrivate(img.bytes);
++		saveImage(kind, img);
++	});
+ }
+ 
+ function saveImage(kind, img) {
+diff --git a/static/js/editor/modesview.js b/static/js/editor/modesview.js
+index db41093..c198754 100644
+--- a/static/js/editor/modesview.js
++++ b/static/js/editor/modesview.js
+@@ -253,12 +253,13 @@ function cell(h, t, col, r) {
+ 
+ // --- Radio tab: each offered kind's radio-wide record ---
+ 
+-export function modeSettingsPart(api, features) {
++// pick: which kinds' records (a kind row's settings key: "p25", "dstar" ...); all without
++export function modeSettingsPart(api, features, pick = null) {
+ 	const { model: m, t, h } = api;
+ 	const out = [];
+ 	for (const k of offeredKinds(m, features)) {
+ 		const st = k.module.settings;
+-		if (!st) continue;
++		if (!st || (pick && !pick(st.key))) continue;
+ 		const now = m.modeSettings?.[k.id] ?? st.decode(null);
+ 		const rows = st.fields.map((spec) => {
+ 			const id = `ms-${k.id}-${spec.key}`;
+diff --git a/static/js/editor/settingsview.js b/static/js/editor/settingsview.js
+new file mode 100644
+index 0000000..ee2859b
+--- /dev/null
++++ b/static/js/editor/settingsview.js
+@@ -0,0 +1,493 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The Settings area of the Codeplug Editor: every radio-wide setting the codeplug carries, in sub-tabs that follow the
++// radio's own groups (DM32-nxdn-p25 docs/settings-inventory.md 5). A setting kept as a key of the codeplug settings
++// area (kv.js) has three states and one control pattern: a "Radio's setting" box (the key absent: the radio keeps its
++// own value) and, with the box cleared, the value this codeplug sets. Fields of the codeplug's own records (DMR ID,
++// boot text, hang times, side keys) have no such box: the codeplug always holds them.
++
++import { KEYS, FIELD_RECORDS, RAW_KEYS, keyValid } from "../codeplug/kv.js?v=0b03c0496e";
++import { DM32_KEYS, KEY_FNS, keyFnAllowed, defaultMeaning } from "../codeplug/quickkeys.js";
++import { dstarMessageOk, DSTAR_MESSAGE_CHARS } from "../codeplug/mode_dstar.js";
++import { parseAreaKey } from "./views.js?v=023abcf07e";
++
++// The sub-tabs in order, each a list of sections: a heading and its rows. A row is a setting's name (a KEYS,
++// FIELD_RECORDS or RAW_KEYS row) or "@part", a part the page draws (app.js settingsTab)
++export const SETTINGS_TABS = [
++	{ id: "identity", sections: [["radio", "@dmrId", "@radioName"], ["boot", "@boot"], ["modes", "@modeIds"]] },
++	{ id: "sound", sections: [
++		["beeps", "keyBeep", "beepLevel", "talkPermit", "scanStopTone", "emergencyTone", "messageTone"],
++		["events", "callEndTone", "totWarnTone", "batteryTone", "txDenyTone"],
++		["fm", "fmRoger", "fmMdcId"],
++		["digital", "dmrReleaseBeep", "digitalRxLevel", "digitalBass", "digitalTreble"],
++		["signaling", "@signaling"]] },
++	{ id: "display", sections: [
++		["screen", "brightness", "backlight", "theme", "highlight", "homeTextColor", "statusBar", "largeText", "hintRow"],
++		["home", "visualStyle", "largeChannelName", "zoneNameHome", "tgNameFirst", "hideSecondPane", "scanNumber"],
++		["general", "statusLeds", "units", "language"]] },
++	{ id: "talk", sections: [
++		["transmit", "txTimeout", "totWarning", "busyLockout", "txInhibit"],
++		["calls", "replyWindow", "@hangTimes", "hearAllDefault", "showTalkerAlias"],
++		["receive", "defaultSquelch"],
++		["mic", "micGain", "micAgc", "micNoiseReduction", "dstarTxTone"],
++		["vox", "vox", "voxLevel", "voxDelay"],
++		["dual", "dualTalkBack", "dualDelay"]] },
++	{ id: "vfo", sections: [["vfo", "vfoStep", "broadcastStep"]] },
++	{ id: "scan", sections: [
++		["zone_scan", "zoneDwell", "resumeAfterCall", "scanResume", "scanHold"],
++		["vfo_scan", "scanLimits", "vfoScanDwell"],
++		["priority", "scanPriority"]] },
++	{ id: "buttons", sections: [["timing", "longPress", "keyRepeat", "upDownHome"], ["assign", "@keyAssign"], ["lock", "autoLock", "pttLocked"]] },
++	{ id: "privacy", sections: [["privacy", "defaultPrivacy"], ["keyring", "@keyring"]] },
++	{ id: "location", sections: [
++		["position", "gps", "positionFormat", "positionSource", "fixedPosition", "positionInCalls", "answerLocation", "@dstarMessage"],
++		["aprs", "aprsBeacons", "aprsFrequency", "aprsPower", "aprsInterval", "aprsSmartBeaconing", "aprsSendVia", "aprsKiss", "aprsMore"]] },
++	{ id: "data", sections: [["services", "answerRadioCheck", "answerCallAlert", "messageFormat"], ["servers", "arsServer", "ipGateway"]] },
++	{ id: "power", sections: [["power", "batterySaver", "batterySaverIdle", "autoPowerOff", "lowBatteryWarning", "batteryOff"]] },
++	{ id: "roaming", sections: [
++		["roaming", "roamSurvey", "roamBeaconInterval", "roamBeaconLength", "roamProbe", "roamRssi", "roamHysteresis", "roamCheck", "rptBeacon"],
++		["roam_zones", "roamZones"],
++		["sfr", "sfrReceive", "sfrCwId"]] },
++	{ id: "advanced", sections: [["advanced", "crashReport", "rxPastBands"], ["connected", "@connected"]] },
++];
++
++// The sub-tab a setting (or a problem's field) is on
++const FIELD_TAB = new Map();
++for (const tab of SETTINGS_TABS) for (const [, ...rows] of tab.sections) for (const r of rows) FIELD_TAB.set(r.replace(/^@/, ""), tab.id);
++for (const [f, tab] of [["groupHang", "talk"], ["privateHang", "talk"], ["bootImage", "identity"], ["bootLine1", "identity"],
++	["bootLine2", "identity"], ["sigBegin", "sound"], ["sigEnd", "sound"], ["sigIdle", "sound"], ["key", "privacy"], ["id", "privacy"],
++	["message", "location"], ["unitId", "identity"], ["src", "identity"], ["down", "identity"], ["up", "identity"]]) FIELD_TAB.set(f, tab);
++export const tabOfField = (field) => FIELD_TAB.get(field) ?? "identity";
++
++// Rows whose final layout the firmware settles later (settings-keys.json "the agent ..."): shown generically, as a
++// plain number or the stored bytes in hex, with a note. Fill in a row's layout here (and its kv.js row) when the
++// firmware's spec gives it
++export const PROVISIONAL = {
++	roamZones: "zones",		// bit z of the bitmask: zone slot z
++};
++
++// The VERSION feature (build_info.c) a setting needs: hidden when a connected radio's build lacks it, unless the
++// codeplug sets it
++export const SETTING_FEATURE = {
++	scanStopTone: "SCAN", dmrReleaseBeep: "DMR", micAgc: "DMR", micNoiseReduction: "DMR", hearAllDefault: "DMR",
++	showTalkerAlias: "DMR_TALKER_ALIAS", vox: "VOX", voxLevel: "VOX", voxDelay: "VOX", dstarTxTone: "DSTAR", units: "UNITS",
++	vfoStep: "VFO", broadcastStep: "BCAST_FM", zoneDwell: "SCAN", resumeAfterCall: "SCAN", scanResume: "SCAN", scanHold: "SCAN",
++	scanLimits: "SCAN", vfoScanDwell: "SCAN", scanPriority: "SCAN", defaultPrivacy: "DMR_PRIVACY", gps: "GPS", positionFormat: "GPS",
++	answerLocation: "DMR_LRRP", aprsBeacons: "APRS", aprsFrequency: "APRS", aprsPower: "APRS", aprsInterval: "APRS",
++	aprsSmartBeaconing: "APRS", aprsSendVia: "APRS", aprsKiss: "APRS", aprsMore: "APRS", messageFormat: "DMR_SMS",
++	arsServer: "DMR_ARS", ipGateway: "DMR_IP_GATEWAY", batterySaver: "BATTERY_SAVE", batterySaverIdle: "BATTERY_SAVE",
++	roamSurvey: "DMR_ROAMING", roamBeaconInterval: "DMR_ROAMING", roamBeaconLength: "DMR_ROAMING", roamProbe: "DMR_ROAMING",
++	roamRssi: "DMR_ROAMING", roamHysteresis: "DMR_ROAMING", roamCheck: "DMR_ROAMING", rptBeacon: "DMR_ROAMING",
++	roamZones: "DMR_ROAMING", sfrReceive: "SFR", sfrCwId: "SFR", crashReport: "CRASH_LOG", dstarMessage: "DSTAR",
++};
++// The language choices' packs (Display > Language): one the build's off= names is marked
++const LANG_PACK = { 1: "LANG_ES", 2: "LANG_IT", 3: "LANG_FR", 4: "LANG_ZH" };
++
++// What the editor can tell about the connected radio's build: null without a radio, or with a list too old to say
++// (every current build ends its list with HOSTLINK)
++export function buildFeatures(probe) {
++	if (!probe) return null;
++	const have = String(probe.features ?? "").split(",").filter(Boolean);
++	if (!have.includes("HOSTLINK")) return null;
++	return { have: new Set(have), off: new Set(String(probe.version?.off ?? "").split(",").filter(Boolean)) };
++}
++
++// The roamZones value's length when the editor starts one (settings_t roam_zones: 80 zones)
++export const ROAM_BYTES = 10;
++
++const ROWS = new Map([...KEYS.map((r) => [r.name, { kind: "key", row: r }]), ...FIELD_RECORDS.map((r) => [r.name, { kind: "record", row: r }]),
++	...RAW_KEYS.map((r) => [r.name, { kind: "raw", row: r }])]);
++// The four first keys keep the labels they had on the Radio tab
++const OLD_LABELS = {
++	arsServer: ["editor.general.ars_server", "editor.general.ars_server_help"],
++	ipGateway: ["editor.general.ip_gateway", "editor.general.ip_gateway_help"],
++	callEndTone: ["editor.general.call_end_tone"], totWarnTone: ["editor.general.tot_warn_tone"],
++	batteryTone: ["editor.general.battery_tone"], txDenyTone: ["editor.general.tx_deny_tone"],
++};
++// A setting's label, and its help (null without)
++function labels(t, name) {
++	const [label, help] = OLD_LABELS[name] ?? [`editor.set.${name}`, `editor.set.${name}.help`];
++	const helpText = help ? t(help) : null;
++	return [t(label), helpText && helpText !== help ? helpText : null];
++}
++// Controls whose choices the editor words differently from the row's values
++const VIEW_VALUES = {
++	replyWindow: [255, ...Array.from({ length: 31 }, (_, i) => i)],
++	batterySaver: [0, 1, 2, 3],
++	aprsPower: Array.from({ length: 16 }, (_, i) => i),
++};
++// A choice's words: the row's own option, else one the view makes
++function optionText(t, name, v) {
++	if (name === "replyWindow") return v === 255 ? t("editor.set.replyWindow.o255") : t("editor.set.seconds", { n: v });
++	if (name === "batterySaver") return v ? t("editor.set.level", { n: v }) : t("editor.general.off");
++	if (name === "aprsPower") return v ? t("editor.set.level", { n: v }) : t("editor.set.aprsPower.o0");
++	if (name === "roamBeaconInterval") return v ? t("editor.set.seconds", { n: v }) : t("editor.none");
++	const k = `editor.set.${name}.o${v}`, s = t(k);
++	return s === k ? t("editor.set.value_n", { n: v }) : s;
++}
++
++// --- The parts of a row ---
++
++let uid = 0;
++
++// A three-state row: the "Radio's setting" box, the control, help and the row's error. ctrl: {el, id, read() ->
++// {value} | {error}, enable(on)}. g holds the current value (null: absent)
++function stateRow(ctx, name, ctrl, value, { note = null } = {}) {
++	const { api, t, h } = ctx;
++	const [label, help] = labels(t, name);
++	const absent = value == null;
++	const err = h("span", { class: "small ed-err", "aria-live": "polite" });
++	const box = h("input", { type: "checkbox", id: `${ctrl.id}-radio`, checked: absent });
++	const row = h("div", { class: `form-row set-row${absent ? " set-radio" : ""}`, "data-setting": name });
++	const put = (v) => api.change(t("editor.undo.edit"), () => (api.model.general = { ...api.model.general, [name]: v }));
++	const commit = () => {
++		const r = ctrl.read();
++		err.textContent = r.error ?? "";
++		if (r.error) return;
++		put(r.value);
++	};
++	box.addEventListener("change", () => {
++		if (box.checked) return put(null);
++		ctrl.enable(true);
++		row.classList.remove("set-radio");
++		commit();
++	});
++	ctrl.onCommit(commit);
++	ctrl.enable(!absent);
++	row.append(...[h("label", { for: ctrl.id }, label),
++		h("div", { class: "set-line" },
++			h("label", { class: "set-src", for: box.id }, box, " ", t("editor.set.radios")),
++			ctrl.el),
++		help ? h("span", { class: "small muted" }, help) : null,
++		note ? h("span", { class: "small muted set-note" }, note) : null,
++		err].filter(Boolean));
++	return row;
++}
++
++// A control made of inputs: enable/disable them all; commit on change of any
++function control(id, el, inputs, read) {
++	return {
++		id, el, read,
++		enable: (on) => inputs.forEach((x) => (x.disabled = !on)),
++		onCommit: (fn) => inputs.forEach((x) => x.addEventListener("change", fn)),
++	};
++}
++
++function selectOf(h, id, choices, value) {
++	const sel = h("select", { id }, ...choices.map(([v, text]) => h("option", { value: String(v) }, text)));
++	sel.value = String(value);
++	return sel;
++}
++
++// A scalar key's control, holding value (or a starting value when the key is absent)
++function keyControl(ctx, name, row, value) {
++	const { t, h } = ctx;
++	const id = `set-${name}-${++uid}`;
++	const start = value ?? (row.type === "bool" ? false : row.values ? row.values[0] : VIEW_VALUES[name]?.[0] ?? Math.max(row.min, Math.min(row.max, 0)));
++	if (row.type === "bool") {
++		const sel = selectOf(h, id, [[1, t("editor.general.on")], [0, t("editor.general.off")]], start ? 1 : 0);
++		return control(id, sel, [sel], () => ({ value: sel.value === "1" }));
++	}
++	if (row.type === "id") {
++		const input = h("input", { type: "text", id, value: String(start), inputmode: "numeric", size: 9, spellcheck: "false" });
++		return control(id, input, [input], () => {
++			const r = parseAreaKey(row, input.value, t);
++			return r.value === null ? { error: t("editor.err.range", { min: row.min, max: row.max }) } : r;
++		});
++	}
++	const values = row.values ?? VIEW_VALUES[name];
++	if (values && PROVISIONAL[name] !== "number") {
++		const choices = values.map((v) => [v, optionText(t, name, v)]);
++		if (!values.includes(start)) choices.push([start, t("editor.set.value_n", { n: start })]);
++		if (name === "language") {
++			const off = ctx.build?.off;
++			for (const c of choices) if (off?.has(LANG_PACK[c[0]])) c[1] = t("editor.set.lang_missing", { name: c[1] });
++		}
++		const sel = selectOf(h, id, choices, start);
++		return control(id, sel, [sel], () => ({ value: Number(sel.value) }));
++	}
++	const step = row.step ?? 1;
++	const check = (n) => Number.isInteger(n) && keyValid(row, n) && (n - row.min) % step === 0 ? { value: n }
++		: { error: step > 1 ? t("editor.set.err_step", { min: row.min, max: row.max, step }) : t("editor.err.range", { min: row.min, max: row.max }) };
++	if ((row.max - row.min) / step <= 30) {
++		// a slider and the number it stands at
++		const range = h("input", { type: "range", id, min: row.min, max: row.max, step, value: String(start) });
++		const out = h("output", { for: id, class: "set-out" }, String(start));
++		range.addEventListener("input", () => (out.textContent = range.value));
++		return control(id, h("span", { class: "set-range" }, range, out), [range], () => check(Number(range.value)));
++	}
++	const input = h("input", { type: "number", id, min: row.min, max: row.max, step, value: String(start), inputmode: "numeric" });
++	return control(id, input, [input], () => check(Number(input.value)));
++}
++
++const hex = (b) => [...b].map((x) => x.toString(16).padStart(2, "0").toUpperCase()).join(" ");
++
++// A field record's control
++function recordControl(ctx, name, row, value) {
++	const { t, h, api } = ctx;
++	const id = `set-${name}-${++uid}`;
++	const v = value ?? Object.fromEntries(row.fields.map((f) => [f.name, 0]));
++	const sub = (key) => t(`editor.set.${name}.${key}`);
++	const wrap = (...parts) => h("span", { class: "set-fields" }, ...parts);
++	const lab = (forId, text) => h("label", { for: forId, class: "small" }, text);
++	const range = (f) => t("editor.err.range", { min: row.fields.find((x) => x.name === f).min, max: row.fields.find((x) => x.name === f).max });
++	const whole = (r) => (r.error ? r : row.check && !row.check(r.value) ? { error: t(`editor.set.${name}.err`) } : r);
++	switch (name) {
++	case "fmMdcId": {
++		const when = selectOf(h, id, [0, 1, 2, 3].map((n) => [n, sub(`when.o${n}`)]), v.when);
++		const unit = h("input", { type: "text", id: `${id}-id`, value: v.id.toString(16).toUpperCase().padStart(4, "0"), size: 5, maxlength: 4, spellcheck: "false" });
++		return control(id, wrap(when, lab(unit.id, sub("id")), unit), [when, unit], () => {
++			const n = /^[0-9a-f]{1,4}$/i.test(unit.value.trim()) ? parseInt(unit.value.trim(), 16) : NaN;
++			return Number.isInteger(n) ? { value: { when: Number(when.value), id: n } } : { error: t("editor.set.fmMdcId.err") };
++		});
++	}
++	case "defaultPrivacy": {
++		const type = selectOf(h, id, [0, 1, 2].map((n) => [n, sub(`type.o${n}`)]), v.type);
++		const key = h("input", { type: "password", id: `${id}-key`, value: String(v.key), size: 7, inputmode: "numeric", autocomplete: "off", spellcheck: "false" });
++		return control(id, wrap(type, lab(key.id, sub("key")), key), [type, key], () => {
++			const n = Number(key.value.trim());
++			if (!Number.isInteger(n) || n < 0 || n > 0xFFFF) return { error: range("key") };
++			return whole({ value: { type: Number(type.value), key: n } });
++		});
++	}
++	case "fixedPosition": {
++		const deg = (n) => (n / 1e7).toFixed(7).replace(/\.?0+$/, "");
++		const lat = h("input", { type: "text", id, value: deg(v.lat), size: 11, inputmode: "decimal", spellcheck: "false", autocomplete: "off" });
++		const lon = h("input", { type: "text", id: `${id}-lon`, value: deg(v.lon), size: 12, inputmode: "decimal", spellcheck: "false", autocomplete: "off" });
++		const grid = h("output", { class: "small muted" }, value ? t("editor.set.fixedPosition.grid", { grid: maidenhead(v.lat / 1e7, v.lon / 1e7) }) : "");
++		return control(id, wrap(lab(id, sub("lat")), lat, lab(lon.id, sub("lon")), lon, grid), [lat, lon], () => {
++			const a = Number(lat.value.trim()), b = Number(lon.value.trim());
++			if (!(lat.value.trim() && lon.value.trim() && Math.abs(a) <= 90 && Math.abs(b) <= 180)) return { error: t("editor.set.fixedPosition.err") };
++			return { value: { lat: Math.round(a * 1e7), lon: Math.round(b * 1e7) } };
++		});
++	}
++	case "scanLimits": {
++		const mhz = (hz) => (hz ? (hz / 1e6).toFixed(5).replace(/\.?0+$/, "") : "");
++		const lo = h("input", { type: "text", id, value: mhz(v.lo), size: 10, inputmode: "decimal", placeholder: sub("edge"), spellcheck: "false" });
++		const hi = h("input", { type: "text", id: `${id}-hi`, value: mhz(v.hi), size: 10, inputmode: "decimal", placeholder: sub("edge"), spellcheck: "false" });
++		const hz = (s) => (s.trim() === "" ? 0 : /^\d+(\.\d+)?$/.test(s.trim()) ? Math.round(Number(s.trim()) * 1e6) : NaN);
++		return control(id, wrap(lab(id, sub("lo")), lo, lab(hi.id, sub("hi")), hi), [lo, hi], () => {
++			const a = hz(lo.value), b = hz(hi.value);
++			if (!Number.isInteger(a) || !Number.isInteger(b) || a > 0xFFFFFFFF || b > 0xFFFFFFFF) return { error: t("editor.err.bad_freq") };
++			return whole({ value: { lo: a, hi: b } });
++		});
++	}
++	case "aprsMore": {
++		const bits = [0, 1, 2, 3, 4, 5, 6, 7].map((b) => {
++			const box = h("input", { type: "checkbox", id: `${id}-b${b}` });
++			box.checked = !!(v.flags & (1 << b));
++			return [box, h("label", { for: box.id, class: "small set-check" }, box, " ", sub(`f${b}`))];
++		});
++		const num = (key, val, size) => h("input", { type: "text", id: `${id}-${key}`, value: String(val), size, inputmode: "numeric", spellcheck: "false" });
++		const chr = (key, c) => h("input", { type: "text", id: `${id}-${key}`, value: c >= 33 && c <= 126 ? String.fromCharCode(c) : "", size: 2, maxlength: 1, spellcheck: "false" });
++		const dest = num("dest", v.dest, 9), dist = num("dist", v.distance, 6), afsk = num("afsk", v.afsk, 4);
++		const delay = num("delay", v.txDelay * 10, 5);
++		const table = chr("tab", v.symTable || 47), code = chr("code", v.symCode || 62);
++		const amb = selectOf(h, `${id}-amb`, [0, 1, 2, 3, 4].map((n) => [n, sub(`amb.o${n}`)]), v.ambiguity);
++		const alt = h("input", { type: "text", id: `${id}-alt`, value: v.altitude === -32768 ? "" : String(v.altitude), size: 7, inputmode: "numeric", placeholder: sub("alt_none"), spellcheck: "false" });
++		const freq = h("input", { type: "text", id: `${id}-freq`, value: v.freq ? (v.freq / 1e6).toFixed(5).replace(/\.?0+$/, "") : "", size: 10, inputmode: "decimal", spellcheck: "false" });
++		const box = h("span", { class: "set-fields set-aprs" }, ...bits.map((b) => b[1]),
++			lab(dest.id, sub("dest")), dest, lab(dist.id, sub("distance")), dist, lab(table.id, sub("symbol")), table, code,
++			lab(afsk.id, sub("afsk")), afsk, lab(delay.id, sub("delay")), delay, lab(amb.id, sub("ambiguity")), amb,
++			lab(alt.id, sub("alt")), alt, lab(freq.id, sub("freq")), freq);
++		const int = (el, lo, hi) => { const n = Number(el.value.trim() || 0); return Number.isInteger(n) && n >= lo && n <= hi ? n : NaN; };
++		return control(id, box, [...bits.map((b) => b[0]), dest, dist, table, code, afsk, delay, amb, alt, freq], () => {
++			const r = {
++				flags: bits.reduce((f, [b], i) => f | (b.checked ? 1 << i : 0), 0),
++				dest: int(dest, 0, row.fields[1].max), distance: int(dist, 0, 0xFFFF),
++				symTable: table.value.length === 1 ? table.value.charCodeAt(0) : NaN, symCode: code.value.length === 1 ? code.value.charCodeAt(0) : NaN,
++				afsk: int(afsk, 0, 100), txDelay: Math.round(int(delay, 0, 2550) / 10), ambiguity: Number(amb.value),
++				altitude: alt.value.trim() === "" ? -32768 : int(alt, -32767, 32767),
++				freq: freq.value.trim() === "" ? 0 : /^\d+(\.\d+)?$/.test(freq.value.trim()) ? Math.round(Number(freq.value.trim()) * 1e6) : NaN,
++			};
++			const bad = Object.entries(r).find(([k, x]) => !Number.isInteger(x) || x < row.fields.find((f) => f.name === k).min || x > row.fields.find((f) => f.name === k).max);
++			return bad ? { error: t("editor.set.aprsMore.err") } : { value: r };
++		});
++	}
++	case "crashReport": {
++		const mode = selectOf(h, id, [0, 1, 2].map((n) => [n, sub(`mode.o${n}`)]), v.mode);
++		const list = [[0, sub("none")], ...[...api.model.contacts].sort((a, b) => a.number - b.number).map((c) => [c.number, `${c.number} · ${c.name}`])];
++		if (!list.some(([n]) => n === v.contact)) list.push([v.contact, `#${v.contact}`]);
++		const contact = selectOf(h, `${id}-c`, list, v.contact);
++		return control(id, wrap(mode, lab(contact.id, sub("contact")), contact), [mode, contact],
++			() => ({ value: { mode: Number(mode.value), contact: Number(contact.value) } }));
++	}
++	}
++	return null;
++}
++
++// The stored bytes of a record whose layout the firmware settles later, in hex
++function rawControl(ctx, name, row, value) {
++	const { t, h } = ctx;
++	const id = `set-${name}-${++uid}`;
++	const area = h("textarea", { id, rows: 2, cols: 48, spellcheck: "false", class: "set-hex" }, value ? hex(value) : "");
++	return control(id, area, [area], () => {
++		const s = area.value.replace(/[\s:-]/g, "");
++		if (!/^([0-9a-f]{2})*$/i.test(s) || s.length / 2 > row.maxLen) return { error: t("editor.set.err_hex", { n: row.maxLen }) };
++		return { value: Uint8Array.from(s.match(/../g) ?? [], (x) => parseInt(x, 16)) };
++	});
++}
++
++// Roaming zones: a box per zone, by the slot it is written to. The key's three states as every row's; the zones' boxes
++// edit the zones (zone.roam), which the settings area's bitmask follows
++function roamZonesRow(ctx, value) {
++	const { t, h, api } = ctx;
++	const id = `set-roamZones-${++uid}`;
++	const zones = api.model.zones;
++	const boxes = zones.map((z, i) => {
++		const b = h("input", { type: "checkbox", id: `${id}-${i}`, checked: !!z.roam });
++		b.addEventListener("change", () => api.change(t("editor.undo.edit"), () => (z.roam = b.checked)));
++		return h("label", { for: b.id, class: "set-zone" }, b, " ", z.name);
++	});
++	const el = zones.length ? h("div", { class: "set-zones" }, ...boxes) : h("span", { class: "small muted" }, t("editor.set.roamZones.no_zones"));
++	const inputs = boxes.map((l) => l.querySelector("input"));
++	return stateRow(ctx, "roamZones", {
++		id: inputs[0]?.id ?? id, el,
++		read: () => ({ value: value ?? new Uint8Array(ROAM_BYTES) }),
++		enable: (on) => inputs.forEach((x) => (x.disabled = !on)),
++		onCommit: () => {},
++	}, value);
++}
++
++// The keys of the development range (0xD900-0xD9FF) are read only by firmware built with --extension settings-keys,
++// which reports this feature; other firmware keeps them in the codeplug and doesn't use them
++export const SETTINGS_KEYS = "SETTINGS_KEYS";
++export const devKey = (row) => (row.key & 0xFF00) === 0xD900;
++
++// A setting's row: its control in the three-state pattern; null when the radio's build lacks it and the codeplug
++// doesn't set it
++export function settingRow(ctx, name) {
++	const { t } = ctx;
++	const r = ROWS.get(name);
++	if (!r) return null;
++	const value = ctx.model.general[name] ?? null;
++	const feature = SETTING_FEATURE[name];
++	const missing = ctx.build && ((feature && !ctx.build.have.has(feature)) || (devKey(r.row) && !ctx.build.have.has(SETTINGS_KEYS)));
++	if (missing && value == null) return null;
++	const notes = [];
++	if (missing) notes.push(t("editor.set.not_in_radio"));
++	if (PROVISIONAL[name]) notes.push(t("editor.set.provisional"));
++	const note = notes.join(" ") || null;
++	if (name === "roamZones") return roamZonesRow(ctx, value);
++	const ctrl = r.kind === "key" ? keyControl(ctx, name, r.row, value) : r.kind === "record" ? recordControl(ctx, name, r.row, value) : rawControl(ctx, name, r.row, value);
++	return stateRow(ctx, name, ctrl, value, { note });
++}
++
++// The Maidenhead locator of a position (6 characters), worked out here: the position never leaves the page
++export function maidenhead(lat, lon) {
++	const x = Math.min(Math.max(lon + 180, 0), 359.999999), y = Math.min(Math.max(lat + 90, 0), 179.999999);
++	const A = (n) => String.fromCharCode(65 + n), a = (n) => String.fromCharCode(97 + n);
++	return A(Math.floor(x / 20)) + A(Math.floor(y / 10)) + Math.floor((x % 20) / 2) + Math.floor(y % 10)
++		+ a(Math.floor((x % 2) * 12)) + a(Math.floor((y % 1) * 24));
++}
++
++// --- Parts that aren't settings keys ---
++
++// Group and private call hang times (the general record, 0.5 s units), in seconds
++export function hangTimeRows(ctx) {
++	const { t, h, api } = ctx;
++	return ["groupHang", "privateHang"].map((key) => {
++		const id = `set-${key}`;
++		const g = api.model.general;
++		const input = h("input", { type: "number", id, min: 0, max: 127.5, step: 0.5, value: String((g[key] ?? 0) / 2), inputmode: "decimal" });
++		const err = h("span", { class: "small ed-err" });
++		input.addEventListener("change", () => {
++			const n = Number(input.value) * 2;
++			if (!Number.isInteger(n) || n < 0 || n > 255) {
++				err.textContent = t("editor.set.hang_err");
++				return;
++			}
++			err.textContent = "";
++			api.change(t("editor.undo.edit"), () => (api.model.general = { ...api.model.general, [key]: n }));
++		});
++		return h("div", { class: "form-row" }, h("label", { for: id }, t(`editor.general.${key === "groupHang" ? "group_hang" : "private_hang"}`)),
++			h("span", { class: "set-range" }, input, " ", t("editor.set.seconds_unit")), h("span", { class: "small muted" }, t("editor.set.hang_help")), err);
++	});
++}
++
++// The side keys: a press and a long press list for each DM-32UV key, Default spelled out as what it does there
++export function keyAssignPart(ctx) {
++	const { t, h, api } = ctx;
++	const assign = api.model.general.keyAssign ?? {};
++	const have = ctx.build?.have;
++	const rows = DM32_KEYS.map((k) => {
++		const cur = assign[k.token] ?? { press: 0, hold: 0 };
++		const cell = (hold) => {
++			const now = cur[hold ? "hold" : "press"];
++			const fns = KEY_FNS.filter((f) => f.fn === now || (keyFnAllowed(f.fn, hold, k.home) && (!f.feature || !have || have.has(f.feature))));
++			const id = `keys-${k.token}-${hold ? "hold" : "press"}`;
++			const sel = h("select", { id, "aria-label": `${t(`editor.keys_hw.${k.token}`)} · ${t(hold ? "editor.keys_hw.hold" : "editor.keys_hw.press")}` },
++				...fns.map((f) => h("option", { value: String(f.fn) }, f.fn === 0
++					? t("editor.keys_fn.default", { what: t(`editor.keys_fn.means.${defaultMeaning(k, hold, cur.press)}`) })
++					: t(`editor.keys_fn.${f.token}`))));
++			sel.value = String(now);
++			sel.addEventListener("change", () => api.change(t("editor.undo.edit"), () => {
++				const g = api.model.general;
++				const was = g.keyAssign ?? {};
++				api.model.general = { ...g, keyAssign: { ...was, [k.token]: { ...(was[k.token] ?? { press: 0, hold: 0 }), [hold ? "hold" : "press"]: Number(sel.value) } } };
++			}));
++			return h("td", {}, sel);
++		};
++		return h("tr", {}, h("th", { scope: "row" }, t(`editor.keys_hw.${k.token}`)), cell(false), cell(true));
++	});
++	return [
++		h("p", { class: "small muted form-note" }, t("editor.keys_hw.help")),
++		h("div", { class: "table-wrap form-note set-keys" }, h("table", { class: "data" },
++			h("thead", {}, h("tr", {}, h("th", { scope: "col" }, t("editor.keys_hw.key")), h("th", { scope: "col" }, t("editor.keys_hw.press")),
++				h("th", { scope: "col" }, t("editor.keys_hw.hold")))),
++			h("tbody", {}, ...rows))),
++	];
++}
++
++// The D-STAR TX message (key 0x0A00 + 9): the radio's own setting is the key, so empty sends none
++export function dstarMessageRow(ctx) {
++	const { t, h, api } = ctx;
++	if (ctx.build && !ctx.build.have.has("DSTAR") && !api.model.modeSettings?.[9]?.message) return null;
++	const now = api.model.modeSettings?.[9]?.message ?? "";
++	const id = "set-dstarMessage";
++	const input = h("input", { type: "text", id, value: now, maxlength: DSTAR_MESSAGE_CHARS, size: DSTAR_MESSAGE_CHARS + 2, spellcheck: "false" });
++	const err = h("span", { class: "small ed-err" });
++	input.addEventListener("change", () => {
++		const v = input.value.replace(/\s+$/, "");
++		if (!dstarMessageOk(v)) {
++			err.textContent = t("editor.problem.dstar_message");
++			return;
++		}
++		err.textContent = "";
++		api.change(t("editor.undo.edit"), () => (api.model.modeSettings = { ...api.model.modeSettings, 9: { ...(api.model.modeSettings?.[9] ?? {}), message: v } }));
++	});
++	return h("div", { class: "form-row" }, h("label", { for: id }, t("editor.dstar.message")), input,
++		h("span", { class: "small muted" }, t("editor.dstar.message_help")), err);
++}
++
++// --- The area ---
++
++// The Settings area: the sub-tab bar and the current sub-tab. ctx: {api, t, h, model, build, tab, setTab, parts: {name:
++// () => node or [nodes]}}
++export function settingsArea(ctx) {
++	const { t, h } = ctx;
++	const current = SETTINGS_TABS.find((x) => x.id === ctx.tab) ?? SETTINGS_TABS[0];
++	const bar = h("nav", { class: "ed-subtabs", role: "tablist", "aria-label": t("editor.tab.settings") },
++		...SETTINGS_TABS.map((x) => h("button", { type: "button", role: "tab", "aria-selected": String(x === current), onclick: () => ctx.setTab(x.id) },
++			t(`editor.set.tab.${x.id}`))));
++	const part = (name) => {
++		if (name === "@hangTimes") return hangTimeRows(ctx);
++		if (name === "@keyAssign") return keyAssignPart(ctx);
++		if (name === "@dstarMessage") return dstarMessageRow(ctx);
++		const p = ctx.parts[name.slice(1)];
++		return p ? p() : null;
++	};
++	const sections = current.sections.map(([id, ...rows]) => {
++		const items = rows.flatMap((r) => [r.startsWith("@") ? part(r) : settingRow(ctx, r)].flat()).filter(Boolean);
++		if (!items.length) return null;
++		// a part that brings its own layout (the signaling tones, the keyring, the radio's details) stands alone
++		// (the first two with their own heading)
++		const own = rows.length === 1 && ["@signaling", "@keyring", "@connected"].includes(rows[0]);
++		return h("section", { class: "set-section" }, rows[0] === "@signaling" || rows[0] === "@keyring" ? null : h("h3", {}, t(`editor.set.sec.${id}`)),
++			own ? h("div", {}, ...items) : h("div", { class: "form-grid set-grid" }, ...items));
++	}).filter(Boolean);
++	return h("div", { class: "ed-radio-form set-area" }, ...[bar,
++		h("p", { class: "small muted" }, t("editor.set.intro")),
++		ctx.build && !ctx.build.have.has(SETTINGS_KEYS) ? h("p", { class: "notice warn small" }, t("editor.set.needs_keys")) : null,
++		...(sections.length ? sections : [h("p", { class: "muted" }, t("editor.set.none_here"))])].filter(Boolean));
++}
+diff --git a/tests/settings-keys.test.mjs b/tests/settings-keys.test.mjs
+new file mode 100644
+index 0000000..055e94a
+--- /dev/null
++++ b/tests/settings-keys.test.mjs
+@@ -0,0 +1,263 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The radio's settings in the codeplug editor (DM32-nxdn-p25 docs/plans/settings-keys.json): each key of the settings
++// area reads and writes as its row says, absent is the radio's own setting, an unedited codeplug keeps its bytes, a write
++// merges key by key with the radio's area, the side keys' quick-key slots decode and encode as the firmware's
++// keyassign.c, and the secret and private records stay out of an export that leaves them out.
++import assert from "node:assert/strict";
++import { test } from "node:test";
++import { empty, decode, encode, validate } from "../static/js/codeplug/model.js";
++import { KEYS, FIELD_RECORDS, RAW_KEYS, areaForWrite, decodeArea, getValue, putArea, setValue, fieldRecordValue } from "../static/js/codeplug/kv.js";
++import { withoutSecrets, countSecrets, withoutPrivate, countPrivate, roamValue } from "../static/js/codeplug/channelmodes.js";
++import { QUICK_KEYS, decodeKeyAssign, encodeKeyAssign, defaultMeaning, DM32_KEYS, keyFnAllowed } from "../static/js/codeplug/quickkeys.js";
++import { SETTINGS_TABS, tabOfField, buildFeatures, maidenhead, settingRow, devKey } from "../static/js/editor/settingsview.js";
++
++const SETTING_KEYS = [...KEYS.filter((r) => r.key >= 0xD900), ...FIELD_RECORDS, ...RAW_KEYS];
++const toHex = (b) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
++const entries = (img) => decodeArea(img.bytes).entries;
++
++// A value each row takes, other than what a fresh codeplug would hold
++function sample(row) {
++	if (row.fields) return Object.fromEntries(row.fields.map((f) => [f.name, f.name === "hi" ? 450000000 : f.name === "lo" ? 430000000 : f.signed ? Math.max(f.min, -12345678) : Math.max(f.min ?? 0, f.max >= 255 ? 200 : 1)]));
++	if (RAW_KEYS.includes(row)) return Uint8Array.of(1, 2, 3);
++	if (row.type === "bool") return true;
++	if (row.values) return row.values[row.values.length - 1];
++	return row.max;
++}
++
++test("every settings key of the contract has a row, on one sub-tab", () => {
++	assert.equal(SETTING_KEYS.length, 96);
++	assert.equal(new Set(SETTING_KEYS.map((r) => r.key)).size, 96);
++	assert.ok(SETTING_KEYS.every((r) => r.key >= 0xD900 && r.key <= 0xD9FF));
++	const placed = SETTINGS_TABS.flatMap((t) => t.sections.flatMap(([, ...rows]) => rows));
++	for (const r of [...KEYS, ...FIELD_RECORDS, ...RAW_KEYS]) assert.equal(placed.filter((x) => x === r.name).length, 1, r.name);
++	assert.deepEqual(SETTINGS_TABS.map((t) => t.id), ["identity", "sound", "display", "talk", "vfo", "scan", "buttons", "privacy", "location",
++		"data", "power", "roaming", "advanced"]);
++	assert.equal(tabOfField("groupHang"), "talk");
++	assert.equal(tabOfField("defaultPrivacy"), "privacy");
++});
++
++test("each key round-trips: absent is the radio's setting, a value is written as its row says", () => {
++	for (const row of SETTING_KEYS) {
++		const m = empty();
++		assert.equal(m.general[row.name], null, row.name);
++		const v = sample(row);
++		m.general[row.name] = v;
++		assert.deepEqual(validate(m).filter((p) => p.level === "error" && p.field === row.name), [], row.name);
++		const img = encode(m);
++		const stored = getValue(entries(img), row.key);
++		assert.ok(stored, row.name);
++		if (row.size && !RAW_KEYS.includes(row)) assert.equal(stored.length, row.size, row.name);
++		const back = decode(img);
++		assert.deepEqual(back.general[row.name], v, row.name);
++		// back to the radio's setting: the key goes
++		back.general[row.name] = null;
++		assert.equal(getValue(entries(encode(back)), row.key), null, row.name);
++	}
++});
++
++test("scalars are little endian at their size; signed ones two's complement; out of range reads as absent", () => {
++	const m = empty();
++	Object.assign(m.general, { digitalBass: -9, roamRssi: -95, vfoStep: 100000, txTimeout: 600, brightness: 70 });
++	const e = entries(encode(m));
++	assert.equal(toHex(getValue(e, 0xD90A)), "f7");
++	assert.equal(toHex(getValue(e, 0xD9C4)), "a1");
++	assert.equal(toHex(getValue(e, 0xD933)), "a0860100");
++	assert.equal(toHex(getValue(e, 0xD931)), "5802");
++	assert.equal(toHex(getValue(e, 0xD910)), "46");
++	const img = encode(empty());
++	putArea(img.bytes, [{ key: 0xD910, value: Uint8Array.of(5) }, { key: 0xD933, value: Uint8Array.of(0xA0, 0x86, 0x01, 0x00) }]);
++	const g = decode(img).general;
++	assert.equal(g.brightness, null);	// below 10 %: kept, but not a setting
++	assert.equal(g.vfoStep, 100000);
++	m.general.brightness = 5;
++	assert.ok(validate(m).some((p) => p.level === "error" && p.field === "brightness"));
++});
++
++test("records encode field by field and keep a later version's tail", () => {
++	const row = (n) => FIELD_RECORDS.find((r) => r.name === n);
++	assert.equal(toHex(fieldRecordValue(row("fmMdcId"), { when: 3, id: 0x1234 })), "033412");
++	assert.equal(toHex(fieldRecordValue(row("defaultPrivacy"), { type: 2, key: 0xBEEF })), "02efbe");
++	assert.equal(toHex(fieldRecordValue(row("fixedPosition"), { lat: -1, lon: 1800000000 })), "ffffffff00d2496b");
++	assert.equal(toHex(fieldRecordValue(row("scanLimits"), { lo: 0, hi: 470000000 })), "0000000080a1031c");
++	assert.equal(toHex(fieldRecordValue(row("crashReport"), { mode: 1, contact: 513 })), "010102");
++	assert.equal(toHex(fieldRecordValue(row("fmMdcId"), { when: 1, id: 1 }, Uint8Array.of(0, 0, 0, 9, 9))), "0101000909");
++	// a stored record longer than the layout: read from the front, edited in place
++	const img = encode(empty());
++	putArea(img.bytes, [{ key: 0xD9D0, value: Uint8Array.of(2, 5, 0, 0xAA) }]);
++	const m = decode(img);
++	assert.deepEqual(m.general.crashReport, { mode: 2, contact: 5 });
++	m.general.crashReport = { mode: 0, contact: 5 };
++	assert.equal(toHex(getValue(entries(encode(m)), 0xD9D0)), "000500aa");
++	// a Motorola key past 255, limits out of order: refused
++	m.general.defaultPrivacy = { type: 1, key: 300 };
++	m.general.scanLimits = { lo: 450000000, hi: 430000000 };
++	const errs = validate(m).filter((p) => p.level === "error").map((p) => p.field);
++	assert.ok(errs.includes("defaultPrivacy") && errs.includes("scanLimits"));
++});
++
++function fullCodeplug() {
++	const m = empty();
++	m.zones.push({ name: "Zone A", channels: [], roam: true }, { name: "Zone B", channels: [], roam: false }, { name: "Zone C", channels: [], roam: true });
++	for (const row of SETTING_KEYS) m.general[row.name] = row.name === "roamZones" ? new Uint8Array(10) : sample(row);
++	m.general.keyAssign = { ...m.general.keyAssign, sk1: { press: 7, hold: 8 }, p2: { press: 4, hold: 0 } };
++	m.modeSettings[9] = { message: "QX1ABC on D-STAR" };
++	return m;
++}
++
++test("an unedited codeplug with every setting keeps its bytes, an unknown key with them", () => {
++	const img = encode(fullCodeplug());
++	putArea(img.bytes, [...setValue(entries(img), 0xD910, Uint8Array.of(70)), { key: 0xD9FE, value: Uint8Array.of(7, 7) }]);
++	const m = decode(img);
++	assert.equal(m.general.brightness, 70);
++	assert.deepEqual(m.zones.map((z) => z.roam), [true, false, true]);
++	assert.deepEqual(m.general.keyAssign.sk1, { press: 7, hold: 8 });
++	assert.equal(m.modeSettings[9].message, "QX1ABC on D-STAR");
++	assert.deepEqual(encode(m).bytes, img.bytes);
++	assert.deepEqual(encode(decode(encode(m))).bytes, img.bytes);
++});
++
++test("a write sends the keys the edit changed and keeps the radio's others", () => {
++	const base = encode(fullCodeplug());
++	const m = decode(base);
++	m.general.brightness = 30;
++	m.general.keyBeep = null;
++	const file = encode(m).bytes;
++	// since the read, the radio's menu changed the beep volume and the theme
++	const radio = base.bytes.slice();
++	putArea(radio, setValue(setValue(entries(base), 0xD901, Uint8Array.of(4)), 0xD912, Uint8Array.of(2)));
++	areaForWrite(file, radio, base.bytes);
++	const out = decodeArea(file).entries;
++	assert.equal(toHex(getValue(out, 0xD910)), "1e");	// edited: the file's
++	assert.equal(getValue(out, 0xD900), null);		// set to the radio's setting: removed
++	assert.equal(toHex(getValue(out, 0xD901)), "04");	// the radio's
++	assert.equal(toHex(getValue(out, 0xD912)), "02");
++	assert.equal(toHex(getValue(out, 0xD950)), toHex(getValue(entries(base), 0xD950)));
++});
++
++test("the side keys: slots as keyassign.c reads and writes them", () => {
++	const m = empty();
++	const img = encode(m);
++	const slots = (b) => Array.from({ length: 10 }, (_, i) => b[QUICK_KEYS + 2 * i] | (b[QUICK_KEYS + 2 * i + 1] << 8));
++	const put = (b, s) => s.forEach((v, i) => { b[QUICK_KEYS + 2 * i] = v & 0xFF; b[QUICK_KEYS + 2 * i + 1] = v >> 8; });
++	// another firmware's slots: Default everywhere, kept until a change; the change writes layout 3 cleared
++	put(img.bytes, [0x1111, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
++	assert.deepEqual(decodeKeyAssign(img.bytes).sk1, { press: 0, hold: 0 });
++	const before = img.bytes.slice();
++	encodeKeyAssign(decodeKeyAssign(img.bytes), img.bytes);
++	assert.deepEqual(img.bytes, before);
++	encodeKeyAssign({ ...decodeKeyAssign(img.bytes), sk2: { press: 7, hold: 8 } }, img.bytes);
++	assert.deepEqual(slots(img.bytes), [0x4B03, 0, 0x0807, 0, 0, 0, 0, 0, 0, 0]);
++	// layout 3: press low byte, hold high; P1 and P2 are roles 2 and 3; Monitor can't be a home key's; 23-28 the
++	// upstream fork's numbers (DG-ID up, down, Talkaround, Broadcast FM, Link, Timeslot)
++	put(img.bytes, [0x4B03, 0x0002, 0x0F10, 0x0002, 0x0B04, 0, 0, 0, 0, 0]);
++	assert.deepEqual(decodeKeyAssign(img.bytes), { sk1: { press: 2, hold: 0 }, sk2: { press: 16, hold: 15 }, p1: { press: 0, hold: 0 }, p2: { press: 4, hold: 11 } });
++	put(img.bytes, [0x4B03, 23 | (24 << 8), 27 | (28 << 8), 25 | (26 << 8), 0, 0, 0, 0, 0, 0]);
++	assert.deepEqual(decodeKeyAssign(img.bytes), { sk1: { press: 23, hold: 24 }, sk2: { press: 27, hold: 28 }, p1: { press: 25, hold: 26 }, p2: { press: 0, hold: 0 } });
++	// layout 2 (this branch's earlier releases): 23 reads as Link (27), 24 as Timeslot (28); a change rewrites every
++	// role as layout 3
++	put(img.bytes, [0x4B02, 23 | (24 << 8), 0x0F10, 0, 0, 0, 0, 0, 0, 24]);
++	assert.deepEqual(decodeKeyAssign(img.bytes).sk1, { press: 27, hold: 28 });
++	encodeKeyAssign({ ...decodeKeyAssign(img.bytes), p2: { press: 13, hold: 0 } }, img.bytes);
++	assert.deepEqual(slots(img.bytes), [0x4B03, 27 | (28 << 8), 0x0F10, 0, 13, 0, 0, 0, 0, 28]);
++	// layout 1: role r's press at 1 + 2r, hold at 2 + 2r; rewritten as layout 3 by a change
++	put(img.bytes, [0x4B01, 7, 8, 16, 15, 5, 6, 0, 0, 0]);
++	assert.deepEqual(decodeKeyAssign(img.bytes).p1, { press: 5, hold: 6 });
++	encodeKeyAssign({ ...decodeKeyAssign(img.bytes), p2: { press: 13, hold: 0 } }, img.bytes);
++	assert.deepEqual(slots(img.bytes), [0x4B03, 0x0807, 0x0F10, 0x0605, 13, 0, 0, 0, 0, 0]);
++	// through the model
++	const back = decode(img);
++	assert.deepEqual(back.general.keyAssign.p2, { press: 13, hold: 0 });
++	// what Default does: SK1's hold is Monitor while held only while its press is Default or Monitor
++	const sk1 = DM32_KEYS[0];
++	assert.equal(defaultMeaning(sk1, true, 0), "monitor_held");
++	assert.equal(defaultMeaning(sk1, true, 7), "none");
++	assert.equal(defaultMeaning(DM32_KEYS[1], true, 0), "dual_watch");
++	assert.ok(!keyFnAllowed(8, false) && keyFnAllowed(8, true) && !keyFnAllowed(8, true, true));
++	assert.ok(!keyFnAllowed(2, true) && !keyFnAllowed(18, false, true) && !keyFnAllowed(9, false));
++});
++
++test("an export without keys leaves out the default privacy; the fixed position goes only when asked", () => {
++	const img = encode(fullCodeplug());
++	assert.ok(getValue(entries(img), 0xD950));
++	const n = countSecrets(img.bytes);
++	withoutSecrets(img.bytes);
++	assert.equal(getValue(entries(img), 0xD950), null);
++	assert.equal(countSecrets(img.bytes), n - 1);
++	assert.ok(getValue(entries(img), 0xD964));
++	assert.equal(countPrivate(img.bytes), 1);
++	withoutPrivate(img.bytes);
++	assert.equal(getValue(entries(img), 0xD964), null);
++	assert.ok(getValue(entries(img), 0xD910));	// everything else stays
++	assert.equal(decode(img).general.defaultPrivacy, null);
++});
++
++test("roaming zones follow the zones' slots; bits past them are kept", () => {
++	const m = fullCodeplug();
++	m.general.roamZones = Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80);
++	let img = encode(m);
++	assert.equal(toHex(getValue(entries(img), 0xD9C8)), "05000000000000000080");
++	const back = decode(img);
++	[back.zones[0], back.zones[1]] = [back.zones[1], back.zones[0]];
++	back.zones[2].roam = false;
++	img = encode(back);
++	assert.equal(toHex(getValue(entries(img), 0xD9C8)), "02000000000000000080");
++	assert.deepEqual(decode(img).zones.map((z) => [z.name, z.roam]), [["Zone B", false], ["Zone A", true], ["Zone C", false]]);
++	// unchanged bits: the stored value as it is, however long
++	const short = Uint8Array.of(1);
++	assert.equal(roamValue([{ roam: true }], short), short);
++});
++
++test("the D-STAR TX message is key 0x0A09, plain text, none when empty", () => {
++	const m = empty();
++	m.modeSettings[9] = { message: "QX1ABC" };
++	const img = encode(m);
++	assert.equal(new TextDecoder().decode(getValue(entries(img), 0x0A09)), "QX1ABC");
++	const back = decode(img);
++	back.modeSettings[9] = { message: "" };
++	assert.equal(getValue(entries(encode(back)), 0x0A09), null);
++	back.modeSettings[9] = { message: "x".repeat(21) };
++	assert.ok(validate(back).some((p) => p.code === "dstar_message"));
++});
++
++test("a connected radio's build hides what it lacks only when its list can say", () => {
++	assert.equal(buildFeatures(null), null);
++	assert.equal(buildFeatures({ features: "FM,DMR" }), null);
++	const b = buildFeatures({ features: "FM,DMR,GPS,HOSTLINK", version: { off: "LANG_ZH,APRS" } });
++	assert.ok(b.have.has("GPS") && !b.have.has("APRS") && b.off.has("LANG_ZH"));
++	assert.equal(maidenhead(-33.8688, 151.2093), "QF56od");
++});
++
++test("keys 0xD900-0xD9FF need firmware that reports SETTINGS_KEYS; the codeplug's own keys don't", () => {
++	// a stand-in DOM: elements as plain objects, so the rows can be told apart without a browser
++	const h = (tag, attrs = {}, ...kids) => {
++		const el = { tag, attrs, kids, classList: { add() {}, remove() {} }, addEventListener() {}, append: (...more) => el.kids.push(...more), replaceChildren: (...now) => (el.kids = now) };
++		return el;
++	};
++	const text = (o) => (o == null ? "" : typeof o === "string" ? o : Array.isArray(o) ? o.map(text).join(" ") : text(o.kids));
++	const ctx = (features, general = {}) => ({ t: (k) => k, h, model: { general }, api: { model: { general } }, change() {},
++		build: buildFeatures({ features: `FM,DMR,HOSTLINK${features}` }) });
++	assert.ok(devKey(KEYS.find((r) => r.name === "keyBeep")) && !devKey(KEYS.find((r) => r.name === "callEndTone")));
++	// firmware without the overlay: the radio's settings are hidden unless the codeplug already sets them
++	assert.equal(settingRow(ctx(""), "keyBeep"), null);
++	const kept = settingRow(ctx("", { keyBeep: 1 }), "keyBeep");
++	assert.ok(kept && text(kept).includes("editor.set.not_in_radio"));
++	assert.ok(settingRow(ctx(""), "callEndTone"));
++	// firmware with it, and a codeplug file with no radio connected: shown
++	assert.ok(settingRow(ctx(",SETTINGS_KEYS"), "keyBeep"));
++	assert.ok(settingRow({ ...ctx(""), build: null }, "keyBeep"));
++	// Units is in the units build only; the D-STAR mic tone has the radio's four tones, 0 Treble to 3 Normal
++	assert.equal(settingRow(ctx(",SETTINGS_KEYS"), "units"), null);
++	assert.ok(settingRow(ctx(",SETTINGS_KEYS,UNITS"), "units"));
++	const tone = KEYS.find((r) => r.name === "dstarTxTone");
++	assert.equal(tone.key, 0xD941);
++	assert.equal(tone.max, 3);
++});
++
++test("APRS details: the firmware's 18-byte layout, field by field", () => {
++	const m = empty();
++	m.general.aprsMore = { flags: 0b10100101, dest: 3100001, distance: 500, symTable: 47, symCode: 62, afsk: 80, txDelay: 30, ambiguity: 2, altitude: -100, freq: 144390000 };
++	const v = getValue(decodeArea(encode(m).bytes).entries, 0xD96F);
++	assert.deepEqual([...v], [0xA5, 0x61, 0x4D, 0x2F, 0x00, 0xF4, 0x01, 47, 62, 80, 30, 2, 0x9C, 0xFF, 0x70, 0x37, 0x9B, 0x08]);
++	assert.deepEqual(decode(encode(m)).general.aprsMore, m.general.aprsMore);
++});
