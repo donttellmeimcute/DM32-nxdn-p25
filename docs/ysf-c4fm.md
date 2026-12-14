@@ -312,8 +312,9 @@ new output filename to collect the Data FR frames there as well.
 For a frame-level fixture, `airSoftmodemTest --ysf-frame-pcm frames.ysf
 modeled.s16le` accepts concatenated 120-byte YSF frames and synthesizes
 wide-deviation 8 kHz discriminator samples. The MMDVM interoperability
-suite uses this path to replay pinned YSFGateway replies through the DM32
-receiver.
+suite feeds radio-generated discovery frames through MMDVM-IQ, MMDVMHost
+and YSFGateway. It also passes gateway replies through MMDVMHost's
+network-to-modem path before modeling the samples for the DM32 receiver.
 
 The public [System Fusion I/Q recordings](https://github.com/michael-roe/sdr-samples/tree/43e7ceb29be2ddf0dd76f7d07cbf3e656e97e708)
 can be replayed from the checkout root with the two WAV files in the
@@ -346,6 +347,22 @@ as wide deviation. The DM32 recovers 326 DN frames with valid FICH and
 zero Data FR frames. MMDVM also recovered 326 DN frames with valid FICH,
 all in Group/CQ mode with the busy repeater downlink flag (`MR=2`) and
 DG-ID 00.
+
+The public PY2DZA [DN](https://www.qsl.net/kb9mwr/projects/dv/yaesu/SystemFusion_DN_PY2DZA_DiscrOut.wav)
+and [VW](https://www.qsl.net/kb9mwr/projects/dv/yaesu/SystemFusion_VW_PY2DZA_DiscrOut.wav)
+discriminator WAVs are 44.1 kHz 24-bit mono. Read them with SciPy's
+`wavfile.read`, divide the left-aligned samples by 65536, resample with
+`resample_poly(samples, 80, 441)`, and round and clip to signed 16-bit
+little-endian PCM. Replay with `airSoftmodemTest --ysf-pcm wide`. The
+DM32 recovered 203 DN and 240 VW frames, with three FICH rejects and
+zero Data FR frames in each recording. MMDVMHost's FICH decoder identified
+all recovered frames as direct Group/CQ with DG-ID 00.
+
+[GC0EZQ's WIRES-X bench report](https://gc0ezq.com/blog/post-53-how-wiresx-works/)
+describes a Yaesu FT2D Connect command recorded off air and a separate
+successful SDR discovery exchange with a WPSD hotspot. The article reports
+the FT2D command layout and checksum. A native Yaesu discovery reply and
+its DG-ID subcode are still unverified.
 
 For a radio capture, the debug link's `view ysf` includes the WIRES-X
 request state and any recorded frame progress. After a complete,

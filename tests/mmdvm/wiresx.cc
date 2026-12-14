@@ -21,6 +21,9 @@ extern "C" {
 }
 }
 
+constexpr size_t networkHeader = 35;
+constexpr size_t networkFrame = networkHeader + dm32::YSF_FRAME_BYTES;
+
 // The reference handler uses this for logging. Its decoder and packet writer
 // run unchanged, with the logger stub avoiding a broker dependency.
 void Log(unsigned int, const char*, ...) {}
@@ -49,15 +52,13 @@ static bool check_reply(CWiresX& node, int socket_fd, const Exchange& exchange, 
 		const auto size = recv(socket_fd, packet.data(), packet.size(), MSG_DONTWAIT);
 		if (size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
 			continue;
-		constexpr size_t network_header = 35;
-		if (size != network_header + dm32::YSF_FRAME_BYTES ||
+		if (size != networkFrame ||
 		    std::memcmp(packet.data(), "YSFD", 4) != 0)
 			return false;
-		if (raw && !raw->write(reinterpret_cast<const char*>(packet.data() + network_header),
-				       dm32::YSF_FRAME_BYTES))
+		if (raw && !raw->write(reinterpret_cast<const char*>(packet.data()), networkFrame))
 			return false;
 		dm32::ysf_rx_frame_t decoded{};
-		if (!dm32::ysf_frame_decode(packet.data() + network_header, &decoded.fich,
+		if (!dm32::ysf_frame_decode(packet.data() + networkHeader, &decoded.fich,
 					   decoded.dch, decoded.dch2, &decoded.dch_len))
 			return false;
 		decoded.dch2_valid = true;
@@ -74,20 +75,21 @@ static bool check_reply(CWiresX& node, int socket_fd, const Exchange& exchange, 
 static bool check_discovery_capture(const char* path, CWiresX& node, int sink, const Exchange& exchange)
 {
 	std::ifstream capture(path, std::ios::binary);
-	std::array<uint8_t, dm32::YSF_FRAME_BYTES> frame{};
-	const unsigned char source[] = "XE1ABC    ";
+	std::array<uint8_t, networkFrame> packet{};
 	unsigned headers = 0, terminators = 0, accepted = 0;
 
-	while (capture.read(reinterpret_cast<char*>(frame.data()), frame.size())) {
+	while (capture.read(reinterpret_cast<char*>(packet.data()), packet.size())) {
+		auto* frame = packet.data() + networkHeader;
 		CYSFFICH fich;
-		if (!fich.decode(frame.data()) || fich.getDGId() != 0 ||
-		    fich.getDT() != dm32::YSF_DT_DATA_FR)
+		if (std::memcmp(packet.data(), "YSFD", 4) != 0 ||
+		    std::memcmp(packet.data() + 14, "XE1ABC    ALL       ", 20) != 0 ||
+		    !fich.decode(frame) || fich.getDGId() != 0 || fich.getDT() != dm32::YSF_DT_DATA_FR)
 			return false;
 		headers += fich.getFI() == dm32::YSF_FI_HEADER;
 		terminators += fich.getFI() == dm32::YSF_FI_TERMINATOR;
-		accepted += node.process(frame.data(), source, fich, false) == exchange.accepted;
+		accepted += node.process(frame, packet.data() + 14, fich, false) == exchange.accepted;
 	}
-	return capture.eof() && !capture.gcount() && headers && terminators == 1 &&
+	return capture.eof() && !capture.gcount() && headers == 1 && terminators == 1 &&
 	       accepted == 1 && check_reply(node, sink, exchange);
 }
 
@@ -150,7 +152,7 @@ int main(int argc, char** argv)
 			std::cerr << "WIRES-X Find node did not complete through MMDVM: " << argv[i] << '\n';
 			return 8;
 		}
-		std::cout << "WIRES-X Find node: DM32 transmit capture accepted and gateway reply decoded ("
+		std::cout << "WIRES-X Find node: DM32 transmit capture accepted through MMDVMHost ("
 			  << argv[i] << ")\n";
 	}
 	for (const auto& exchange : cases) {
@@ -163,7 +165,7 @@ int main(int argc, char** argv)
 				return 6;
 			}
 		}
-		std::ofstream raw(output / ("wiresx-reply-" + std::to_string(exchange.command) + ".ysf"), std::ios::binary);
+		std::ofstream raw(output / ("wiresx-reply-" + std::to_string(exchange.command) + ".ysfd"), std::ios::binary);
 		if (!raw || !check_reply(node, sink, exchange, &raw)) {
 			std::cerr << exchange.name << " reply did not match the local fixture\n";
 			return 7;
