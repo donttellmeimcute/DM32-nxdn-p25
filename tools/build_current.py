@@ -491,7 +491,8 @@ def main():
 	                help='dedicated build directory (must be empty on first use)')
 	ap.add_argument('--cross', default=os.environ.get('CROSS', str(ROOT / 'toolchain/bin/csky-elf-')))
 	ap.add_argument('--extension', action='append', default=[], choices=(
-		'units', 'saver', 'p25-gps', 'p25-alias', 'dstar-gps', 'ysf-gps', 'm17-gps', 'networks', 'repeaters'),
+		'units', 'saver', 'p25-gps', 'p25-alias', 'dstar-gps', 'ysf-gps', 'm17-gps', 'networks', 'repeaters',
+		'settings-keys'),
 		help='opt-in feature for a custom image, repeatable within the same family')
 	ap.add_argument('--lto', action='store_true', help='enable link-time optimization for the firmware image')
 	ap.add_argument('--jobs', type=int, default=min(os.cpu_count() or 2, 8))
@@ -557,8 +558,10 @@ def main():
 	if default_lang != 'en':
 		languages.add(LANGUAGES[default_lang])
 	extra = set(args.extension)
+	if 'settings-keys' in extra:
+		extra.add('networks')	# the settings keys are an overlay on the networks overlay's tree
 	caller = extra & {'p25-gps', 'p25-alias', 'dstar-gps', 'ysf-gps', 'm17-gps'}
-	directory = extra & {'networks', 'repeaters'}
+	directory = extra & {'networks', 'repeaters', 'settings-keys'}
 	if sum((bool(caller), bool(directory), 'units' in extra)) > 1:
 		ap.error('caller metadata, networks/repeaters and display units use separate source overlays')
 	for feature in sorted(caller):
@@ -639,6 +642,9 @@ def main():
 	if directory:
 		for patch in ('repeater-networks.patch', 'repeater-list.patch'):
 			run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
+	if 'settings-keys' in extra:
+		# Radio-wide settings as codeplug keys 0xD900-0xD9FF, so a codeplug editor can set them
+		run('git', 'apply', '--binary', PATCH_DIR / 'settings-keys.patch', cwd=tree)
 	if 'units' in extra:
 		run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'units-setting.patch', cwd=tree)
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'factory-centered-scroll-ci.patch', cwd=tree)
@@ -692,6 +698,8 @@ def main():
 		options['DMR_NETWORKS'] = 'y'
 	if 'repeaters' in extra:
 		options['REPEATER_LIST'] = 'y'
+	if 'settings-keys' in extra:
+		options['SETTINGS_KEYS'] = 'y'
 	lto_options = ('LTO=1',) if args.lto or args.variant == 'full' else ()
 	run('make', '-j%d' % args.jobs, 'BOARD=dm32', 'CROSS=' + args.cross, 'GITVERSION=' + version,
 	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options, *lto_options,
