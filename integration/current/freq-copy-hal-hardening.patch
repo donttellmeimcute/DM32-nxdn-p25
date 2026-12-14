@@ -1,5 +1,5 @@
 diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
-index adb4c88..0b04c84 100644
+index adb4c88..edffb69 100644
 --- a/boards/dm32/radio_dm32.c
 +++ b/boards/dm32/radio_dm32.c
 @@ -389,10 +389,22 @@ static void dmr_disarm(void)
@@ -25,7 +25,7 @@ index adb4c88..0b04c84 100644
  	__atomic_store_n(&monitor_rx_locked, on, __ATOMIC_RELEASE);
  	if (on) {
  		dmr_disarm();
-@@ -403,20 +415,25 @@ static bool monitor_rx_only(bool on)
+@@ -403,37 +415,41 @@ static bool monitor_rx_only(bool on)
  
  static bool frequency_copy(bool seek)
  {
@@ -59,13 +59,15 @@ index adb4c88..0b04c84 100644
  }
  
  static subtone_t frequency_copy_tone(bool start)
-@@ -424,16 +441,14 @@ static subtone_t frequency_copy_tone(bool start)
+ {
  #if CONFIG_SUBTONE
  	if (start) {
- 		// Start broadband sub-audio detection on the newly tuned FM channel.
+-		// Start broadband sub-audio detection on the newly tuned FM channel.
 -		fd6818_set_state(&fd, FD6818_STATE_IDLE);
 -		fd6818_write(&fd, FD6818_REG_SUBAUDIO, 0x0300);
 -		fd6818_set_state(&fd, FD6818_STATE_RX);
++		// Start broadband CTCSS+DCS detection; FD6818B (rf_b) needs the DCS 0x2E/0x2F pair for 0x69/0x6A.
++		css_words(true);
 +		(void)fd6818_freq_copy_tone_begin(&fd, &freq_copy_snap);
  		return (subtone_t){0};
  	}
@@ -79,10 +81,10 @@ index adb4c88..0b04c84 100644
  		int value = ((code & 0x1FFFu) * 125000u + 129055u) / 258111u;
  		for (unsigned i = 0; i < TONES_CTCSS_COUNT; ++i) {
 diff --git a/drivers/rf/fd6818/fd6818.c b/drivers/rf/fd6818/fd6818.c
-index 8bce88a..a0a6c8f 100644
+index 8bce88a..75b9cfe 100644
 --- a/drivers/rf/fd6818/fd6818.c
 +++ b/drivers/rf/fd6818/fd6818.c
-@@ -470,6 +470,88 @@ fd6818_tone_t fd6818_scan_dcs(fd6818_t *dev, const uint16_t *codes, unsigned cou
+@@ -470,6 +470,96 @@ fd6818_tone_t fd6818_scan_dcs(fd6818_t *dev, const uint16_t *codes, unsigned cou
  	return type;
  }
  
@@ -139,6 +141,10 @@ index 8bce88a..a0a6c8f 100644
 +	freq_copy_snapshot(dev, snap);
 +	fd6818_write(dev, FD6818_REG_FREQ_SCAN_CTRL, (uint16_t)(snap->r32 & ~FD6818_FREQ_SCAN_EN));
 +	fd6818_set_state(dev, FD6818_STATE_IDLE);
++	// Reset stale 0x68/0x69 latches, arm 134.4 Hz DCS bit rate, and enable broadband CTCSS+DCS scan.
++	fd6818_write(dev, FD6818_REG_SUBAUDIO, 0x0000u);
++	fd6818_write(dev, FD6818_REG_CTCSS_FREQ, DCS_RATE_WORD);
++	fd6818_write(dev, FD6818_REG_CTCSS_FREQ, CTCSS_WORD_ALT | DCS_RATE_WORD);
 +	fd6818_write(dev, FD6818_REG_SUBAUDIO, FD6818_SUBAUDIO_SCAN);
 +	fd6818_set_state(dev, FD6818_STATE_RX);
 +	snap->tone_active = true;
@@ -155,6 +161,10 @@ index 8bce88a..a0a6c8f 100644
 +			bool was_rx = dev->state == FD6818_STATE_RX;
 +			if (was_rx)
 +				fd6818_set_state(dev, FD6818_STATE_IDLE);
++			if (snap->r51 == 0x0000u) {
++				fd6818_write(dev, FD6818_REG_CTCSS_FREQ, 0x0470u);
++				fd6818_write(dev, FD6818_REG_CTCSS_FREQ, CTCSS_WORD_ALT | 0x01CEu);
++			}
 +			fd6818_write(dev, FD6818_REG_SUBAUDIO, snap->r51);
 +			if (was_rx)
 +				fd6818_set_state(dev, FD6818_STATE_RX);
@@ -172,7 +182,7 @@ index 8bce88a..a0a6c8f 100644
  static bool last_in(const regval_t *t, uint16_t n, uint8_t reg, uint16_t *val)
  {
 diff --git a/drivers/rf/fd6818/fd6818.h b/drivers/rf/fd6818/fd6818.h
-index 659d1d3..b6df037 100644
+index 659d1d3..86c75c6 100644
 --- a/drivers/rf/fd6818/fd6818.h
 +++ b/drivers/rf/fd6818/fd6818.h
 @@ -90,9 +90,12 @@ typedef struct {
@@ -198,7 +208,7 @@ index 659d1d3..b6df037 100644
 +#define FD6818_FREQ_SCAN_EN		0x0001u
 +#define FD6818_FREQ_SCAN_BUSY		0x8000u
 +#define FD6818_FREQ_SCAN_HI_MASK	0x07FFu
-+#define FD6818_SUBAUDIO_SCAN		0x0300u
++#define FD6818_SUBAUDIO_SCAN		0x8300u	// b15 sub-audio block on + b9:8 broadband CTCSS/DCS scan (RX-only)
 +
  // 0x30 states: always through idle between RX and TX (8.3). RX and TX are requests to fd6818_set_state: the variant's
  // sequence ends in these words but may write more before them. dev->state holds the last word written
@@ -225,7 +235,7 @@ index 659d1d3..b6df037 100644
  // The air band AM set-up (true) or back to FM (false), the radio's own sequence (hardware-dm32.md 8.7). On: 0x47 to
  // the AM output, the variant's AM 0x48 if it has one, 0x13 to full gain, 0x4A to its AM word and the gain loop reset.
 diff --git a/tests/host/fd6818Test.c b/tests/host/fd6818Test.c
-index 85d5bd2..1a4d338 100644
+index 85d5bd2..624a9b5 100644
 --- a/tests/host/fd6818Test.c
 +++ b/tests/host/fd6818Test.c
 @@ -35,6 +35,8 @@ static struct {
@@ -248,7 +258,7 @@ index 85d5bd2..1a4d338 100644
  			if ((chip.shift & 0x7Fu) == FD6818_REG_CSS_STATUS && chip.css) {
  				chip.out = chip.css();
  			}
-@@ -961,6 +967,81 @@ static void test_scan_dcs(void)
+@@ -961,6 +967,82 @@ static void test_scan_dcs(void)
  	CHECK(chip.protocol_errors == 0);
  }
  
@@ -293,11 +303,12 @@ index 85d5bd2..1a4d338 100644
 +	CHECK(fd6818_freq_copy_poll_hz(&dev) == 0);
 +	chip.freq_lo_changes = false;
 +
-+	// Tone scan switches 0x32 off and 0x51 to broadband scan, leaving chip in RX.
++	// Tone scan switches 0x32 off, arms DCS bit rate in 0x07 and 0x51 to broadband scan (0x8300), leaving chip in RX.
 +	CHECK(fd6818_freq_copy_tone_begin(&dev, &snap));
 +	CHECK(snap.active && snap.tone_active);
 +	CHECK(chip.regs[FD6818_REG_FREQ_SCAN_CTRL] == orig_r32);
 +	CHECK(chip.regs[FD6818_REG_SUBAUDIO] == FD6818_SUBAUDIO_SCAN);
++	CHECK(chip.regs[FD6818_REG_CTCSS_FREQ] == (0x2000u | 0x0AD7u));
 +	CHECK(dev.state == FD6818_STATE_RX);
 +
 +	// Re-arming seek restores 0x51 before re-enabling 0x32 while keeping original snapshot.
@@ -330,7 +341,7 @@ index 85d5bd2..1a4d338 100644
  static void check_weak_rx(const fd6818_variant_t *v, uint16_t normal, uint16_t raised)
  {
  	fd6818_t dev;
-@@ -1035,6 +1116,7 @@ int main(void)
+@@ -1035,6 +1117,7 @@ int main(void)
  	check_weak_rx(&fd6818_variant_default, 0x037E, 0x03BF);
  	check_weak_rx(&fd6818_variant_b_dmr6943, 0x03DF, 0x03FF);
  	test_scan_dcs();
