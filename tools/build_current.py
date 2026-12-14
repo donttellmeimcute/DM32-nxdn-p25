@@ -644,6 +644,7 @@ def main():
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'factory-centered-scroll-ci.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-radio-id-voice.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-reply-status.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-open-dgid.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Pack the final generated UI assets, without dropping languages or visual styles.
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)
