@@ -67,6 +67,7 @@ def main():
         (tree / "config" / "variants" / f"{variant}.mk").write_text("\n".join(config) + "\n", encoding="utf-8")
         subprocess.run([
             "make", f"-j{args.jobs}", "BOARD=dm32", f"VARIANT={variant}", f"CROSS={args.cross}",
+            *(["LTO=1"] if set(MODES).issubset(modes) else []),
             "RFOUNDRY_PRESET=custom", f"GITVERSION={args.git[:8]}", "GITDIRTY=",
             f"RFOUNDRY_GIT_TIME={commit_time}", "all", "stack-check",
         ], cwd=tree, check=True)

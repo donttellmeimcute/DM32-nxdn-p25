@@ -621,6 +621,14 @@ def main():
 	if args.weak_uhf_rx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'upper-uhf-headroom.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'fd6818-dcs-turnoff.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-airband-unmute.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'dcs-qualified-release.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'capacity-plus.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'air-grid-dtmf.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'easy-controls.patch', cwd=tree)
+	# Keep all existing styles and use the supported size optimization on full images.
+	for patch in ('factory-centered-scroll.patch', 'factory-centered-scroll-tests.patch'):
+		run('git', 'apply', '--binary', '-C1', PATCH_DIR / patch, cwd=tree)
 	# Optional overlays are independent of the shipped presets. Keep explicit selections
 	# and fail the build on overflow rather than switching off an existing mode.
 	if 'saver' in extra:
@@ -639,7 +647,11 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'link-ysf-m17.patch', cwd=tree)
 	if 'units' in extra:
 		run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'units-setting.patch', cwd=tree)
+	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'factory-centered-scroll-ci.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
+	# Pack the final generated UI assets, without dropping languages or visual styles.
+	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'lossless-ui-decode.patch', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)
@@ -688,7 +700,7 @@ def main():
 		options['REPEATER_LIST'] = 'y'
 	if 'link' in extra and 'ysf' not in disabled:
 		options['YSF_WIRESX'] = 'y'
-	lto_options = ('LTO=1',) if args.lto else ()
+	lto_options = ('LTO=1',) if args.lto or args.variant == 'full' else ()
 	run('make', '-j%d' % args.jobs, 'BOARD=dm32', 'CROSS=' + args.cross, 'GITVERSION=' + version,
 	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options, *lto_options,
 	    *(f'CONFIG_{name}={value}' for name, value in options.items()), *dstar_options, *p25_phase2_options, 'all', 'stack-check', cwd=tree)

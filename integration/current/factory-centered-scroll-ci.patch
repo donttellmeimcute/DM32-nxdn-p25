@@ -1,0 +1,11 @@
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -927,3 +927,7 @@ check-classic-ui: uiFlowTestClassic check-bubble-ui
+ 	./uiFlowTestClassic --classic
++	./uiFlowTestClassic --factory-centered
++	./uiFlowTestClassic --scroll
++	./uiFlowTestBubbleCompact --factory-centered
++	./uiFlowTestBubbleCompact --scroll
+ 
+ .PHONY: check-bubble-ui

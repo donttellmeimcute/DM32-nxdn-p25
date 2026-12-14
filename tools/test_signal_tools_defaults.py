@@ -23,7 +23,8 @@ class SignalToolsDefaultsTest(unittest.TestCase):
 
     def test_extensions_preserve_the_default_mode_selection(self):
         defaults = self.command()
-        self.assertNotIn("LTO=1", defaults)
+        self.assertIn("LTO=1", defaults)
+        self.assertNotIn("LTO=1", self.command("--variant", "dmr-fm"))
         self.assertIn("LTO=1", self.command("--lto"))
         for name, flag in (("p25-gps", "P25_GPS"), ("p25-alias", "P25_ALIAS"),
                            ("dstar-gps", "DSTAR_GPS"), ("ysf-gps", "YSF_GPS"),

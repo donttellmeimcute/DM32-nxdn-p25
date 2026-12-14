@@ -1,0 +1,177 @@
+diff --git a/core/ui/font.h b/core/ui/font.h
+index 24d7707..3439bea 100644
+--- a/core/ui/font.h
++++ b/core/ui/font.h
+@@ -81,7 +81,8 @@ extern const font_t font_9x18;
+ 
+ // Rows of a glyph from row *top of the cell, *rows of them (0 for a space), or NULL for a byte the font can't draw
+ // (shown as a box) or a missing extra
+-const uint8_t *font_glyph(const font_t *f, uint8_t c, int *top, int *rows);
++#define FONT_GLYPH_SCRATCH 128u
++const uint8_t *font_glyph(const font_t *f, uint8_t c, int *top, int *rows, uint8_t scratch[FONT_GLYPH_SCRATCH]);
+ // A Latin-1 byte (0xA0..0xFF) as plain ASCII, the letter without its accent ("\xF3" is 'o'); any other byte as it is
+ char font_fold(char c);
+ 
+diff --git a/core/ui/fonts.c b/core/ui/fonts.c
+index 56e4df1..6138519 100644
+--- a/core/ui/fonts.c
++++ b/core/ui/fonts.c
+@@ -67,7 +67,7 @@ char font_fold(char c)
+ 	return (uint8_t)c >= FONT_LATIN1_FIRST ? fold[(uint8_t)c - FONT_LATIN1_FIRST] : c;
+ }
+ 
+-const uint8_t *font_glyph(const font_t *f, uint8_t c, int *top, int *rows)
++const uint8_t *font_glyph(const font_t *f, uint8_t c, int *top, int *rows, uint8_t scratch[FONT_GLYPH_SCRATCH])
+ {
+ 	unsigned slot;
+ 	if (c >= 0x20 && c < 0x7F) {
+@@ -84,7 +84,26 @@ const uint8_t *font_glyph(const font_t *f, uint8_t c, int *top, int *rows)
+ 		return NULL;
+ 	}
+ 	const uint8_t *g = f->bits + f->index[slot];
+-	*top = g[0];
++	*top = g[0] & 127;
+ 	*rows = g[1];
+-	return g + 2;
++	if (!(g[0] & 128u))
++		return g + 2;
++	unsigned len = (unsigned)*rows * ((f->w * f->bpp + 7u) / 8u);
++	if (len > FONT_GLYPH_SCRATCH)
++		return NULL;
++	g += 2;
++	unsigned pos = 0;
++	while (pos < len) {
++		unsigned t = *g++, n = t < 128u ? t + 1u : t - 128u + 3u;
++		if (n > len - pos)
++			return NULL;
++		if (t < 128u) {
++			while (n--) scratch[pos++] = *g++;
++		} else {
++			unsigned dist = *g++ + 1u;
++			if (dist > pos) return NULL;
++			while (n--) { scratch[pos] = scratch[pos - dist]; pos++; }
++		}
++	}
++	return scratch;
+ }
+diff --git a/core/ui/gfx.c b/core/ui/gfx.c
+index 1362d34..69b2686 100644
+--- a/core/ui/gfx.c
++++ b/core/ui/gfx.c
+@@ -5,6 +5,8 @@
+ #include "gfx.h"
+ #include "cjk_font.h"
+ 
++// Framebuffer drawing is single-owner; the scratch is consumed before the next glyph.
++static uint8_t glyph_scratch[FONT_GLYPH_SCRATCH];
+ static uint32_t fb_words[GFX_FB_BYTES / 4];
+ static const hal_display_t *display;
+ static int width, height, bpp, stride;	// stride in bytes
+@@ -360,7 +362,7 @@ static void seg(int x0, int y0, int x1, int y1, int t, color_t fg)
+ static void icon_glyph(const font_t *f, int x, int y, uint8_t c, color_t fg)
+ {
+ 	int top = 0, rows = f->ascent;
+-	if (font_glyph(f, 'H', &top, &rows) == NULL || rows == 0) {
++	if (font_glyph(f, 'H', &top, &rows, glyph_scratch) == NULL || rows == 0) {
+ 		top = 1;
+ 		rows = f->ascent - 1;
+ 	}
+@@ -578,7 +580,7 @@ static int text(const font_t *f, int x, int y, const char *s, color_t fg, bool o
+ 			if (g == NULL)
+ 				gfx_rect(x + 1, y + 1, adv - 2, f->h - 2, fg);	// no glyph: a box
+ 		} else {
+-			g = font_glyph(f, (uint8_t)cp, &top, &rows);
++			g = font_glyph(f, (uint8_t)cp, &top, &rows, glyph_scratch);
+ 			if (g == NULL)
+ 				fallback_glyph(f, x, y, (uint8_t)cp, fg);
+ 		}
+@@ -623,7 +625,7 @@ static int text(const font_t *f, int x, int y, const char *s, color_t fg, bool o
+ 		if (opaque)
+ 			gfx_fill(x, y, f->w, f->h, bg);
+ 		int top, rows;
+-		const uint8_t *g = font_glyph(f, (uint8_t)*s, &top, &rows);
++		const uint8_t *g = font_glyph(f, (uint8_t)*s, &top, &rows, glyph_scratch);
+ 		if (g == NULL) {
+ 			fallback_glyph(f, x, y, (uint8_t)*s, fg);
+ 			continue;
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 2063256..ba9f427 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -192,12 +201,31 @@ static void kawaii_boot(const char *board_name, const char *version, const char
+ 	kawaii_bow(w / 2 - 9, y - 16, ROSE_ACCENT);
+ 	kawaii_star(6, y + 20, ROSE_ACCENT);
+ 	kawaii_star(w - 13, y + side - 25, ROSE_ACCENT);
+-	for (int py = 0; py < side; py++)
+-		for (int px = 0; px < side; px++) {
+-			unsigned i = (unsigned)(py * 192 / side) * 192u + (unsigned)(px * 192 / side);
+-			uint8_t b = kawaii_photo[i / 2u];
+-			gfx_pixel(x + px, y + py, kawaii_photo_palette[(i & 1u) ? b & 15u : b >> 4]);
++	// Decode the original packed pixels into a 256-byte circular history.
++#if CONFIG_SPLASH_IMAGE
++	uint8_t *history = (uint8_t *)ui_render_text();
++#else
++	uint8_t history[256];
++#endif
++	const uint8_t *src = kawaii_photo;
++	unsigned pos = 0;
++	int py = 0;
++	while (pos < 18432u) {
++		unsigned token = *src++, n = token < 128u ? token + 1u : token - 128u + 3u;
++		unsigned dist = token < 128u ? 0u : *src++ + 1u;
++		while (n--) {
++			history[pos & 255u] = dist ? history[(pos - dist) & 255u] : *src++;
++			pos++;
++			if (pos % 96u || py >= side || (unsigned)(py * 192 / side) != pos / 96u - 1u)
++				continue;
++			for (int px = 0; px < side; px++) {
++				unsigned col = (unsigned)(px * 192 / side);
++				uint8_t b = history[(pos - 96u + col / 2u) & 255u];
++				gfx_pixel(x + px, y + py, kawaii_photo_palette[(col & 1u) ? b & 15u : b >> 4]);
++			}
++			py++;
+ 		}
++	}
+ 	int ly = y + side + 12;
+ 	if (line1 != NULL && line1[0]) {
+ 		kawaii_center(ui_layout.small, ly, line1, ROSE_INK);
+diff --git a/tests/host/i18nTest.c b/tests/host/i18nTest.c
+index d253966..8ee2730 100644
+--- a/tests/host/i18nTest.c
++++ b/tests/host/i18nTest.c
+@@ -15,7 +15,8 @@ static int fails;
+ static bool same_glyph(const font_t *f, uint8_t a, uint8_t b)
+ {
+ 	int ta, ra, tb, rb;
+-	const uint8_t *ga = font_glyph(f, a, &ta, &ra), *gb = font_glyph(f, b, &tb, &rb);
++	uint8_t a_scratch[FONT_GLYPH_SCRATCH], b_scratch[FONT_GLYPH_SCRATCH];
++	const uint8_t *ga = font_glyph(f, a, &ta, &ra, a_scratch), *gb = font_glyph(f, b, &tb, &rb, b_scratch);
+ 	return ga != NULL && gb != NULL && ta == tb && ra == rb && memcmp(ga, gb, (size_t)ra * ((f->w * f->bpp + 7u) / 8u)) == 0;
+ }
+ 
+@@ -106,8 +107,9 @@ int main(void)
+ #endif
+ 	// The glyph bytes below the Latin-1 range keep their meaning
+ 	int t, r;
+-	CHECK(font_glyph(&font_8x16, 0x82, &t, &r) != NULL);
+-	CHECK(font_glyph(&font_8x16, 0x90, &t, &r) == NULL);
++	uint8_t scratch[FONT_GLYPH_SCRATCH];
++	CHECK(font_glyph(&font_8x16, 0x82, &t, &r, scratch) != NULL);
++	CHECK(font_glyph(&font_8x16, 0x90, &t, &r, scratch) == NULL);
+ 
+ 	printf("%s i18nTest\n", fails ? "# FAILED" : "# PASSED");
+ 	return fails != 0;
+diff --git a/tests/host/sim/ui_png.c b/tests/host/sim/ui_png.c
+index 1031c6c..60cf8ef 100644
+--- a/tests/host/sim/ui_png.c
++++ b/tests/host/sim/ui_png.c
+@@ -123,7 +123,8 @@ static void sheet_text(int x, int y, const char *s, uint32_t rgb)
+ 	int stride = (f->w + 7) / 8;
+ 	for (; *s; s++, x += f->w) {
+ 		int top, rows;
+-		const uint8_t *g = font_glyph(f, (uint8_t)*s, &top, &rows);
++		uint8_t scratch[FONT_GLYPH_SCRATCH];
++		const uint8_t *g = font_glyph(f, (uint8_t)*s, &top, &rows, scratch);
+ 		if (g == NULL)
+ 			continue;
+ 		for (int r = 0; r < rows; r++)

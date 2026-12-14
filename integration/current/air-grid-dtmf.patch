@@ -1,0 +1,414 @@
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -226,8 +226,8 @@
+ 		hz = radio_bcast_step_hz(sm->set.bcast_step);
+ #endif
+ #if CONFIG_AM_RX
+-	// The 8.33 kHz grid, chosen in Settings, only for the automatic step in the air band (radio_am_step keeps it exact)
+-	if (sm->vfo_step_set == 0 && sm->view.am && sm->set.airband_step == RADIO_AIRBAND_STEP_833 &&
++	// The dedicated 8.33 setting overrides a fixed general step only in the AM air band.
++	if (sm->view.am && sm->set.airband_step == RADIO_AIRBAND_STEP_833 &&
+ 	    radio_am_band(sm->view.ch.rx_hz))
+ 		hz = RADIO_AM_STEP_833;
+ #endif
+@@ -5661,6 +5661,9 @@
+ 			  sm->view.ch.mode == RADIO_MODE_DSTAR ? 6250u :
+ #endif
+ 			  sm->view.ch.bw == RADIO_BW_25K || sm->view.am ? 25000u : RADIO_VFO_STEP_HZ;
++#if CONFIG_AM_RX
++	bool air833 = sm->set.airband_step == RADIO_AIRBAND_STEP_833 && radio_am_capable();
++#endif
+ 	if (kind == SCAN_VFO) {
+ 		if (!sm->view.vfo)
+ 			return;
+@@ -5675,7 +5678,12 @@
+ 					hi_hz = b->hi_hz;
+ 			}
+ 			uint32_t lo = sm->set.scan_lo_hz, hi = sm->set.scan_hi_hz;
+-			if (lo != 0 && hi > lo && hi - lo >= step_hz &&
++			uint32_t min_step = step_hz;
++#if CONFIG_AM_RX
++			if (air833 && radio_am_band(lo) && radio_am_band(hi))
++				min_step = RADIO_AM_STEP_833;
++#endif
++			if (lo != 0 && hi > lo && hi - lo >= min_step &&
+ 			    board_in_band(lo, false) && board_in_band(hi, false)) {
+ 				lo_hz = lo;
+ 				hi_hz = hi;
+@@ -5694,6 +5702,10 @@
+ 			lo_hz += (offset + step_hz - lo_hz % step_hz) % step_hz;
+ 			hi_hz -= (hi_hz % step_hz + step_hz - offset) % step_hz;
+ 		}
++#endif
++#if CONFIG_AM_RX
++		if (air833 && radio_am_band(lo_hz) && radio_am_band(hi_hz))
++			step_hz = RADIO_AM_STEP_833;
+ #endif
+ 		// Endpoints may belong to different receiver bands, but both must be available on this radio.
+ 		if (step_hz == 0 || hi_hz < lo_hz || hi_hz - lo_hz < step_hz ||
+@@ -5722,6 +5734,9 @@
+ 	sc->hi_hz = hi_hz;
+ 	scan_begin(sc, kind, &cfg, now_ms);
+ 	sc->step_hz = step_hz;
++#if CONFIG_AM_RX
++	sc->airband_833 = air833;
++#endif
+ 	sc->vfo_mode = sm->view.ch.mode;
+ #if CODEPLUG_DM32_ZONE_SCAN
+ 	sm->scan_seeking = false;
+@@ -7139,7 +7154,7 @@
+ 	if (sm->view.dtmf != 0) {
+ 		dtmf_end(sm, now_ms);
+ 	}
+-	sm->dtmf_next = 0;
++	sm->dtmf_count = 0;
+ #if CONFIG_DTMF_MEMORY
+ 	sm->dtmf_code[0] = 0;
+ 	sm->dtmf_pos = 0;
+@@ -7162,23 +7177,31 @@
+ 		sm->view.dtmf_ready = true;
+ 		changed(sm);
+ 	}
+-	if (sm->view.dtmf != 0 && !sm->dtmf_held && now_ms - sm->dtmf_on_ms >= RADIO_DTMF_MIN_MS) {
++	// Let a repeater acquire the carrier and any sub-audio before the first
++	// digit. Queue taps during this interval, without extending PTT.
++	bool split = radio_tx_frequency(&sm->view) != sm->view.ch.rx_hz;
++	if (split && now_ms - sm->tx_start_ms < RADIO_DTMF_LEAD_MS)
++		return;
++	uint32_t tone_ms = split ? RADIO_DTMF_RPT_MS : RADIO_DTMF_MIN_MS;
++	uint32_t gap_ms = split ? RADIO_DTMF_RPT_GAP_MS : RADIO_DTMF_GAP_MS;
++	if (sm->view.dtmf != 0 && !sm->dtmf_held && now_ms - sm->dtmf_on_ms >= tone_ms) {
+ 		dtmf_end(sm, now_ms);
+ 	}
+ #if CONFIG_DTMF_MEMORY
+-	if (!sm->view.dtmf && !sm->dtmf_next && sm->dtmf_code[sm->dtmf_pos] &&
+-	    (!sm->dtmf_off_ms || now_ms - sm->dtmf_off_ms >= RADIO_DTMF_GAP_MS)) {
++	if (!sm->view.dtmf && !sm->dtmf_count && sm->dtmf_code[sm->dtmf_pos] &&
++	    (!sm->dtmf_off_ms || now_ms - sm->dtmf_off_ms >= gap_ms)) {
+ 		dtmf_start(sm, sm->dtmf_code[sm->dtmf_pos++], false, now_ms);
+ 		if (!sm->view.dtmf)
+ 			dtmf_cancel(sm, now_ms);
+ 		return;
+ 	}
+ #endif
+-	if (sm->view.dtmf == 0 && sm->dtmf_next != 0 &&
+-			(sm->dtmf_off_ms == 0 || now_ms - sm->dtmf_off_ms >= RADIO_DTMF_GAP_MS)) {
+-		char d = sm->dtmf_next;
+-		sm->dtmf_next = 0;
+-		dtmf_start(sm, d, sm->dtmf_next_held, now_ms);
++	if (sm->view.dtmf == 0 && sm->dtmf_count != 0 &&
++			(sm->dtmf_off_ms == 0 || now_ms - sm->dtmf_off_ms >= gap_ms)) {
++		char d = sm->dtmf_queue[0];
++		sm->dtmf_count--;
++		memmove(sm->dtmf_queue, sm->dtmf_queue + 1, sm->dtmf_count);
++		dtmf_start(sm, d, !sm->dtmf_count && sm->dtmf_next_held, now_ms);
+ 	}
+ }
+ 
+@@ -7189,7 +7212,7 @@
+ 		if (sm->view.dtmf == digit) {
+ 			sm->dtmf_held = false;
+ 		}
+-		if (sm->dtmf_next == digit) {
++		if (sm->dtmf_count && sm->dtmf_queue[sm->dtmf_count - 1] == digit) {
+ 			sm->dtmf_next_held = false;
+ 		}
+ 		if (sm->view.state == RS_TX) {
+@@ -7204,13 +7227,12 @@
+ 	if (sm->view.dtmf == digit && sm->dtmf_held) {
+ 		return;		// the same key again (a repeated edge)
+ 	}
+-	if (sm->dtmf_next != 0) {
+-		return;		// one digit waits already: a third key in the rollover is dropped
+-	}
+-	// Another key down (rollover) ends the digit sounding once it has had its shortest length; this one waits for
+-	// that and the gap
++	// Keep released taps in order. A second key still down in the pending
++	// queue is a chord, not another completed tap.
++	if ((sm->dtmf_count && sm->dtmf_next_held) || sm->dtmf_count == sizeof sm->dtmf_queue)
++		return;
+ 	sm->dtmf_held = false;
+-	sm->dtmf_next = digit;
++	sm->dtmf_queue[sm->dtmf_count++] = digit;
+ 	sm->dtmf_next_held = true;
+ 	dtmf_poll(sm, now_ms);
+ }
+@@ -12525,7 +12547,7 @@
+ 	case RREQ_DTMF:
+ #if CONFIG_DTMF_MEMORY
+ 		if (req->arg & RADIO_DTMF_MEMORY) {
+-			if (dtmf_allowed(sm) && !sm->view.dtmf && !sm->dtmf_next &&
++			if (dtmf_allowed(sm) && !sm->view.dtmf && !sm->dtmf_count &&
+ 			    !sm->dtmf_code[sm->dtmf_pos] && codeplug_dtmf((uint8_t)req->arg, NULL, sm->dtmf_code)) {
+ 				sm->dtmf_pos = 0;
+ 				dtmf_poll(sm, now_ms);
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -550,7 +550,8 @@
+ 	uint8_t dtmf_pos;
+ #endif
+ 	bool dtmf_held;			// the key of the digit sounding (view.dtmf) is still down
+-	char dtmf_next;			// a digit waiting for the one sounding (or the gap) to end, 0 = none
++	char dtmf_queue[8];	// pending manual digits in keypad order
++	uint8_t dtmf_count;
+ 	bool dtmf_next_held;		// ... its key is still down
+ 	uint32_t dtmf_on_ms;		// the digit sounding started
+ 	uint32_t dtmf_off_ms;		// the last digit ended
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -172,6 +172,9 @@
+ typedef enum { RADIO_BATT_OK, RADIO_BATT_LOW, RADIO_BATT_CRITICAL } radio_batt_t;	// = batt_level_t
+ 
+ // DTMF (radio-features.md 3.7)
++#define RADIO_DTMF_LEAD_MS	300	// split FM only, measured from TX start
++#define RADIO_DTMF_RPT_MS	150
++#define RADIO_DTMF_RPT_GAP_MS	100
+ #define RADIO_DTMF_MIN_MS	100	// shortest tone: a quick tap still decodes
+ #define RADIO_DTMF_GAP_MS	60	// shortest pause between two digits: the same digit twice decodes as two
+ #define RADIO_DTMF_SHOWN	8	// digits of this transmission the view keeps (the TX screen shows them)
+diff --git a/core/radio/scan.h b/core/radio/scan.h
+--- a/core/radio/scan.h
++++ b/core/radio/scan.h
+@@ -70,6 +70,7 @@
+ 	// VFO range (inclusive)
+ 	uint32_t lo_hz, hi_hz;
+ 	uint32_t step_hz;	// the sweep's raster stays fixed while the receiver crosses analog-only bands
++	bool airband_833;	// apply the airband override within a mixed sweep
+ 	uint8_t vfo_mode;	// the selected mode, restored on each ordinary stop and on cancel
+ 	// The signal strength floor (scan_level): each stop's lowest reading past the settle, for the last stops
+ 	int16_t stop_min_dbm;
+diff --git a/core/radio/scan.c b/core/radio/scan.c
+--- a/core/radio/scan.c
++++ b/core/radio/scan.c
+@@ -5,6 +5,9 @@
+ #include <string.h>
+ #include "radio/scan.h"
+ #include "config.h"
++#if CONFIG_AM_RX
++#include "radio/radio_am.h"
++#endif
+ 
+ #if CONFIG_SCAN
+ 
+@@ -285,7 +288,7 @@
+ 	return 0;
+ }
+ 
+-static bool first_hz_in_bands(const scan_t *s, uint32_t from, uint32_t step,
++static bool first_integer_hz(const scan_t *s, uint32_t from, uint32_t step,
+ 			      const band_t *bands, uint8_t count, uint32_t *next)
+ {
+ 	// A nuisance frequency excludes at most two adjacent raster points. Mark those near each band's first point;
+@@ -337,6 +340,51 @@
+ 	return found;
+ }
+ 
++// Use the same absolute grid as manual tuning. Repeated integer increments
++// of 8333 Hz drift, so calculate each candidate from a 25 kHz block.
++static bool first_hz_in_bands(const scan_t *s, uint32_t from, uint32_t step,
++			      const band_t *bands, uint8_t count, uint32_t *next)
++{
++#if CONFIG_AM_RX
++	bool exact = step == RADIO_AM_STEP_833;
++	if (exact || (s->airband_833 && from < RADIO_AM_HI_HZ && s->hi_hz >= RADIO_AM_LO_HZ)) {
++		if (!exact && from < RADIO_AM_LO_HZ &&
++		    first_integer_hz(s, from, step, bands, count, next) && *next < RADIO_AM_LO_HZ)
++			return true;
++		bool found = false;
++		for (uint8_t i = 0; i < count; i++) {
++			uint32_t lo = bands[i].lo_hz > from ? bands[i].lo_hz : from;
++			uint32_t hi = bands[i].hi_hz < s->hi_hz ? bands[i].hi_hz : s->hi_hz;
++			if (!exact && lo < RADIO_AM_LO_HZ)
++				lo = RADIO_AM_LO_HZ;
++			if (!exact && hi >= RADIO_AM_HI_HZ)
++				hi = RADIO_AM_HI_HZ - 1u;
++			if (lo > hi)
++				continue;
++			uint32_t block = lo - lo % RADIO_AM_STEP_25K;
++			uint32_t offset = lo - block;
++			unsigned k = offset == 0 ? 0 : offset <= 8333u ? 1 : offset <= 16667u ? 2 : 3;
++			for (unsigned j = 0; j <= SCAN_VFO_NUISANCE_MAX; j++, k++) {
++				uint32_t delta = (k * RADIO_AM_STEP_25K + 1u) / 3u;
++				if (delta > hi - block)
++					break;
++				uint32_t hz = block + delta;
++				if (hz_skipped(s, hz, RADIO_AM_STEP_833))
++					continue;
++				if (!found || hz < *next)
++					*next = hz;
++				found = true;
++				break;
++			}
++		}
++		if (found || exact)
++			return found;
++		from = RADIO_AM_HI_HZ;
++	}
++#endif
++	return first_integer_hz(s, from, step, bands, count, next);
++}
++
+ uint32_t scan_next_hz_in_bands(const scan_t *s, uint32_t hz, uint32_t step, const band_t *bands, uint8_t count)
+ {
+ 	if (step == 0 || s->hi_hz < s->lo_hz || bands == NULL || count == 0)
+diff --git a/tests/host/radioListenBandsTest.c b/tests/host/radioListenBandsTest.c
+--- a/tests/host/radioListenBandsTest.c
++++ b/tests/host/radioListenBandsTest.c
+@@ -585,11 +585,20 @@
+ 	req(RREQ_MODE, RADIO_MODE_FM);
+ 	req(RREQ_VFO_SET, 146520000);
+ 	CHECK(!sm.view.am && sm.view.vfo_step_hz == RADIO_VFO_STEP_HZ);
+-	// A fixed VFO step wins over it
++	// An explicit airband grid wins here without changing the general VFO step.
+ 	req(RREQ_VFO_SET, 118100000);
+ 	req(RREQ_VFO_STEP_SIZE, 12500);
+ 	run(30);
+-	CHECK(sm.view.vfo_step_hz == 12500 && !sm.view.vfo_step_auto);
++	CHECK(sm.view.vfo_step_hz == RADIO_AM_STEP_833 && !sm.view.vfo_step_auto);
++	req(RREQ_VFO_STEP, 1);
++	run(30);
++	CHECK(hw.rx_hz == 118108333);
++	req(RREQ_VFO_STEP, -1);
++	run(30);
++	CHECK(hw.rx_hz == 118100000);
++	req(RREQ_VFO_SET, 146520000);
++	CHECK(sm.view.vfo_step_hz == 12500);
++	req(RREQ_VFO_SET, 118100000);
+ 	req(RREQ_VFO_STEP_SIZE, 0);
+ 	CHECK(sm.view.vfo_step_hz == RADIO_AM_STEP_833);
+ 	// Back to 25 kHz, and a stored value out of range reads as the default
+@@ -1015,6 +1024,42 @@
+ 	CHECK(bc.khz == 90200);
+ 	run(250);
+ 	CHECK(sm.view.scan == SCAN_VFO && bc.khz == 90300);
++}
++
++static void test_air_grid_scan(void)
++{
++	start();
++	req(RREQ_VFO_SET, 118000000);
++	req(RREQ_VFO_STEP_SIZE, 12500);
++	radio_settings_t air = sm.set;
++	air.airband_step = RADIO_AIRBAND_STEP_833;
++	radio_sm_set_settings(&sm, &air, now);
++	scan_range(118000000, 118025000);
++	CHECK(sm.view.scan == SCAN_VFO && hw.rx_hz == 118000000);
++	for (int i = 0; i < 100 && hw.rx_hz == 118000000; i++)
++		run(10);
++	CHECK(hw.rx_hz == 118008333);
++	req(RREQ_SCAN, RSCAN_NUISANCE);
++	CHECK(hw.rx_hz == 118016667);
++	req(RREQ_SCAN, RSCAN_NUISANCE);
++	CHECK(hw.rx_hz == 118025000);
++	req(RREQ_SCAN, RSCAN_NUISANCE);
++	CHECK(hw.rx_hz == 118000000);
++	req(RREQ_SCAN, RSCAN_CANCEL);
++	CHECK(sm.view.scan == SCAN_OFF && hw.rx_hz == 118000000);
++	scan_range(118000000, 118008333);
++	CHECK(sm.view.scan == SCAN_VFO && hw.rx_hz == 118000000);
++	for (int i = 0; i < 100 && hw.rx_hz == 118000000; i++)
++		run(10);
++	CHECK(hw.rx_hz == 118008333);
++	req(RREQ_SCAN, RSCAN_CANCEL);
++	scan_t mixed = { .lo_hz = 107975000, .hi_hz = 137025000, .airband_833 = true };
++	const band_t span = { 107975000, 137025000, false };
++	CHECK(scan_next_hz_in_bands(&mixed, 107987500, 12500, &span, 1) == 108000000);
++	CHECK(scan_next_hz_in_bands(&mixed, 118008333, 12500, &span, 1) == 118016667);
++	CHECK(scan_next_hz_in_bands(&mixed, 136991667, 12500, &span, 1) == 137000000);
++	CHECK(scan_next_hz_in_bands(&mixed, 137000000, 12500, &span, 1) == 137012500);
++	CHECK(!hw.tx_calls);
+ }
+ 
+ static void test_vfo_scan_receive_bands(void)
+@@ -1375,6 +1420,7 @@
+ 	test_low_fm_band();
+ #if CONFIG_SCAN
+ 	test_bcast_scan();
++	test_air_grid_scan();
+ 	test_vfo_scan_receive_bands();
+ #endif
+ #if CONFIG_MONITOR_SCAN
+diff --git a/tests/host/radioFeaturesTest.c b/tests/host/radioFeaturesTest.c
+--- a/tests/host/radioFeaturesTest.c
++++ b/tests/host/radioFeaturesTest.c
+@@ -5296,6 +5296,55 @@
+ 	run(200);
+ }
+ #endif
++static void test_dtmf_repeater(void)
++{
++	start();
++	chans[2].tx_hz = 146340000;
++	req(RREQ_ZONE_POS, 1);
++	req(RREQ_PTT, 1);
++	run(50);
++	CHECK(sm.view.dtmf_ready && sm.view.state == RS_TX);
++	uint32_t keyed = sm.tx_start_ms;
++	const char *digits = "11*2#";
++	for (int i = 0; digits[i]; i++) {
++		dtmf(digits[i], true);
++		dtmf(digits[i], false);
++		run(30);
++	}
++	CHECK(hw.dtmf_n == 0);
++	run(1700);
++	CHECK(hw.dtmf_n == 5 && !memcmp(hw.dtmf_log, digits, 5));
++	CHECK(hw.dtmf_on[0] - keyed >= 300);
++	for (int i = 0; i < 5; i++) {
++		CHECK(hw.dtmf_off[i] - hw.dtmf_on[i] >= 150);
++		if (i)
++			CHECK(hw.dtmf_on[i] - hw.dtmf_off[i-1] >= 100);
++	}
++	req(RREQ_PTT, 0);
++	run(400);
++	req(RREQ_PTT, 1);
++	run(50);
++	dtmf('9', true);
++	dtmf('9', false);
++	req(RREQ_PTT, 0);
++	run(400);
++	req(RREQ_PTT, 1);
++	run(600);
++	CHECK(!hw.dtmf && hw.dtmf_n == 5);
++#if CONFIG_DTMF_MEMORY
++	req(RREQ_PTT, 0);
++	run(400);
++	req(RREQ_PTT, 1);
++	run(50);
++	req(RREQ_DTMF, RADIO_DTMF_MEMORY | 16);
++	run(1500);
++	CHECK(hw.dtmf_n == 9 && !memcmp(hw.dtmf_log + 5, "12#A", 4));
++	CHECK(hw.dtmf_on[5] - sm.tx_start_ms >= 300);
++#endif
++	req(RREQ_PTT, 0);
++	run(400);
++}
++
+ static void test_dtmf(void)
+ {
+ 	hal_radio_t radio_side = fake_radio;
+@@ -5716,6 +5765,7 @@
+ #if CONFIG_DTMF_MEMORY
+ 	test_dtmf_memory();
+ #endif
++	test_dtmf_repeater();
+ 	test_dtmf();
+ 	test_subtone_tail();
+ 	test_dtmf_tail();
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -3132,6 +3132,10 @@
+ 	CHECK(sm.view.state == RS_TX && sm.view.dtmf_ready);
+ 	CHECK(debuglink_radio_feature_op(DL_OP_DTMF, (const uint8_t[]){ 'D', 1 }, 2) == DL_ST_OK);
+ 	run(20);
++	// This VFO was copied from a split repeater channel. The debug link
++	// accepts the key immediately but RF must wait for the same lead as the keypad.
++	CHECK(!dtmf_on && !sm.view.dtmf && sm.view.dtmf_sent == 0);
++	run(RADIO_DTMF_LEAD_MS);
+ 	CHECK(dtmf_on == 'D' && sm.view.dtmf == 'D');
+ 	{
+ 		static char buf[2048];

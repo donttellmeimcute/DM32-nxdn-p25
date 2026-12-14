@@ -21,7 +21,7 @@ class BuildTreeGuards(unittest.TestCase):
                     patch.object(build_current, 'out', side_effect=['eeb1b0ef', '1796523680']), \
                     patch.object(build_current, 'run') as run:
                 build_current.main()
-                applied = [call.args[3] for call in run.call_args_list
+                applied = [call.args[-1] for call in run.call_args_list
                            if call.args[:3] == ('git', 'apply', '--binary')]
                 self.assertEqual(applied.count(build_current.PATCH_DIR / 'weak-uhf-rx.patch'), int(enabled))
 
@@ -33,8 +33,12 @@ class BuildTreeGuards(unittest.TestCase):
                     patch.object(build_current, 'out', side_effect=['eeb1b0ef', '1796523680']), \
                     patch.object(build_current, 'run') as run:
                 build_current.main()
-                applied = [call.args[3].name for call in run.call_args_list
+                applied = [call.args[-1].name for call in run.call_args_list
                            if call.args[:3] == ('git', 'apply', '--binary')]
+                self.assertEqual(applied.count('capacity-plus.patch'), 1)
+                self.assertEqual(applied.count('air-grid-dtmf.patch'), 1)
+                self.assertEqual(applied.count('easy-controls.patch'), 1)
+                self.assertEqual(applied.count('factory-centered-scroll-ci.patch'), 1)
                 tracking = 'p25-phase2-rx-tracking.patch'
                 self.assertEqual(applied.count(tracking), int(bool(options)))
                 if options:

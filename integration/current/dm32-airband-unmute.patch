@@ -1,0 +1,94 @@
+diff --git a/boards/dm32/radio_dm32.c b/boards/dm32/radio_dm32.c
+--- a/boards/dm32/radio_dm32.c
++++ b/boards/dm32/radio_dm32.c
+@@ -984,6 +984,10 @@
+ {
+ 	rx_audio = on;
+ 	rx_gate();
++#if CONFIG_AM_RX
++	if (on)
++		fd6818_am_unmute(&fd);
++#endif
+ 	if (!on) {
+ 		amp(AMP_RADIO, false);	// before the source switch, so the switch doesn't click
+ 	}
+diff --git a/drivers/rf/fd6818/fd6818.h b/drivers/rf/fd6818/fd6818.h
+--- a/drivers/rf/fd6818/fd6818.h
++++ b/drivers/rf/fd6818/fd6818.h
+@@ -230,6 +230,15 @@
+ // air band), and fd6818_am_status on each status reading. Off (from AM): 0x47 to the FM word, 0x13, the AM-specific
+ // 0x48 and 0x4A to what they were before AM; outside AM it writes nothing. fd6818_set_mode ends AM first
+ void fd6818_set_am(fd6818_t *dev, bool am);
++
++// DM-32 air band (hardware-dm32.md 8.7): repeat the AF selection on unmute.
++// A full AM retune here would discard the gain already learned during squelch.
++static inline void fd6818_am_unmute(fd6818_t *dev)
++{
++	if (dev->am && dev->state == FD6818_STATE_RX)
++		fd6818_write(dev, FD6818_REG_AF, FD6818_AF_AM);
++}
++
+ // In AM, one status reading (0x65, 0x67): rssi_dbm gets the gain the loop took off added back, noise the AM squelch
+ // value (fd6818_am_noise), and the gain loop takes its step (writing 0x13 when the gain changes). Outside AM it changes
+ // nothing and returns false
+diff --git a/tests/host/fd6818Test.c b/tests/host/fd6818Test.c
+--- a/tests/host/fd6818Test.c
++++ b/tests/host/fd6818Test.c
+@@ -337,8 +337,43 @@
+ }
+ 
+ // AM receive: its own demodulator output and AF gain, not FM's hotter AF word; FM gives every saved word back
++static void test_am_unmute(void)
++{
++	const fd6818_variant_t *variants[] = { &fd6818_variant_default, &fd6818_variant_b_dmr6943 };
++	for (unsigned k = 0; k < 2; k++) {
++		fd6818_t dev;
++		reset_chip();
++		fd6818_attach_variant(&dev, bus(), variants[k]);
++		fd6818_set_state(&dev, FD6818_STATE_RX);
++		chip.n = 0;
++		fd6818_am_unmute(&dev);
++		CHECK(chip.n == 0);
++		fd6818_set_am(&dev, true);
++		int16_t rssi = -60;
++		uint8_t noise;
++		CHECK(fd6818_am_status(&dev, 46, 222, &rssi, &noise));
++		int atten = fd6818_agc_atten_db(&dev.agc);
++		CHECK(atten > 0);
++		chip.regs[FD6818_REG_AF] = FD6818_AF_FM;
++		chip.n = 0;
++		fd6818_am_unmute(&dev);
++		CHECK(chip.n == 1 && chip.log[0].reg == FD6818_REG_AF && chip.log[0].val == FD6818_AF_AM);
++		CHECK(fd6818_agc_atten_db(&dev.agc) == atten);
++		fd6818_set_state(&dev, FD6818_STATE_IDLE);
++		chip.n = 0;
++		fd6818_am_unmute(&dev);
++		CHECK(chip.n == 0);
++		fd6818_set_am(&dev, false);
++		fd6818_set_state(&dev, FD6818_STATE_RX);
++		chip.n = 0;
++		fd6818_am_unmute(&dev);
++		CHECK(chip.n == 0);
++	}
++}
++
+ static void test_am(void)
+ {
++	test_am_unmute();
+ 	fd6818_t dev;
+ 	reset_chip();
+ 	fd6818_attach(&dev, bus());
+diff --git a/docs/spec/hardware-dm32.md b/docs/spec/hardware-dm32.md
+--- a/docs/spec/hardware-dm32.md
++++ b/docs/spec/hardware-dm32.md
+@@ -1112,7 +1112,9 @@
+ = 0x5450, each AM tune (`fd6818_set_am`, `fd6818_am_status`). Leaving AM writes 0x13 = 0x037E, 0x47 = 0x0140, 0x48 to
+ the variant's FM word and 0x4A as it read before. The AM AF word is a property of the variant: another variant without
+ a documented AM value keeps its previous behavior. The gain loop (`fd6818_agc_step`) runs at each status poll, so its
+-hold counts polls; it starts from full gain at each AM tune and writes 0x13 only when the gain changes. The squelch
++hold counts polls; it starts from full gain at each AM tune and writes 0x13 only when the gain changes. When the
++speaker opens in AM receive, the board reasserts 0x47 = 0x6740 before enabling the amplifier, preserving that gain.
++The register sequence is tested on the host. Received audio quality still requires an on-air comparison. The squelch
+ works on noise_sq plus 17 (`fd6818_am_noise`): level 1 opens under 47, as the chip's own squelch does, and each level is
+ 3 dB tighter; the factory rows are not read. The RSSI shown adds the gain the loop took off back. The RDA5807M runs
+ through the shared HR_C7000 glue (`platform/hrc7000/bcast_hrc.c`)

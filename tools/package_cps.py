@@ -61,6 +61,9 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
         shutil.copyfile(ASSETS / "tier3-dialing.test.mjs", tree / "tests/tier3-dialing.test.mjs")
         subprocess.run(["node", "--test", str(tree / "tests/tier3-dialing.test.mjs")], check=True)
         git("apply", "-C1", str(ASSETS / "p25-adp.patch"))
+        git("apply", str(ASSETS / "capacity-plus.patch"))
+        shutil.copyfile(ASSETS / "capacity-plus.test.mjs", tree / "tests/capacity-plus.test.mjs")
+        subprocess.run(["node", "--test", str(tree / "tests/capacity-plus.test.mjs")], check=True)
         shutil.copyfile(ASSETS / "p25-adp.test.mjs", tree / "tests/p25-adp.test.mjs")
         subprocess.run(["node", "--test", str(tree / "tests/p25-adp.test.mjs")], check=True)
         # The matching package uses the same default signal tools as this firmware.

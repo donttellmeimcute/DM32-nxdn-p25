@@ -1,0 +1,377 @@
+diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
+index c142ef8..20ae649 100644
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -42,3 +42,3 @@ static bool custom_ui_enabled(void)
+ {
+-	return (ui_style == UI_STYLE_BUBBLE_PINK || ui_style >= UI_STYLE_BUBBLE_TAN) && ui_style_available() &&
++	return (ui_style == UI_STYLE_BUBBLE_PINK || (ui_style >= UI_STYLE_BUBBLE_TAN && ui_style <= UI_STYLE_BUBBLE_LIGHT_PINK)) && ui_style_available() &&
+ 	       (ui_theme == UI_THEME_DARK || ui_theme == UI_THEME_LIGHT);
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 1138d1d..3bbbece 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -3627,2 +3627,5 @@ bool ui_app_tick(const radio_view_t *v, uint32_t now_ms)
+ 		hs_diag = false;
++#endif
++	#if CONFIG_UI_KAWAII
++	fast = fast || (stack[sp].scr == SCR_HOME && ui_factory_scroll_active());
+ #endif
+@@ -3633,4 +3636,12 @@ bool ui_app_tick(const radio_view_t *v, uint32_t now_ms)
+ 			ui_st.gps_status = UI_GPS_OFF;
+-			if ((ui_svc_features() & UI_FEAT_GPS) && ui_svc_setting_get(UI_SET_GPS) != 0)
+-				ui_st.gps_status = ui_svc_position(&pos) && pos.fix ? UI_GPS_FIX : UI_GPS_SEARCHING;
++			if ((ui_svc_features() & UI_FEAT_GPS) && ui_svc_setting_get(UI_SET_GPS) != 0) {
++				bool heard = ui_svc_position(&pos);
++				ui_st.gps_status = heard && pos.fix ? UI_GPS_FIX : UI_GPS_SEARCHING;
++#if CONFIG_UI_KAWAII
++				if (ui_svc_setting_get(UI_SET_CLASSIC_STYLE) == UI_STYLE_FACTORY_CENTERED) {
++					if (heard && pos.fix && pos.mode == 3) ui_st.gps_status = UI_GPS_FIX_3D;
++					else if (!heard || (!pos.fix && !pos.in_view && !pos.sats)) ui_st.gps_status = UI_GPS_NO_SATS;
++				}
++#endif
++			}
+ 		}
+@@ -3660,2 +3671,5 @@ void ui_app_draw(void)
+ #endif
++	#if CONFIG_UI_KAWAII
++	ui_factory_scroll_begin();
++	#endif
+ 	draw_screen();
+diff --git a/core/ui/ui_dual.c b/core/ui/ui_dual.c
+index 1e7dab8..46c667c 100644
+--- a/core/ui/ui_dual.c
++++ b/core/ui/ui_dual.c
+@@ -342,3 +342,4 @@ static void pane_fill(uint8_t i)
+ #if CONFIG_UI_KAWAII
+-    if (ui_svc_setting_get(UI_SET_CLASSIC_STYLE) == UI_STYLE_FACTORY &&
++    if ((ui_svc_setting_get(UI_SET_CLASSIC_STYLE) == UI_STYLE_FACTORY ||
++         ui_svc_setting_get(UI_SET_CLASSIC_STYLE) == UI_STYLE_FACTORY_CENTERED) &&
+         (ch.rx_tone.type != TONE_NONE || ch.tx_tone.type != TONE_NONE)) {
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index a7aee33..5d8e091 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9152,2 +9152,3 @@ static const int16_t v_style[] = { UI_STYLE_DEFAULT, UI_STYLE_RADIOFOUNDRY, UI_S
+ #endif
++	UI_STYLE_FACTORY_CENTERED,
+ };
+@@ -9169,2 +9170,3 @@ static const tr_id_t n_style[] = {
+ #endif
++	TRX(SET_VALUE_STYLE_FACTORY_CENTERED, "Factory Centered"),
+ };
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 2063256..84fff49 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -130,2 +130,7 @@ static void cu_compact_palette(void);
+ 
++static bool factory_centered(void)
++{
++	return ui_style == UI_STYLE_FACTORY_CENTERED && ui_style_available();
++}
++
+ static bool centered_home(void)
+@@ -136,3 +141,3 @@ static bool centered_home(void)
+ #endif
+-	return ui_style == UI_STYLE_CENTERED && ui_style_available();
++	return (ui_style == UI_STYLE_CENTERED && ui_style_available()) || factory_centered();
+ }
+@@ -224,2 +229,3 @@ static void kawaii_boot(const char *board_name, const char *version, const char
+ #define centered_home() false
++#define factory_centered() false
+ #endif
+@@ -467,5 +473,5 @@ void ui_layout_init(void)
+ #if CONFIG_UI_KAWAII && CONFIG_FONT_AA && CONFIG_FONT_XL
+-	if (ui_style == UI_STYLE_FACTORY && ui_style_available() && aa && L->large->h < 40)
++	if ((ui_style == UI_STYLE_FACTORY || ui_style == UI_STYLE_FACTORY_CENTERED) && ui_style_available() && aa && L->large->h < 40)
+ 		y += 40 - L->large->h; // Reserve the larger Classic VFO row.
+-	if (ui_style == UI_STYLE_FACTORY && ui_style_available() && aa && w >= 200 && h >= 300)
++	if ((ui_style == UI_STYLE_FACTORY || ui_style == UI_STYLE_FACTORY_CENTERED) && ui_style_available() && aa && w >= 200 && h >= 300)
+ 		y += L->small->h; // Channel name above the same Classic frequency row.
+@@ -494,3 +500,3 @@ void ui_layout_init(void)
+ 		L->activity_h = L->hint_y - L->activity_y;
+-	} else if (centered_home()) {
++	} else if (centered_home() && !factory_centered()) {
+ 		L->strip_h += 4;
+@@ -569,3 +575,3 @@ static bool factory_ui_enabled(void)
+ #if CONFIG_UI_KAWAII
+-    return ui_style == UI_STYLE_FACTORY && ui_style_available();
++    return (ui_style == UI_STYLE_FACTORY || ui_style == UI_STYLE_FACTORY_CENTERED) && ui_style_available();
+ #else
+@@ -765,2 +771,7 @@ static void draw_gps(const font_t *f, int x, int y, color_t color)
+ // of the channel's (the hotspot's M17 mode, while the radio core still has the board in DMR)
++#if CONFIG_UI_KAWAII
++static void factory_scroll(const font_t *f, int x, int y, int width,
++                           const char *s, color_t color, uint32_t now,
++                           unsigned slot, bool center);
++#endif
+ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t *s, const char *prefix, const char *name,
+@@ -773,3 +784,3 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
+ 	bool titled = prefix != NULL || name != NULL;
+-	bool centered = centered_home() && !titled;
++	bool centered = centered_home() && !factory_centered() && !titled;
+ 	int ph = L->strip_h - 1;
+@@ -999,5 +1010,18 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
+ 	int gps_width = f->h >= 16 ? 16 : 8;
+-	if (!titled && s->gps_status != UI_GPS_OFF && lx + f->w + gps_width <= rx &&
+-	    (s->gps_status == UI_GPS_FIX || (s->now_ms / 1000u) % 2u == 0))
+-		draw_gps(f, lx + f->w / 2, ty, s->gps_status == UI_GPS_FIX ? sfg : swarn);
++	if ((!titled || factory_centered()) && s->gps_status != UI_GPS_OFF && lx + f->w + gps_width <= rx) {
++		if (factory_centered()) {
++			color_t color = sfg;
++			if (gfx_bpp() != 1 && !ui_theme_is_night(ui_theme) && ui_theme != UI_THEME_BLACK_ORANGE) {
++				switch (s->gps_status) {
++				case UI_GPS_NO_SATS: color = RGB565(255, 48, 48); break;
++				case UI_GPS_SEARCHING: color = RGB565(255, 180, 0); break;
++				case UI_GPS_FIX: color = RGB565(0, 148, 0); break;
++				case UI_GPS_FIX_3D: color = RGB565(0, 255, 0); break;
++				}
++			}
++			draw_gps(f, lx + f->w / 2, ty, color);
++		} else if (s->gps_status == UI_GPS_FIX || s->gps_status == UI_GPS_FIX_3D || (s->now_ms / 1000u) % 2u == 0) {
++			draw_gps(f, lx + f->w / 2, ty, (s->gps_status == UI_GPS_FIX || s->gps_status == UI_GPS_FIX_3D) ? sfg : swarn);
++		}
++	}
+ #endif
+@@ -1015,4 +1039,9 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
+ 	#endif
+-	ui_draw_title(f, 0, y + 1, w, prefix, name, ui_col.fg);
+-	gfx_hline(0, y + f->h + 1, w, ui_col.line);
++#if CONFIG_UI_KAWAII
++    if (factory_ui_enabled() && prefix == NULL && name == v->zone_name)
++        factory_scroll(f, 0, y + 1, w, name, ui_col.fg, s->now_ms, 11u, true);
++    else
++#endif
++    ui_draw_title(f, 0, y + 1, w, prefix, name, ui_col.fg);
++    gfx_hline(0, y + f->h + 1, w, ui_col.line);
+ 	return y + f->h + 2;
+@@ -1577,2 +1606,86 @@ void ui_draw_splash(const char *board_name, const char *version, const char *lin
+ // Shared by Home and the digital call screens; never truncate the numeric frequency.
++/* Factory Classic: fixed precision, clipped, demand-driven marquee. */
++#if CONFIG_UI_KAWAII
++static void factory_freq_text(sbuf_t *b, uint32_t hz)
++{
++    sb_u32(b, hz / 1000000u, 1);
++    sb_chr(b, '.');
++    sb_u32(b, (hz % 1000000u) / 10u, 5);
++}
++
++/* Eight dual-pane fields and four single-pane fields; no text buffers. */
++static struct { uint32_t key, start; } factory_scroll_rows[12];
++static bool factory_scroll_needed;
++bool ui_factory_scroll_active(void) { return factory_scroll_needed; }
++void ui_factory_scroll_begin(void) { factory_scroll_needed = false; }
++
++static void factory_scroll(const font_t *f, int x, int y, int width,
++                           const char *s, color_t color, uint32_t now,
++                           unsigned slot, bool center)
++{
++    if (slot >= 12 || y + f->h > ui_layout.hint_y) return;
++    if (width <= 0) { factory_scroll_rows[slot].key = 0; return; }
++    int tw = gfx_text_width(f, s);
++    if (tw <= width) {
++        factory_scroll_rows[slot].key = 0;
++        gfx_text(f, center ? x + (width - tw) / 2 : x, y, s, color);
++        return;
++    }
++    uint32_t key = 2166136261u ^ (uint32_t)width ^ ((uint32_t)f->w << 16);
++    for (const unsigned char *p = (const unsigned char *)s; *p; ++p)
++        key = (key ^ *p) * 16777619u;
++    key |= 1u;
++    if (factory_scroll_rows[slot].key != key) {
++        factory_scroll_rows[slot].key = key;
++        factory_scroll_rows[slot].start = now;
++    }
++    int overflow = tw - width;
++    uint32_t move = (uint32_t)(overflow + 3) / 4u;
++    uint32_t t = ((now - factory_scroll_rows[slot].start) / 250u) % (12u + move);
++    int shift = t < 6u ? 0 : (int)((t - 6u) * 4u);
++    if (shift > overflow) shift = overflow;
++    factory_scroll_needed = true;
++    gfx_clip(x, y, width, f->h);
++    gfx_text(f, x - shift, y, s, color);
++    gfx_clip_off();
++}
++#ifdef GFX_FIT_TRACE
++/* Test the production scrolling helper, not a duplicate implementation. */
++int ui_factory_scroll_test(void)
++{
++    char buf[32]; sbuf_t b;
++    sb_init(&b, buf, sizeof buf); factory_freq_text(&b, 927600000u);
++    if (strcmp(buf, "927.60000")) return 1;
++    sb_init(&b, buf, sizeof buf); factory_freq_text(&b, 854212500u);
++    if (strcmp(buf, "854.21250")) return 2;
++    const font_t *f = ui_layout.small;
++    const char *long_name = "America-Link Worldwide Talkgroup";
++    const int x = 20, y = 40, w = 80;
++    int overflow = gfx_text_width(f, long_name) - w;
++    if (overflow <= 0) return 3;
++    factory_scroll_rows[0].key = 0;
++    uint32_t times[] = {100, 1600, 1850, 100u + (6u + (uint32_t)(overflow + 3) / 4u) * 250u};
++    for (unsigned k = 0; k < sizeof times / sizeof times[0]; ++k) {
++        uint8_t actual[80 * 32];
++        if (f->h > 32) return 4;
++        gfx_clear(ui_col.bg); ui_factory_scroll_begin();
++        factory_scroll(f, x, y, w, long_name, ui_col.fg, times[k], 0, false);
++        if (!ui_factory_scroll_active()) return 5;
++        for (int j = 0; j < f->h; ++j) for (int i = 0; i < gfx_width(); ++i) {
++            if ((i < x || i >= x + w) && gfx_get_pixel(i, y+j) != ui_col.bg) return 6;
++            if (i >= x && i < x+w) actual[j*w+i-x] = gfx_get_pixel(i,y+j) != ui_col.bg;
++        }
++        int shift = k < 2 ? 0 : k == 2 ? 4 : overflow;
++        gfx_clear(ui_col.bg); gfx_clip(x,y,w,f->h);
++        gfx_text(f,x-shift,y,long_name,ui_col.fg); gfx_clip_off();
++        for(int j=0;j<f->h;++j) for(int i=0;i<w;++i)
++            if(actual[j*w+i] != (gfx_get_pixel(x+i,y+j)!=ui_col.bg)) return 7;
++    }
++    gfx_clear(ui_col.bg); ui_factory_scroll_begin();
++    factory_scroll(f,x,y,w,"FM",ui_col.fg,30000,0,true);
++    return ui_factory_scroll_active() ? 8 : 0;
++}
++#endif
++#endif
++
+ static int factory_frequency(uint32_t hz, int y, int limit, color_t color)
+@@ -1584,3 +1697,3 @@ static int factory_frequency(uint32_t hz, int y, int limit, color_t color)
+ 		sb_init(&b, buf, sizeof buf);
+-		sb_freq(&b, hz);
++		factory_freq_text(&b, hz);
+ 		int w = gfx_width(), fw = gfx_text_width(&classic_digits, buf);
+@@ -1619,3 +1732,3 @@ static int call_line_marked(const font_t *f, int y, const char *text, color_t c,
+ #if CONFIG_UI_KAWAII
+-	if (kawaii())
++	if (kawaii() || factory_centered())
+ 		x = (room - gfx_text_width(f, fit)) / 2;
+@@ -4288,2 +4401,16 @@ static void classic_air_fields(const radio_view_t *v, bool rx, bool tx, char *ta
+ 
++static int factory_home_meter(const radio_view_t *v, const font_t *sm, int y, bool receiving)
++{
++    char buf[32]; sbuf_t b;
++    int w = gfx_width();
++    sb_init(&b, buf, sizeof buf);
++    int16_t dbm = receiving ? v->rssi_dbm : 0;
++    if (dbm) { sb_i32(&b, dbm); sb_str(&b, " dBm"); }
++    else sb_str(&b, "S0");
++    int tw = gfx_text_width(sm, buf);
++    gfx_text(sm, w - tw, y, buf, ui_col.fg);
++    draw_meter(0, y + sm->h / 4, w - tw - sm->w, sm->h / 2, dbm ? dbm : -140);
++    return y + sm->h + 3;
++}
++
+ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+@@ -4359,3 +4486,4 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+         sb_init(&b, buf, sizeof buf); sb_u32(&b, v->channel_number, 1); sb_chr(&b, ' '); sb_str(&b, v->ch.name);
+-        y = call_line(md, y, buf, ui_col.fg) + 2;
++        factory_scroll(md, 0, y, w, buf, ui_col.fg, s->now_ms, 8, factory_centered());
++        y += md->h + 2;
+     }
+@@ -4365,3 +4493,3 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+         if (s->entry) home_entry_text(s, buf, sizeof buf);
+-        else { sb_init(&b, buf, sizeof buf); sb_freq(&b, hz); sb_str(&b, " MHz"); }
++        else { sb_init(&b, buf, sizeof buf); factory_freq_text(&b, hz); }
+         next = call_line(md, y, buf, ui_col.fg) + 2;
+@@ -4369,11 +4497,4 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+     y = next;
+-    // Always reserve signal and power/air fields, not just after a decoded frame.
+-    sb_init(&b, buf, sizeof buf);
+-    int16_t dbm = receiving ? v->rssi_dbm : 0;
+-    if (dbm) { sb_i32(&b, dbm); sb_str(&b, " dBm"); }
+-    else sb_str(&b, "S0");
+-    int tw = gfx_text_width(sm, buf);
+-    gfx_text(sm, w - tw, y, buf, ui_col.fg);
+-    draw_meter(0, y + sm->h / 4, w - tw - sm->w, sm->h / 2, dbm ? dbm : -140);
+-    y += sm->h + 3;
++    // Factory Centered gives mode/power priority below the frequency.
++    if (!factory_centered()) y = factory_home_meter(v, sm, y, receiving);
+     sb_init(&b, buf, sizeof buf); sb_str(&b, mode_word(v)); sb_str(&b, "  ");
+@@ -4387,2 +4508,3 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+     y = call_line(sm, y, buf, ui_col.dim);
++    if (factory_centered()) y = factory_home_meter(v, sm, y, receiving);
+     y = call_line(sm, y, detail, ui_col.dim) + 2;
+@@ -4393,3 +4515,4 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+     sb_str(&b, target[0] ? target : "--");
+-    y = call_line(md, y, buf, ui_col.fg) + 2;
++    factory_scroll(md, 0, y, w, buf, ui_col.fg, s->now_ms, 9, factory_centered());
++    y += md->h + 2;
+     if (denied) {
+@@ -4403,3 +4526,3 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+         if (v->ch.rx_only || v->am || !v->ch.tx_hz) sb_str(&b, "RX only");
+-        else { sb_str(&b, "TX "); sb_freq(&b, radio_tx_frequency(v)); }
++        else { sb_str(&b, "TX "); factory_freq_text(&b, radio_tx_frequency(v)); }
+         y = call_line(sm, y, buf, ui_col.dim) + 2;
+@@ -4424,4 +4547,6 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+         y = call_line(sm, y, rx ? TR(STATE_RECEIVING, "Receiving") : tx ? "Transmitting" : "Last heard", rx ? ui_col.rx : tx ? ui_col.tx : ui_col.dim);
+-        if (rx) y = call_line(md, y, caller, ui_col.rx);
+-        else if (last) y = call_line(md, y, last, ui_col.fg);
++        if (rx || last) {
++            factory_scroll(md, 0, y, w, rx ? caller : last, rx ? ui_col.rx : ui_col.fg, s->now_ms, 10, factory_centered());
++            y += md->h;
++        }
+         else y = call_line(sm, y, receiving ? "Waiting for ID" : "No activity yet", ui_col.dim) + md->h - sm->h;
+@@ -5163,3 +5288,4 @@ static void factory_dual_pane(const radio_view_t *v, const ui_state_t *s, int i,
+     color_t c = tx ? ui_col.tx : rx ? ui_col.rx : ui_col.fg;
+-    char buf[64], fit[64]; sbuf_t b;
++    char buf[64]; sbuf_t b;
++    unsigned slot = (unsigned)i * 4u;
+     gfx_fill(0, y, sm->w + 4, sm->h, sel || rx ? c : ui_col.line);
+@@ -5173,4 +5299,3 @@ static void factory_dual_pane(const radio_view_t *v, const ui_state_t *s, int i,
+     if (p->tx_voice_lock || (rx && p->rx_voice_lock)) x = draw_voice_lock(sm, x, y, ui_col.priv);
+-    gfx_text_fit(sm, p->vfo ? "VFO" : p->name, w - right - x - 3, fit, sizeof fit);
+-    gfx_text(sm, x, y, fit, ui_col.fg); y += sm->h + 1;
++    factory_scroll(sm, x, y, w - right - x - 3, p->vfo ? "VFO" : p->name, ui_col.fg, s->now_ms, slot, factory_centered()); y += sm->h + 1;
+     sb_init(&b, buf, sizeof buf);
+@@ -5180,4 +5305,3 @@ static void factory_dual_pane(const radio_view_t *v, const ui_state_t *s, int i,
+     if (!s->home_no_zone || p->vfo) {
+-        gfx_text_fit(sm, p->zone, w - right - 4, fit, sizeof fit);
+-        gfx_text(sm, 0, y, fit, ui_col.warn);
++        factory_scroll(sm, 0, y, w - right - 4, p->zone, ui_col.warn, s->now_ms, slot + 1u, false);
+     }
+@@ -5187,3 +5311,3 @@ static void factory_dual_pane(const radio_view_t *v, const ui_state_t *s, int i,
+     sb_init(&b, buf, sizeof buf);
+-    if (entry) home_entry_text(s, buf, sizeof buf); else sb_freq(&b, hz);
++    if (entry) home_entry_text(s, buf, sizeof buf); else factory_freq_text(&b, hz);
+     int next = sel && !entry ? factory_frequency(hz, y, end - 2 * sm->h - 3, c) : y;
+@@ -5196,3 +5320,12 @@ static void factory_dual_pane(const radio_view_t *v, const ui_state_t *s, int i,
+     if (p->target[0]) { if (buf[0]) sb_str(&b, "  "); sb_str(&b, p->target); }
+-    gfx_text_fit(sm, buf, w, fit, sizeof fit); gfx_text(sm, 0, y, fit, ui_col.dim); y += sm->h;
++    // Keep the mode detail fixed; give the destination the remaining width.
++    int dw = gfx_text_width(sm, p->detail);
++    if (gfx_text_width(sm, buf) <= w || !p->target[0] || dw + 4 * sm->w >= w) {
++        factory_scroll(sm, 0, y, w, buf, ui_col.dim, s->now_ms, slot + 2u, factory_centered());
++    } else {
++        gfx_text(sm, 0, y, p->detail, ui_col.dim);
++        int at = dw ? dw + sm->w : 0;
++        factory_scroll(sm, at, y, w - at, p->target, ui_col.dim, s->now_ms, slot + 2u, false);
++    }
++    y += sm->h;
+     const char *caller = NULL;
+@@ -5204,3 +5337,3 @@ static void factory_dual_pane(const radio_view_t *v, const ui_state_t *s, int i,
+         else if (rx) sb_str(&b, TR(STATE_RECEIVING, "Receiving"));
+-        gfx_text_fit(sm, buf, w, fit, sizeof fit); gfx_text(sm, 0, y, fit, rx ? ui_col.rx : ui_col.dim);
++        factory_scroll(sm, 0, y, w, buf, rx ? ui_col.rx : ui_col.dim, s->now_ms, slot + 3u, factory_centered());
+     }
+diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
+index 584be8c..a05709a 100644
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -115,3 +115,3 @@ typedef struct {
+ 
+-enum { UI_GPS_OFF, UI_GPS_SEARCHING, UI_GPS_FIX };
++enum { UI_GPS_OFF, UI_GPS_SEARCHING, UI_GPS_FIX, UI_GPS_NO_SATS, UI_GPS_FIX_3D };
+ 
+@@ -307,2 +307,6 @@ void ui_draw_builtin_splash(const char *board_name, const char *version, const c
+ void ui_draw_user_splash(const char *board_name, const char *version, const char *line1, const char *line2);
++#if CONFIG_UI_KAWAII
++bool ui_factory_scroll_active(void);
++void ui_factory_scroll_begin(void);
++#endif
+ void ui_draw_home(const radio_view_t *v, const ui_state_t *s);
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index e927e72..b72eec9 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -539,2 +539,3 @@ enum {
+ #endif
++	UI_STYLE_FACTORY_CENTERED,
+ 	UI_STYLE_COUNT };

@@ -1,0 +1,98 @@
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index e7d5eeb..3613b67 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -2815,3 +2815,4 @@ static bool classic_freq_check(bool tx)
+     const radio_view_t *v = sim_view();
+-    sb_freq(&b, tx ? radio_tx_frequency(v) : v->ch.rx_hz);
++    uint32_t hz = tx ? radio_tx_frequency(v) : v->ch.rx_hz;
++    sb_u32(&b, hz / 1000000u, 1); sb_chr(&b, '.'); sb_u32(&b, (hz % 1000000u) / 10u, 5);
+     int height = sim_text_height(f);
+@@ -3090,3 +3091,3 @@ static void m17_metadata_checks(void)
+ #if CONFIG_UI_KAWAII
+-            if (style == UI_STYLE_FACTORY) end = "expect:shows=Last_heard expect:shows=N0CALL";
++            if (style == UI_STYLE_FACTORY || style == UI_STYLE_FACTORY_CENTERED) end = "expect:shows=Last_heard expect:shows=N0CALL";
+ #endif
+@@ -3376,2 +3377,62 @@ static void bubble_checks(void)
+ 
++#if CONFIG_UI_KAWAII && CONFIG_UI_COLOR
++static void factory_centered_checks(void)
++{
++    const char *const sizes[] = { "240x320", "240x320i10x5" };
++    const char *shots = getenv("FACTORY_CENTERED_SHOTS");
++    for (unsigned g = 0; g < 2; g++) {
++        sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
++        char err[200] = "", issues[1][160], path[256];
++        if (!ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_FACTORY_CENTERED)) {
++            puts("FAIL Factory Centered setting"); fails++; continue;
++        }
++        ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_FACTORY_CENTERED);
++        if (!sim_run("reboot wait:300 expect:screen=home", err, sizeof err) ||
++            ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != UI_STYLE_FACTORY_CENTERED) {
++            printf("FAIL Factory Centered persistence %s: %s\n", sizes[g], err); fails++; continue;
++        }
++        ui_theme_set(UI_THEME_DARK);
++        radio_view_t v = *sim_view();
++        v.ch.mode = RADIO_MODE_FM; v.state = RS_IDLE; v.vfo = false;
++        v.ch.rx_hz = v.ch.tx_hz = 927600000; v.channel_number = 1;
++        strcpy(v.ch.name, "33 cm ASL"); strcpy(v.zone_name, "Ham and RX");
++        ui_state_t st = { .battery_pct=84, .hints=true, .home_hint="OK Menu  * Quick", .volbar=-1 };
++        for (unsigned large = 0; large < 2; large++) {
++            st.large_text = large; st.gps_status = UI_GPS_OFF;
++            ui_draw_home(&v, &st);
++            int x = sim_text_x("1 33 cm ASL");
++            int want = (gfx_width() - gfx_text_width(ui_layout.medium,"1 33 cm ASL"))/2;
++            if (x != want || sim_text_height("927.60000") != 40 || sim_text_x("927.60000") <= 0 || sim_layout_issues(issues, 1)) {
++                printf("FAIL Factory Centered layout %s large=%u x=%d expected=%d freq height=%d %s\n", sizes[g], large, x, want, sim_text_height("927.60000"), sim_layout_issues(issues,1) ? issues[0] : ""); fails++;
++            }
++#if CONFIG_GPS
++            color_t off[240*40]; int sw=gfx_width(), sh=ui_layout.strip_h;
++            for (int yy=0; yy<sh; yy++) for(int xx=0;xx<sw;xx++) off[yy*sw+xx]=gfx_get_pixel(xx,yy);
++            for (unsigned gps=UI_GPS_SEARCHING;gps<=UI_GPS_FIX_3D;gps++) {
++                st.gps_status=gps; ui_draw_home(&v,&st); int changes=0;
++                color_t expected=gps==UI_GPS_FIX?RGB565(0,148,0):gps==UI_GPS_FIX_3D?RGB565(0,255,0):gps==UI_GPS_NO_SATS?RGB565(255,48,48):RGB565(255,180,0);
++                for (int yy=0; yy<sh; yy++) for(int xx=0;xx<sw;xx++)
++                    if (off[yy*sw+xx]!=gfx_get_pixel(xx,yy) && gfx_get_pixel(xx,yy)==expected) changes++;
++                if (!changes) { printf("FAIL Factory Centered GPS %s large=%u gps=%u\n",sizes[g],large,gps); fails++; }
++                if (shots) { snprintf(path,sizeof path,"%s/factory-centered-%u-%u-%u.png",shots,g,large,gps); sim_save_png(path,2); }
++                st.now_ms=1000; ui_draw_home(&v,&st); int steady=0;
++                for (int yy=0; yy<sh; yy++) for(int xx=0;xx<sw;xx++)
++                    if (off[yy*sw+xx]!=gfx_get_pixel(xx,yy) && gfx_get_pixel(xx,yy)==expected) steady++;
++                if (steady!=changes) { puts("FAIL Factory Centered GPS blink"); fails++; }
++                st.now_ms=0;
++            }
++#endif
++        }
++        // Original style remains available and remains left aligned.
++        ui_visual_style_set(UI_STYLE_FACTORY); ui_draw_home(&v,&st);
++        if (sim_text_x("1 33 cm ASL") != 0) { puts("FAIL original Factory Classic alignment"); fails++; }
++        // Verify that the new enum does not accidentally activate the Bubble range.
++        ui_visual_style_set(UI_STYLE_FACTORY_CENTERED); ui_draw_home(&v,&st);
++        if (sim_text_height("927.60000") != 40) { puts("FAIL Factory Centered frequency"); fails++; }
++        if (shots) { snprintf(path,sizeof path,"%s/factory-centered-original-%u.png",shots,g); ui_visual_style_set(UI_STYLE_FACTORY); ui_draw_home(&v,&st); sim_save_png(path,2); }
++    }
++    if (!fails) puts("Factory Centered: persistent setting, centered name/frequency, large/small text, four steady GPS colors and original Classic verified on both geometries");
++}
++#endif
++
+ int main(int argc, char **argv)
+@@ -3379,2 +3440,5 @@ int main(int argc, char **argv)
+     (void)argc; (void)argv;
++#if CONFIG_UI_KAWAII && CONFIG_UI_COLOR
++    if (argc > 1 && !strcmp(argv[1], "--factory-centered")) { factory_centered_checks(); return fails != 0; }
++#endif
+ #if CONFIG_UI_KAWAII && CONFIG_UI_COLOR && CONFIG_UI_BUBBLES
+@@ -3387,2 +3451,13 @@ int main(int argc, char **argv)
+     if (argc > 1 && !strcmp(argv[1], "--menu-icons")) { factory_menu_icon_checks(); return fails != 0; }
++    if (argc > 1 && !strcmp(argv[1], "--scroll")) {
++        extern int ui_factory_scroll_test(void);
++        const char *sizes[] = {"240x320", "240x320i10x5"};
++        for (unsigned i = 0; i < 2; ++i) {
++            sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
++            int rc = ui_factory_scroll_test();
++            printf("%s scroll clipping/timing/frequency [%s]: %d\n", rc ? "FAIL" : "PASS", sizes[i], rc);
++            if (rc) ++fails;
++        }
++        return fails != 0;
++    }
+     if (argc > 1 && !strcmp(argv[1], "--classic")) {
