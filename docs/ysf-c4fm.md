@@ -379,6 +379,14 @@ Yaesu documents that an AUTO-mode radio adopts the open node's nonzero
 subcode, and that Portable Digital Node mode does not use this setting.
 The manual does not identify the on-air field that carries the subcode.
 
+The receiver also recognizes the longer repeater replies documented in
+[RadioFoundry PR #999's YSF notes](https://github.com/lycanananas/RadioFoundry/blob/a451a2e63a98f8d0464f2b8d72627d78399fe300/docs/spec/ysf-app.md#52-status-connect-and-disconnect-replies).
+The reported status opcode is `5D 52 5F 26`; connect and disconnect share
+`5D 42 5F 26`. The node ID begins at byte 23, and the documented states
+`12` and `15` mean unlinked and linked. The DM32 regression uses the
+published, anonymized capture-derived layout. A live RF exchange with
+the DM32 and a Yaesu node remains unverified.
+
 For a radio capture, the debug link's `view ysf` includes the WIRES-X
 request state and any recorded frame progress. After a complete,
 checksum-valid single-block Data FR message with the `5D xx 5F` prefix, it

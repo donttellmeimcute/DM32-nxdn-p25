@@ -1,0 +1,122 @@
+diff --git a/core/ysf/ysf_wiresx.c b/core/ysf/ysf_wiresx.c
+index 1596b6d..a4bb648 100644
+--- a/core/ysf/ysf_wiresx.c
++++ b/core/ysf/ysf_wiresx.c
+@@ -82,20 +82,41 @@ static bool read_message(ysf_wx_rx_t *rx, unsigned len, ysf_wx_reply_t *reply)
+ 	if (end < 4 || data[1] != 0x5d || data[3] != 0x5f)
+ 		return false;
+ 	rx->checked_len = (uint16_t)(end + 2u);
+-	if (end < 36 || data[4] != 0x26 || (data[2] != 0x51 && data[2] != 0x41) ||
+-	    data[35] < '0' || data[35] > '3')
++	if (data[4] != 0x26)
+ 		return false;
++
++	const uint8_t opcode = data[2];
++	const bool long_reply = opcode == 0x52 || opcode == 0x42;
++	if (!long_reply && opcode != 0x51 && opcode != 0x41)
++		return false;
++	// The repeater replies documented in RadioFoundry PR #999 have
++	// 18 extra bytes before the node ID and report linked as "15".
++	const unsigned node = long_reply ? 23 : 5;
++	const unsigned state = node + 30;
++	if (end <= state)
++		return false;
++	uint8_t status = data[state];
++	if (long_reply) {
++		if (data[state - 1] != '1' || (status != '2' && status != '5'))
++			return false;
++		if (status == '5')
++			status = '3';
++	} else if (status < '0' || status > '3') {
++		return false;
++	}
++
+ 	memset(reply, 0, sizeof(*reply));
+-	if (!read_id(data + 5, &reply->node_id))
++	if (!read_id(data + node, &reply->node_id))
+ 		return false;
+-	reply->command = data[2] == 0x51 ? YSF_WX_DX : YSF_WX_LINK;
+-	reply->status = (uint8_t)(data[35] - '0');
++	reply->command = (opcode == 0x51 || opcode == 0x52) ? YSF_WX_DX : YSF_WX_LINK;
++	reply->status = (uint8_t)(status - '0');
+ 	if (reply->status == YSF_WX_LINKED) {
+-		if (end < 57 || !read_id(data + 36, &reply->room))
++		const unsigned room = state + 1;
++		if (end < room + 21 || !read_id(data + room, &reply->room))
+ 			return false;
+-		read_text(reply->name, data + 41, sizeof(reply->name) - 1);
++		read_text(reply->name, data + room + 5, sizeof(reply->name) - 1);
+ 	}
+-	read_text(reply->node, data + 10, sizeof(reply->node) - 1);
++	read_text(reply->node, data + node + 5, sizeof(reply->node) - 1);
+ 	return true;
+ }
+ 
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 4e23e4e..4bb7a80 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13305,8 +13305,9 @@ static void wx_reply_on_air(uint8_t code, uint8_t status, uint8_t sc, unsigned b
+ {
+ 	uint8_t reply[140], csd[20], air[YSF_FRAME_BYTES];
+ 	const bool short_dx = code == 0x71;
+-	const unsigned end = short_dx ? 15 : code == 0x51 ? 127 : 89;
+-	ysf_fich f = { .dt = YSF_DT_DATA_FR, .ft = short_dx ? 1 : code == 0x51 ? 4 : 3,
++	const bool long_reply = code == 0x52 || code == 0x42;
++	const unsigned end = short_dx ? 15 : long_reply ? 125 : code == 0x51 ? 127 : 89;
++	ysf_fich f = { .dt = YSF_DT_DATA_FR, .ft = 1 + (end + 21) / 40,
+ 		       .cs = YSF_CS_CSD, .sc = sc };
+ 
+ 	memset(reply, ' ', sizeof(reply));
+@@ -13314,7 +13315,17 @@ static void wx_reply_on_air(uint8_t code, uint8_t status, uint8_t sc, unsigned b
+ 	reply[1] = 0x5d;
+ 	reply[2] = code;
+ 	reply[3] = 0x5f;
+-	if (!short_dx) {
++	if (long_reply) {
++		// Capture-derived layout with anonymized names from RadioFoundry PR #999.
++		reply[0] = 0xf0;
++		reply[4] = 0x26;
++		memcpy(reply + 5, "ABCDE12]ul \x1c" "0W", 14);
++		memcpy(reply + 23, "54321N0RPT-RPT ", 15);
++		reply[52] = '1';
++		reply[53] = status;
++		if (status == '5')
++			memcpy(reply + 54, "27784COUNTRY-ROOM", 17);
++	} else if (!short_dx) {
+ 		reply[4] = 0x26;
+ 		memcpy(reply + 5, "01234YSFNODE   ", 15);
+ 		reply[35] = status;
+@@ -13427,6 +13438,32 @@ static void test_ysf_wiresx(void)
+ 	wx_reply_on_air(0x41, '2', 0, 0);
+ 	radio_get_ysf_wx(&wx);
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_UNLINKED && wx.room == 0);
++
++	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz));
++	run(1500);
++	wx_reply_on_air(0x52, '5', 0, WX_TEST_BAD_CHECKSUM);
++	wx_reply_on_air(0x52, '4', 0, 0);  // Unknown long-form status.
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
++	wx_reply_on_air(0x52, '5', 0, 0);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_LINKED && wx.node_id == 54321 && wx.room == 27784 &&
++	      !strcmp(wx.node, "N0RPT-RPT") && !strcmp(wx.name, "COUNTRY-ROOM"));
++	run(20100);
++
++	CHECK(radio_req_ysf_wx(YSF_WX_LINK, 27784, hz));
++	run(1500);
++	wx_reply_on_air(0x42, '5', 0, 0);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_LINKED && wx.room == 27784);
++	run(6100);
++
++	CHECK(radio_req_ysf_wx(YSF_WX_UNLINK, 0, hz));
++	run(1500);
++	wx_reply_on_air(0x42, '2', 0, 0);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_UNLINKED && wx.node_id == 54321 && !wx.room && !wx.name[0]);
++	run(6100);
++
+ 	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz));
+ 	// A late discovery reply should survive the shorter link-command timeout.
+ 	run(12000);
