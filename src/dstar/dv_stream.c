@@ -149,9 +149,12 @@ static void receive_slow(dstar_stream_t *r)
 			r->data_discard = true;
 			return;
 		}
-		receive_data(r, r->slow_first + 1, n < 2 ? n : 2);
-		if (n > 2)
-			receive_data(r, slow, n - 2);
+		uint8_t payload[5];
+		memcpy(payload, r->slow_first + 1, 2);
+		memcpy(payload + 2, slow, 3);
+		if (r->ops.simple_data)
+			r->ops.simple_data(payload, n, r->ctx);
+		receive_data(r, payload, n);
 		return;
 	}
 	if (!r->ops.message || type < 0x40 || type > 0x43)

@@ -16,6 +16,8 @@ static const uint8_t voice_a[DSTAR_VOICE_BYTES] = { 0x37, 0xad, 0x7c, 0x4e, 0, 0
 static const uint8_t voice_b[DSTAR_VOICE_BYTES] = { 0x49, 0xac, 0x05, 0x11, 0x82, 0x34, 0xde, 0xe2, 0x31 };
 
 struct trace {
+	unsigned blocks, used;
+	uint8_t payload[64];
 	unsigned starts, late, voices, ends, messages, lines, line_length;
 	char message[DSTAR_MESSAGE_CHARS + 1];
 	uint8_t line[DSTAR_SLOW_LINE_BYTES];
@@ -174,6 +176,69 @@ static void slow_bytes(dstar_stream_t *r, const uint8_t *bytes, size_t length, u
 		bytes += n;
 		length -= n;
 	}
+}
+
+static void simple_data(const uint8_t *bytes, unsigned length, void *ctx)
+{
+	struct trace *t = ctx;
+	assert(length >= 1 && length <= 5);
+	assert(t->used + length <= sizeof t->payload);
+	memcpy(t->payload + t->used, bytes, length);
+	t->used += length;
+	t->blocks++;
+}
+
+static void test_simple_data(void)
+{
+	static const uint8_t payload[] = {'H', 'i', 0x66, 0xa2, '!'};
+	uint8_t block[6] = {0};
+	assert(!dstar_simple_block(block, payload, 0));
+	assert(!dstar_simple_block(block, payload, 6));
+	assert(!memcmp(block, (uint8_t[6]){0}, 6));
+
+	dstar_stream_t r;
+	struct trace t = {0};
+	dstar_stream_ops_t ops = hooks;
+	ops.simple_data = simple_data;
+	dstar_stream_init(&r, &ops, &t);
+	opening(&r, &simplex, false, false);
+	frame(&r, voice_a, 0, false);
+	unsigned seq = 1;
+	for (unsigned n = 1; n <= 5; n++) {
+		assert(dstar_simple_block(block, payload, n));
+		assert(block[0] == 0x30 + n && !memcmp(block + 1, payload, n));
+		for (unsigned i = n + 1; i < 6; i++)
+			assert(block[i] == 0x66);
+		unsigned offset = t.used;
+		for (unsigned half = 0; half < 2; half++) {
+			uint8_t air[DSTAR_FRAME_BYTES];
+			assert(t.blocks == n - 1);
+			dstar_frame_encode(air, voice_a, block + half * 3, seq++);
+			feed(&r, air, DSTAR_FRAME_BITS, false);
+		}
+		assert(t.blocks == n && t.used == offset + n);
+		assert(!memcmp(t.payload + offset, payload, n));
+	}
+	assert(t.lines == 0);
+	// The line parser discarded the high byte. Raw delivery continues across sync.
+	static const uint8_t text[] = "HELLO WORLD, THIS IS SIMPLE DATA\r";
+	slow_bytes(&r, text, sizeof text - 1, &seq);
+	assert(t.used == 15 + sizeof text - 1 && !memcmp(t.payload + 15, text, sizeof text - 1));
+	static const uint8_t gps[] = "$GPRMC,1\r";
+	slow_bytes(&r, gps, sizeof gps - 1, &seq);
+	assert(t.lines == 1 && t.line_length == sizeof gps - 1 && !memcmp(t.line, gps, t.line_length));
+	assert(!memcmp(t.payload + t.used - t.line_length, gps, t.line_length));
+
+	unsigned before = t.blocks;
+	for (unsigned n = 0; n <= 6; n += 6) {
+		block[0] = 0x30 + n;
+		for (unsigned half = 0; half < 2; half++) {
+			uint8_t air[DSTAR_FRAME_BYTES];
+			dstar_frame_encode(air, voice_a, block + half * 3, seq++);
+			feed(&r, air, DSTAR_FRAME_BITS, false);
+		}
+	}
+	assert(t.blocks == before);
 }
 
 static void test_data_boundaries(void)
@@ -421,6 +486,7 @@ static void test_channel_words(void)
 int main(void)
 {
 	test_metadata();
+	test_simple_data();
 	test_data_boundaries();
 	test_conversation(false);
 	test_conversation(true);

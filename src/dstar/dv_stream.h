@@ -25,6 +25,9 @@ typedef struct {
 	void (*message)(const char text[DSTAR_MESSAGE_CHARS + 1], void *ctx);
 	void (*data)(const uint8_t *line, unsigned length, void *ctx);
 	void (*late_header)(const dstar_header_t *header, void *ctx);
+	// Each complete 0x31..0x35 payload, including GPS, before line filtering.
+	// The bytes are valid only during this callback. Copy them before returning.
+	void (*simple_data)(const uint8_t *bytes, unsigned length, void *ctx);
 } dstar_stream_ops_t;
 
 typedef struct {

@@ -111,6 +111,16 @@ uint8_t dstar_dprs_packet(uint8_t out[DSTAR_DPRS_BYTES], const uint8_t call[8], 
 	return (uint8_t)n;
 }
 
+bool dstar_simple_block(uint8_t out[6], const uint8_t *payload, unsigned length)
+{
+	if (!length || length > 5u)
+		return false;
+	out[0] = (uint8_t)(0x30u | length);
+	memcpy(out + 1, payload, length);
+	memset(out + 1 + length, 0x66, 5u - length);
+	return true;
+}
+
 void dstar_slow_tx(const uint8_t header[DSTAR_HEADER_WITH_FCS], const dstar_tx_data_t *data,
 	uint8_t sequence, uint8_t cycle, uint8_t slow[DSTAR_SLOW_DATA_BYTES])
 {
@@ -137,9 +147,7 @@ void dstar_slow_tx(const uint8_t header[DSTAR_HEADER_WITH_FCS], const dstar_tx_d
 		unsigned count = data->dprs_len - offset;
 		if (count > 5)
 			count = 5;
-		block[0] = 0x30u | count;
-		memset(block + 1, 0x66, 5);
-		memcpy(block + 1, data->dprs + offset, count);
+		dstar_simple_block(block, data->dprs + offset, count);
 	}
 	memcpy(slow, block + ((sequence & 1u) ? 0u : 3u), DSTAR_SLOW_DATA_BYTES);
 }

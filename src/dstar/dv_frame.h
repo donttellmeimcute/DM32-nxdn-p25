@@ -38,6 +38,10 @@ uint16_t dstar_fcs(const uint8_t *bytes, unsigned length);
 void dstar_slow_header(const uint8_t raw[DSTAR_HEADER_WITH_FCS], uint8_t sequence,
 	uint8_t slow[DSTAR_SLOW_DATA_BYTES]);
 
+// JARL 6.2: one unscrambled simple-data block, including its mini-header.
+// Callers handle reserved characters before framing. Invalid lengths leave out unchanged.
+bool dstar_simple_block(uint8_t out[6], const uint8_t *payload, unsigned length);
+
 // JARL 6.3 and 6.8: message and position share the DV slow-data fields.
 void dstar_slow_tx(const uint8_t header[DSTAR_HEADER_WITH_FCS], const dstar_tx_data_t *data,
 	uint8_t sequence, uint8_t cycle, uint8_t slow[DSTAR_SLOW_DATA_BYTES]);
