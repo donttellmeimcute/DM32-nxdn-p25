@@ -112,12 +112,31 @@ def check_wiresx_downlink(directory, modem, deviation):
             command.append(capture)
         return subprocess.check_output(command, text=True, timeout=30)
 
+    def expect_checked(output, expected_header, expected_length):
+        prefix = "WIRES-X checked: DG-ID 00 bytes="
+        lines = [line for line in output.splitlines() if line.startswith("WIRES-X checked:")]
+        if len(lines) != 1 or not lines[0].startswith(prefix):
+            raise SystemExit(f"WIRES-X: expected one checked DG-ID 00 message\n{output}")
+        payload = bytes.fromhex(lines[0][len(prefix):])
+        if (len(payload) != expected_length or payload[1:5] != bytes.fromhex(expected_header)
+                or payload[-2] != 3 or sum(payload[:-1]) % 256 != payload[-1]):
+            raise SystemExit(f"WIRES-X: checked message disagrees with the gateway fixture\n{output}")
+
+    control = replay_dir / "wiresx-short-control.ysf"
+    subprocess.run([directory / "mmdvm-host-ysf", host_mode, directory / "wiresx-short-control.ysfd",
+                    control], check=True, timeout=30)
+    control_log = replay(control)
+    expect_checked(control_log, "5d715f20", 17)
+    if "WIRES-X RX:" in control_log:
+        raise SystemExit(f"WIRES-X: short control was recognized as a reply\n{control_log}")
+
     def expect_reply(frames, command, status, room):
         output = replay(frames)
         replies = [line for line in output.splitlines() if line.startswith("WIRES-X RX:")]
         expected = f"WIRES-X RX: command {command} status {status} node 43683 room {room:05}"
         if replies != [expected]:
             raise SystemExit(f"{frames.name}: expected {expected}\n{output}")
+        expect_checked(output, "5d515f26" if command == 1 else "5d415f26", 129 if command == 1 else 91)
 
     for request, command, status, room in ((1, 1, 2, 0), (2, 2, 3, 12345), (3, 2, 2, 0)):
         packets = directory / f"wiresx-reply-{request}.ysfd"
@@ -142,7 +161,8 @@ def check_wiresx_downlink(directory, modem, deviation):
     damaged.write_bytes(bad_reply)
     capture = replay_dir / "wiresx-reply-observed.ysf"
     output = replay(damaged, capture)
-    if "WIRES-X RX:" in output or not any(line.endswith("DCH rejects=1") for line in output.splitlines()):
+    if ("WIRES-X RX:" in output or "WIRES-X checked:" in output
+            or not any(line.endswith("DCH rejects=1") for line in output.splitlines())):
         raise SystemExit(f"WIRES-X: RX accepted a damaged DX payload or missed the DCH failure\n{output}")
     observed = [line for line in output.splitlines() if line.startswith("Data FR:")]
     if not any("FN/FT 1/4" in line and line.endswith("DCH2=invalid") for line in observed):

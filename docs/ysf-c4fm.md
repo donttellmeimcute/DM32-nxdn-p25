@@ -302,7 +302,11 @@ DG-ID and both DCH results for each Data FR frame with a valid FICH, and
 prints recognized WIRES-X replies. Add `--data-fr-output capture.ysf` to
 save the hard-decision 120-byte frames to a new file, including frames
 with a failed DCH CRC. The log marks frames received on a counted
-boundary without a fresh sync as `tracked`.
+boundary without a fresh sync as `tracked`. A `WIRES-X checked:` line
+contains the FICH DG-ID and the complete checksum-valid, single-block
+message in hex, from the sequence byte through ETX and its checksum.
+This includes messages without a recognized reply type. A separate
+`WIRES-X RX:` line reports replies the firmware recognizes.
 
 An existing raw signed 16-bit little-endian 8 kHz discriminator recording
 can go directly to `build/current/tests/host/airSoftmodemTest

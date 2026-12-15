@@ -94,7 +94,7 @@ static bool check_discovery_capture(const char* path, CWiresX& node, int sink, c
 }
 
 // Exercise the gateway's own single-unit DX control, separate from a node reply.
-static bool check_short_control(CWiresX& node, CYSFNetwork& network, int sink)
+static bool check_short_control(CWiresX& node, CYSFNetwork& network, int sink, std::ostream& raw)
 {
 	node.sendConnect(&network);
 	dm32::ysf_wx_rx_t rx{};
@@ -112,8 +112,11 @@ static bool check_short_control(CWiresX& node, CYSFNetwork& network, int sink)
 		frame.dch2_valid = true;
 		if (dm32::ysf_wx_rx_frame(&rx, &frame, &reply))
 			return false;
+		if (!raw.write(reinterpret_cast<const char*>(packet.data()), networkFrame))
+			return false;
 		if (frame.fich.fi == dm32::YSF_FI_COMMUNICATION && frame.fich.fn == 1)
-			observed = frame.fich.ft == 1 && rx.checked_header == 0x5d715f20u;
+			observed = frame.fich.ft == 1 && rx.checked_len == 17 &&
+			           std::memcmp(rx.data + 1, "\x5d\x71\x5f\x20", 4) == 0;
 	}
 	return observed;
 }
@@ -200,7 +203,8 @@ int main(int argc, char** argv)
 			return 7;
 		std::cout << "WIRES-X " << exchange.name << ": 256 sequence inputs accepted and gateway reply decoded\n";
 	}
-	if (!check_short_control(node, network, sink)) {
+	std::ofstream short_control(output / "wiresx-short-control.ysfd", std::ios::binary);
+	if (!short_control || !check_short_control(node, network, sink, short_control)) {
 		std::cerr << "WIRES-X: the gateway's single-unit DX control was not observed\n";
 		return 9;
 	}

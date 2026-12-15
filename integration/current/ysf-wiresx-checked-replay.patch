@@ -1,0 +1,73 @@
+diff --git a/core/radio/radio_ysf.c b/core/radio/radio_ysf.c
+index 276d881..c6111ea 100644
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -388,10 +388,9 @@ static void wx_frame(const ysf_rx_frame_t *f, bool allowed, void *ctx)
+ 	bool last = h->fi == YSF_FI_COMMUNICATION && h->fn == h->ft && h->fn == wx.rx.next &&
+ 		    h->ft == wx.rx.count && h->sc == wx.rx.dgid && h->fn >= 2;
+ 	bool valid = ysf_wx_rx_frame(&wx.rx, f, &wx.reply);
+-	uint32_t header = wx.rx.checked_header;
+-	if (header) {
++	if (wx.rx.checked_len) {
+ 		uint32_t observed = (uint32_t)(h->sc + 1u) << 16 |
+-				    ((header >> 8) & 0xff00u) | (header & 0xffu);
++				    (uint32_t)wx.rx.data[2] << 8 | wx.rx.data[4];
+ 		__atomic_store_n(&wx.observed, observed, __ATOMIC_RELAXED);
+ 	}
+ 	if (expected & YSF_WX_OPEN_DGID)
+diff --git a/core/ysf/ysf_wiresx.c b/core/ysf/ysf_wiresx.c
+index a0b0084..1596b6d 100644
+--- a/core/ysf/ysf_wiresx.c
++++ b/core/ysf/ysf_wiresx.c
+@@ -81,8 +81,7 @@ static bool read_message(ysf_wx_rx_t *rx, unsigned len, ysf_wx_reply_t *reply)
+ 	}
+ 	if (end < 4 || data[1] != 0x5d || data[3] != 0x5f)
+ 		return false;
+-	rx->checked_header = (uint32_t)data[1] << 24 | (uint32_t)data[2] << 16 |
+-			     (uint32_t)data[3] << 8 | data[4];
++	rx->checked_len = (uint16_t)(end + 2u);
+ 	if (end < 36 || data[4] != 0x26 || (data[2] != 0x51 && data[2] != 0x41) ||
+ 	    data[35] < '0' || data[35] > '3')
+ 		return false;
+@@ -102,7 +101,7 @@ static bool read_message(ysf_wx_rx_t *rx, unsigned len, ysf_wx_reply_t *reply)
+ 
+ bool ysf_wx_rx_frame(ysf_wx_rx_t *rx, const ysf_rx_frame_t *f, ysf_wx_reply_t *reply)
+ {
+-	rx->checked_header = 0;
++	rx->checked_len = 0;
+ 	if (f == NULL || f->fich.fi != YSF_FI_COMMUNICATION) {
+ 		rx->next = 0;
+ 		return false;
+diff --git a/core/ysf/ysf_wiresx.h b/core/ysf/ysf_wiresx.h
+index 2d30954..e9418e4 100644
+--- a/core/ysf/ysf_wiresx.h
++++ b/core/ysf/ysf_wiresx.h
+@@ -26,7 +26,7 @@ typedef struct {
+ 
+ typedef struct {
+ 	uint8_t data[260];  // One Data FR block, including padding.
+-	uint32_t checked_header;  // 5D xx 5F xx on a complete checksummed message, else zero.
++	uint16_t checked_len;  // Valid 5D xx 5F message bytes, through the checksum, or zero.
+ 	uint8_t next, count, dgid;
+ } ysf_wx_rx_t;
+ 
+diff --git a/tests/host/airSoftmodemTest.c b/tests/host/airSoftmodemTest.c
+index 13a9463..6bd9cfe 100644
+--- a/tests/host/airSoftmodemTest.c
++++ b/tests/host/airSoftmodemTest.c
+@@ -987,7 +987,14 @@ static void replay_ysf_frame(const ysf_rx_frame_t *f, void *ctx)
+ 		run->blank_routes += !memcmp(f->dch2, "                    ", 20);
+ 	}
+ 	ysf_wx_reply_t reply;
+-	if (ysf_wx_rx_frame(&run->wx, f, &reply))
++	bool decoded = ysf_wx_rx_frame(&run->wx, f, &reply);
++	if (run->wx.checked_len) {
++		printf("WIRES-X checked: DG-ID %02u bytes=", h->sc);
++		for (unsigned i = 0; i < run->wx.checked_len; i++)
++			printf("%02X", run->wx.data[i]);
++		putchar('\n');
++	}
++	if (decoded)
+ 		printf("WIRES-X RX: command %u status %u node %05lu room %05lu\n",
+ 		       reply.command, reply.status, (unsigned long)reply.node_id, (unsigned long)reply.room);
+ }
