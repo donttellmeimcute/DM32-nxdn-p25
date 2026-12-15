@@ -1,0 +1,141 @@
+diff --git a/core/radio/radio_ysf.c b/core/radio/radio_ysf.c
+index c3ee9a2360a36c4059ce68715a36b5aab8ab3e91..276d881a9d9e0213bf695058bc74c9fca64a9b7d 100644
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -491,7 +491,9 @@ void radio_ysf_wx_tick(uint32_t now_ms)
+ 		}
+ 		__atomic_store_n(&wx.ready, false, __ATOMIC_RELEASE);
+ 	}
+-	if (wx.view.state == RADIO_WX_WAITING && now_ms - wx.started_ms >= 6000u) {
++	uint32_t wait_ms = (wx.command & ~YSF_WX_OPEN_DGID) == YSF_WX_DX ?
++			   YSF_WX_FIND_WAIT_MS : YSF_WX_LINK_WAIT_MS;
++	if (wx.view.state == RADIO_WX_WAITING && now_ms - wx.started_ms >= wait_ms) {
+ 		__atomic_store_n(&wx.expected, 0, __ATOMIC_RELEASE);
+ 		uint8_t progress = __atomic_load_n(&wx.progress, __ATOMIC_RELAXED);
+ 		wx.view.rx_dgid = __atomic_load_n(&wx.rejected_dgid, __ATOMIC_RELAXED);
+diff --git a/core/ysf/ysf_wiresx.h b/core/ysf/ysf_wiresx.h
+index d9a08a59cd2d009e604e86fb93f6efb99adc4eec..2d30954756ede95d5eb6910173817878c35d1dd7 100644
+--- a/core/ysf/ysf_wiresx.h
++++ b/core/ysf/ysf_wiresx.h
+@@ -5,6 +5,7 @@
+ #include "ysf_rx.h"
+ 
+ enum { YSF_WX_UNIT = 20, YSF_WX_ID_MAX = 99999 };
++enum { YSF_WX_FIND_WAIT_MS = 20000, YSF_WX_LINK_WAIT_MS = 6000 };
+ // Local request flag, stripped before encoding the WIRES-X command.
+ enum { YSF_WX_OPEN_DGID = 0x80 };
+ 
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+index aea5f50a66772cf1cab7f2c0c3058c8ef55846a6..fee4a662a0aff7e9d2aceeecd54e4e2c352c08c0 100644
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -463,8 +463,11 @@ compatibility with the Radio ID format is unverified.
+ 
+ Use **Quick → 9 WX → Find node** on a YSF channel or VFO with your call
+ sign configured. A request takes about 1.2 seconds. After transmitting,
+-the radio listens for up to six seconds. **No reply** means that no
+-valid response arrived in time. The radio does not retry automatically.
++**Find node** listens for up to 20 seconds. **Connect by ID** and
++**Disconnect** listen for up to six seconds. **No reply** means that no
++valid response arrived in time. Each selection sends one request. The
++[Yaesu FT-991 WIRES-X manual](https://www.yaesu.com/Files/4CB893D7-1018-01AF-FA97E9E9AD48B50C/FT-991_WIRES-X_ENG_1712-C.pdf#page=6)
++documents a 20-second window for finding a local node.
+ Check the node's WIRES-X support, DG-ID, frequencies and deviation.
+ A receive DG-ID of 00 accepts any DG-ID. **Disconnected** with a node
+ name means the node replied and has no active room. **Still linked** means
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index a598447152e34ae846d65482b98e8063a6ea4d34..4e23e4e67e0f37a31c787b2202a32289ef9daf77 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13428,8 +13428,8 @@ static void test_ysf_wiresx(void)
+ 	radio_get_ysf_wx(&wx);
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_UNLINKED && wx.room == 0);
+ 	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz));
+-	// A slow reply is still within six seconds of returning to RX.
+-	run(6100);
++	// A late discovery reply should survive the shorter link-command timeout.
++	run(12000);
+ 	CHECK(!hw.keyed && sm.view.ysf.wx_state == RADIO_WX_WAITING);
+ 	wx_reply_on_air(0x51, '3', 0, 0);
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_LINKED);
+@@ -13437,21 +13437,22 @@ static void test_ysf_wiresx(void)
+ 	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz));
+ 	run(1500);
+ 	wx_reply_on_air(0x51, '2', 0, 3);
+-	run(6100);
++	run(20100);
+ 	radio_get_ysf_wx(&wx);
+ 	CHECK(wx.state == RADIO_WX_TIMEOUT && !wx.node[0] && !wx.room &&
+ 	      wx.rx_kind == YSF_DT_DATA_FR + 1 && wx.received == 1 && wx.total == 4);
+ 	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz));
+-	run(7800);
++	run(21800);
++	wx_reply_on_air(0x51, '3', 0, 0);
+ 	radio_get_ysf_wx(&wx);
+-	CHECK(wx.state == RADIO_WX_TIMEOUT && !wx.rx_kind && !wx.total);
++	CHECK(wx.state == RADIO_WX_TIMEOUT && !wx.rx_kind && !wx.total && !wx.node_id);
+ 	CHECK(ui_svc_air_code(7));
+ 	run(100);
+ 	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz));
+ 	run(1500);
+ 	wx_reply_on_air(0x51, '3', 42, 0);  // A specific receive DG-ID still filters.
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
+-	run(6100);
++	run(20100);
+ 	CHECK(!hw.keyed && sm.view.ysf.wx_state == RADIO_WX_TIMEOUT);
+ 	radio_get_ysf_wx(&wx);
+ 	CHECK(wx.rx_kind == RADIO_WX_RX_FILTERED && wx.rx_dgid == 42 && !wx.total);
+@@ -13464,7 +13465,7 @@ static void test_ysf_wiresx(void)
+ 	run(1500);
+ 	wx_reply_on_air(0x51, '2', 7, 3);
+ 	wx_reply_on_air(0x41, '2', 7, 0);
+-	run(6100);
++	run(20100);
+ 	radio_get_ysf_wx(&wx);
+ 	CHECK(wx.state == RADIO_WX_TIMEOUT && !wx.rx_dgid && !wx.node[0]);
+ 	wx_debug_text(debug, sizeof(debug));
+@@ -13474,7 +13475,7 @@ static void test_ysf_wiresx(void)
+ 	CHECK(radio_req_ysf_wx(YSF_WX_DX | YSF_WX_OPEN_DGID, 0, hz));
+ 	run(1500);
+ 	wx_reply_on_air(0x51, '2', 7, 0);
+-	run(6100);
++	run(20100);
+ 	radio_get_ysf_wx(&wx);
+ 	CHECK(wx.state == RADIO_WX_TIMEOUT && wx.rx_kind == RADIO_WX_RX_FILTERED &&
+ 	      wx.rx_dgid == 7 && !wx.node[0]);
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 9597e186486ab57d2dd7bd68512e5126ad72c5c8..b31a1bda4773e799de1102939489fefb91d3b7bf 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -2461,7 +2461,7 @@ bool ui_svc_ysf_wx(uint8_t command, uint32_t room, uint32_t rx_hz)
+ 	view.tx_auto = true;
+ 	view.tx_elapsed_ms = 0;
+ 	wx_tx_due = now_ms + 1500;
+-	wx_timeout_due = now_ms + 6000;
++	wx_timeout_due = wx_tx_due + (command == YSF_WX_DX ? YSF_WX_FIND_WAIT_MS : YSF_WX_LINK_WAIT_MS);
+ 	changed();
+ 	return true;
+ }
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index f69c0bfa746d89ed775751c2d78721b3217ba127..2127694b8a305aa6893f78682629011b90ce0902 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -105,15 +105,15 @@ static const flow_t flows[] = {
+ 	{ "YSF WIRES-X: enter a five-digit room ID", "vfokey quick 4 4 back wait:4000", "quick 9 down ok 0 0 0 1 4 ok",
+ 	  "screen=wiresx shows=00014 shows=Waiting_for_node", 10, false },
+ 	{ "YSF WIRES-X: different room reported", "vfokey quick 4 4 back wait:4000",
+-	  "quick 9 down ok 0 0 0 1 4 ok wait:2000 wxother wait:4300 down down down down",
++	  "quick 9 down ok 0 0 0 1 4 ok wait:2000 wxother wait:5700 down down down down",
+ 	  "screen=wiresx shows=Still_linked shows=32453 hides=No_reply", 14, false },
+ 	{ "YSF WIRES-X: open-node DG-ID", "vfokey quick 4 4 back wait:4000",
+ 	  "quick 9 down down down down down down ok",
+ 	  "screen=wiresx shows=Node_DG-ID shows=00_(open)", 9, false },
+ 	{ "YSF WIRES-X: detected reply DG-ID", "vfokey quick 4 4 back wait:4000",
+-	  "quick 9 ok wait:2000 wxwrongdgid wait:4300",
++	  "quick 9 ok wait:12000 expect:shows=Waiting_for_node wxwrongdgid wait:10000",
+ 	  "screen=wiresx shows=No_reply shows=DG-ID_07", 3, false },
+-	{ "YSF WIRES-X: incomplete reply", "vfokey quick 4 4 back wait:4000", "quick 9 ok wait:2000 wxpartial wait:4300",
++	{ "YSF WIRES-X: incomplete reply", "vfokey quick 4 4 back wait:4000", "quick 9 ok wait:2000 wxpartial wait:20000",
+ 	  "screen=wiresx shows=No_reply shows=Data_FR_1/4", 3, false },
+ 	{ "YSF Quick: destination", "dlmode:ysf", "quick 8 back back back back back back ok",
+ 	  "screen=quick airdest=ALL temporary=1", 9, false },

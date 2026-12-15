@@ -370,9 +370,10 @@ its DG-ID subcode are still unverified.
 documents another reason why local reception and relay can differ. In
 Portable Digital Node Access Point mode, a node with RX DG-ID 00 can play
 all received C4FM traffic locally while relaying only traffic that matches
-its nonzero TX DG-ID. The open-node subcode described for Portable HRI is
-a separate setting. The manual specifies its behavior and leaves the
-on-air encoding unspecified.
+its nonzero TX DG-ID. The open-node subcode is a Portable HRI setting.
+Yaesu documents that an AUTO-mode radio adopts the open node's nonzero
+subcode, and that Portable Digital Node mode does not use this setting.
+The manual does not identify the on-air field that carries the subcode.
 
 For a radio capture, the debug link's `view ysf` includes the WIRES-X
 request state and any recorded frame progress. After a complete,
