@@ -42,6 +42,14 @@ class SignalToolsDefaultsTest(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 self.command(*args)
 
+    def test_dstar_serial_is_opt_in_and_requires_dstar(self):
+        self.assertNotIn("CONFIG_DSTAR_SERIAL=y", self.command())
+        cmd = self.command("--dstar-serial")
+        self.assertTrue({"CONFIG_DSTAR=y", "CONFIG_DSTAR_SERIAL=y"} <= cmd)
+        for args in (("--no-dstar",), ("--variant", "dmr-fm"), ("--with", "satellite")):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.command("--dstar-serial", *args)
+
     def test_standard_profiles_have_both_tools(self):
         for preset in ("full", "multimode", "dmr-fm"):
             with self.subTest(preset=preset):

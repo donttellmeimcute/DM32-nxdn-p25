@@ -507,6 +507,7 @@ def main():
 	ap.add_argument('--default-lang', choices=LANGUAGE_CODES, default=None, metavar='CODE',
 	                help='the language the radio starts in (default: en): ' + ', '.join(LANGUAGE_CODES)
 	                + '; its catalog is built in even without --lang')
+	ap.add_argument('--dstar-serial', action='store_true', help='include the opt-in DV serial port in D-STAR RX')
 	ap.add_argument('--dstar', action=argparse.BooleanOptionalAction, default=True,
 	                help='build experimental D-STAR DV for the VFO and stored channels (RF unverified)')
 	ap.add_argument('--dstar-tx-gmsk', action='store_true',
@@ -543,6 +544,8 @@ def main():
 	if args.no_mdc1200 or 'aprs' in disabled:
 		disabled.add('mdc1200')
 	dstar = 'dstar' not in disabled
+	if args.dstar_serial and not dstar:
+		ap.error('--dstar-serial needs a full build with D-STAR enabled')
 	if args.dstar_tx_gmsk and not dstar:
 		ap.error('--dstar-tx-gmsk requires the full build with D-STAR enabled')
 	build_tree = 'p25-phase2' if args.p25_phase2 else 'current'
@@ -648,6 +651,8 @@ def main():
 	# APRS: the beacon symbol and comment set on the radio
 	run('git', 'apply', '--binary', PATCH_DIR / 'aprs-symbol-comment.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'my-radio-digital-identity.patch', cwd=tree)
+	if args.dstar_serial:
+		run('git', 'apply', '--binary', PATCH_DIR / 'dstar-serial.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Pack the final generated UI assets, without dropping languages or visual styles.
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)
@@ -670,13 +675,15 @@ def main():
 		variant_suffix = '' if args.variant == 'full' else '-' + args.variant
 		bench_options = (f'BUILD=build/dm32{variant_suffix}-bench-1p25m',)
 		version += '-bench-1p25m'
-	custom = (args.without or args.with_modules or not args.dstar or args.no_m17 or args.no_mdc1200 or bench_options
+	custom = (args.dstar_serial or args.without or args.with_modules or not args.dstar or args.no_m17 or args.no_mdc1200 or bench_options
 	          or args.p25_phase2 or args.dstar_tx_gmsk or args.lang or args.default_lang or args.lto or extra)
 	preset = 'custom' if custom else args.variant
 	options = {name: 'n' for key, name in OPTIONAL_MODULES.items() if key in disabled}
 	options['M17'] = 'n' if 'm17' in disabled else 'y'
 	options['MDC1200'] = 'n' if 'mdc1200' in disabled else 'y'
 	options['DSTAR'] = 'y' if dstar else 'n'
+	if args.dstar_serial:
+		options['DSTAR_SERIAL'] = 'y'
 	# --lang is a selection: the languages it does not name are left out, so several catalogs share the flash.
 	# Without it, the tree's own defaults apply; --default-lang only adds its catalog and the start switch.
 	if args.lang:

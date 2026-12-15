@@ -1,0 +1,211 @@
+--- a/core/config.h
++++ b/core/config.h
+@@ -382,6 +382,12 @@
+ #ifndef CONFIG_DSTAR
+ #define CONFIG_DSTAR			0
+ #endif
++#ifndef CONFIG_DSTAR_SERIAL
++#define CONFIG_DSTAR_SERIAL 0
++#endif
++#if CONFIG_DSTAR_SERIAL && !CONFIG_DSTAR
++#error "CONFIG_DSTAR_SERIAL needs CONFIG_DSTAR"
++#endif
+ #ifndef CONFIG_DSTAR_TX_EQ
+ #define CONFIG_DSTAR_TX_EQ		CONFIG_DSTAR
+ #endif
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -342,6 +342,7 @@
+ CONFIG_M17 ?= n
+ # Experimental D-STAR DV (4800 baud GMSK; requires the software MBE voice core).
+ CONFIG_DSTAR ?= n
++CONFIG_DSTAR_SERIAL ?= n
+ # Selectable transmit microphone tone shaping before the D-STAR encoder; Normal bypasses it.
+ CONFIG_DSTAR_TX_EQ ?= $(CONFIG_DSTAR)
+ CONFIG_DSTAR_TX_GMSK ?= $(CONFIG_DSTAR)
+@@ -393,7 +394,7 @@
+ # tables copied to RAM), within the arena M17 already reserves. Needs M17; on with it
+ CONFIG_M17_HIFI_DEC ?= $(CONFIG_M17)
+ FEATURES += M17_HIFI_DEC
+-FEATURES += DSTAR_TX_EQ DSTAR_TX_GMSK
++FEATURES += DSTAR_TX_EQ DSTAR_TX_GMSK DSTAR_SERIAL
+ 
+ # The 9x18 font is drawn only in the 220 px and wider display class (core/ui/ui_screens.c), so a narrower panel can't
+ # use FONT_BIG: ci's maximal configuration leaves it off and the feature matrix shows it unsupported, with no line in
+--- a/core/hostlink/hostlink.c
++++ b/core/hostlink/hostlink.c
+@@ -3,6 +3,9 @@
+ // Copyright (c) 2026 Henri Lavikainen OH6HL (changes)
+ // The host link task (see hostlink.h)
+ #include "config.h"
++#if CONFIG_DSTAR_SERIAL
++#include "dstar/dv_serial.h"
++#endif
+ #include "hostlink/hostlink.h"
+ #include "board.h"
+ #include "hal_time.h"
+@@ -533,6 +536,19 @@
+ 		exit_requested = false;
+ 		(void)exit_now;
+ 
++#if CONFIG_DSTAR_SERIAL
++		// Exclusive physical port, only by local request at an idle boundary.
++		// Read at most one chunk per pass and leave the other protocols alone.
++		if (dv_port_claim(mode == HOSTLINK_IDLE && !hostlink_network_mode() &&
++				  (!side || !side->in_frame(now)))) {
++			if (more) {
++				size_t n = port->read(buf, sizeof(buf));
++				dv_port_input(buf, n);
++			}
++			dv_port_output(buf, sizeof(buf), port->write);
++			continue;
++		}
++#endif
+ 		while (more) {
+ 			size_t n = port->read(buf, sizeof(buf));
+ 
+--- a/core/ui/ui_dstar.c
++++ b/core/ui/ui_dstar.c
+@@ -5,6 +5,9 @@
+ #include "config.h"
+ #if CONFIG_DSTAR
+ #include <string.h>
++#if CONFIG_DSTAR_SERIAL
++#include "dstar/dv_serial.h"
++#endif
+ #include "ui_nav.h"
+ #include "ui_svc_dstar.h"
+ 
+@@ -15,7 +18,11 @@
+ }
+ 
+ enum { DS_FROM, DS_MESSAGE, DS_MESSAGE_AGE, DS_RX_LAT, DS_RX_LON, DS_POSITION_AGE,
+-       DS_OWN_SOURCE, DS_OWN_LAT, DS_OWN_LON, DS_DISTANCE, DS_COUNT };
++       DS_OWN_SOURCE, DS_OWN_LAT, DS_OWN_LON, DS_DISTANCE,
++#if CONFIG_DSTAR_SERIAL
++       DS_SERIAL,
++#endif
++       DS_COUNT };
+ 
+ static ui_dstar_received_t received;
+ static uint16_t message_first, message_max;
+@@ -34,7 +41,10 @@
+ 		TRN(DSTAR_RX_LAT, "RX latitude"), TRN(DSTAR_RX_LON, "RX longitude"),
+ 		TRN(DSTAR_RX_POSITION_AGE, "Position age"), TRN(DSTAR_RX_OWN_SOURCE, "My source"),
+ 		TRN(DSTAR_RX_OWN_LAT, "My latitude"), TRN(DSTAR_RX_OWN_LON, "My longitude"),
+-		TRN(DSTAR_RX_DISTANCE, "Distance")
++		TRN(DSTAR_RX_DISTANCE, "Distance"),
++#if CONFIG_DSTAR_SERIAL
++		TRN(DSTAR_SERIAL, "DV serial"),
++#endif
+ 	};
+ 	if (row >= DS_COUNT)
+ 		return;
+@@ -43,6 +53,16 @@
+ 	sb_init(&b, it->value, sizeof it->value);
+ 	bool available = true;
+ 	switch (row) {
++#if CONFIG_DSTAR_SERIAL
++	case DS_SERIAL:
++		switch (dv_port_state()) {
++		case DV_PORT_OFF: sb_str(&b, TR(VALUE_OFF, "Off")); break;
++		case DV_PORT_PENDING: sb_str(&b, "..."); break;
++		case DV_PORT_ON: sb_str(&b, TR(VALUE_ON, "On")); break;
++		case DV_PORT_LOSS: sb_str(&b, TR(DSTAR_DATA_LOSS, "Data loss")); break;
++		}
++		break;
++#endif
+ 	case DS_FROM:
+ 		available = received.rx.source[0] != '\0';
+ 		if (available) sb_str(&b, received.rx.source);
+@@ -99,6 +119,10 @@
+ 
+ static void received_select(uint16_t row, bool hold)
+ {
++#if CONFIG_DSTAR_SERIAL
++	if (row == DS_SERIAL && !hold)
++		dv_port_toggle();
++#endif
+ 	(void)hold;
+ 	if (row == DS_MESSAGE && received.rx.has_message)
+ 		ui_push(SCR_DSTAR_MESSAGE, 0);
+--- a/core/dstar/radio_dstar.c
++++ b/core/dstar/radio_dstar.c
+@@ -16,6 +16,9 @@
+ #include "dsp/fxp.h"
+ #include "radio/digital_rx_trim.h"
+ #include "radio/beep.h"
++#if CONFIG_DSTAR_SERIAL
++#include "dstar/dv_serial.h"
++#endif
+ #include "radio_dstar.h"
+ #include "dstar_codeplug.h"
+ #include "ambe_wire.h"
+@@ -446,6 +449,9 @@
+ {
+ 	static const dstar_engine_hooks_t hooks = {
+ 		.rx = { .start = start, .voice = voice, .end = end, .message = receive_message, .data = receive_data,
++#if CONFIG_DSTAR_SERIAL
++			.simple_data = dv_port_receive,
++#endif
+ 			.late_header = late_header },
+ 		.tx_voice = tx_voice,
+ 	};
+@@ -470,12 +476,19 @@
+ 	memset(radio, 0, sizeof(*radio));
+ 	if (!dstar_engine_open(&radio->engine, board.air, &hooks, radio))
+ 		radio_dstar_end();
++#if CONFIG_DSTAR_SERIAL
++	else
++		dv_port_radio(true);
++#endif
+ }
+ 
+ void radio_dstar_end(void)
+ {
+ 	if (!radio)
+ 		return;
++#if CONFIG_DSTAR_SERIAL
++	dv_port_radio(false);
++#endif
+ 	dstar_engine_close(&radio->engine);
+ 	pause(radio);
+ 	radio = NULL;
+@@ -620,11 +633,17 @@
+ 		STORE(r->keyed, false);
+ 		air_session_tx_abort(&r->engine.session);
+ 	}
++#if CONFIG_DSTAR_SERIAL
++	dv_port_keyed(r->streaming);
++#endif
+ 	return r->streaming;
+ }
+ 
+ static void tx_stop(void)
+ {
++#if CONFIG_DSTAR_SERIAL
++	dv_port_keyed(false);
++#endif
+ 	if (!radio)
+ 		return;
+ 	pause(radio);
+@@ -633,6 +652,9 @@
+ 
+ static void tx_abort(void)
+ {
++#if CONFIG_DSTAR_SERIAL
++	dv_port_keyed(false);
++#endif
+ 	if (radio) {
+ 		pause(radio);
+ 		air_session_tx_abort(&radio->engine.session);
+@@ -646,6 +668,9 @@
+ 
+ static void tx_clear(void)
+ {
++#if CONFIG_DSTAR_SERIAL
++	dv_port_keyed(false);
++#endif
+ 	if (!radio)
+ 		return;
+ 	pause(radio);

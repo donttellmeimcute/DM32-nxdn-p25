@@ -145,6 +145,61 @@ need over-the-air validation with those radios.
 
 ### Slow-data transport
 
+<!-- Modified 2026-12-15 by KC2IDB: simple data and optional serial interface. -->
+
+At the DV stream boundary, the optional `simple_data` callback delivers each
+complete JARL 6.2 block as 1–5 bytes without the mini-header or padding. It also
+sees GPS traffic. Copy the bytes during the callback and do not block the
+modem task. The separate `data` callback still assembles GPS lines.
+Use `dstar_simple_block` to frame a payload for two consecutive non-sync DV
+frames. The caller must handle reserved characters per section 6.2. The blocks have
+no payload checksum or delivery acknowledgement.
+
+#### Optional DV serial port (experimental)
+
+Build with `python3 tools/build_current.py --dstar-serial`. This is a custom
+full-mode build, without the standard full preset's satellite TLE store.
+Regular builds keep their host port behavior. No app or private protocol
+is required. Tested on the host only. Icom and Kenwood interoperability
+still needs a bench check.
+
+1. Select D-STAR DV. Close CPS, debug, hotspot and KISS clients. Use the
+   physical programming cable at 115200 8N1, no flow control, local echo off.
+2. Under Quick → D-STAR RX select DV serial with a short OK press. Verify
+   On before sending any bytes. If the port is busy or in network mode the
+   request fails and stays Off. The setting is temporary. Turn it Off before
+   programming the radio. Leaving the DV engine resets it.
+3. For receive-only operation, leave PTT alone. Incoming simple data goes
+   to the terminal, including GPS lines. The 20-character radio display
+   message is a separate field. A local user receiving arbitrary data should
+   use a raw byte logger or a terminal with control sequences disabled.
+4. The cable cannot key the radio. Host input is accepted only during an
+   active local DV transmission. Bytes written before that are ignored.
+   The existing text and GPS burst goes first. Data then gets at most
+   50 bytes per 840 ms, alternating with repeated header cycles. Allow time
+   for the last block before ending the call. Unsent bytes are discarded.
+   There is no automatic retry, host flow control or DV Fast Data.
+
+The two queues hold 255 bytes each. Data loss indicates overflow, reserved
+input or queued data left at unkey. Toggle Off then On to clear it. Keep
+bursts small and use end-to-end checks. The host must encode reserved bytes
+before sending them. Per [JARL 7.0 section 6.2](https://www.jarl.org/English/7_dstar/STD7_0_E.pdf),
+00, 11, 13, 76 (lowercase v), 84, E7 and FE in hex are dropped on host
+input. Receive bytes are delivered as observed.
+
+An offline test from the repository root exercises the serial path with
+an in-memory DV stream, without a device, codec or radio transmission.
+
+```sh
+mkdir -p build
+cc -std=c11 -Wall -Wextra -Werror -DCONFIG_DSTAR_SERIAL=1 -DDV_SERIAL_TEST \
+  -Isrc/dstar src/dstar/dv_serial.c src/dstar/dv_stream.c src/dstar/dv_frame.c \
+  tests/test_dstar_serial.c -o build/test-dstar-serial
+build/test-dstar-serial
+```
+
+#### Default operation without DV serial
+
 DV slow data alternates complete metadata bursts with repeats of the opening
 callsigns, routing flags, and header CRC. With text and D-PRS disabled, every
 superframe repeats the header. The receiver displays DV text and the transmitter

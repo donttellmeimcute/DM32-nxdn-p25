@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 lyra XE1POC
 #include "dv_engine.h"
+#if CONFIG_DSTAR_SERIAL
+#include "dv_serial.h"
+#endif
 
 #include <string.h>
 #include "hal_radio.h"
@@ -81,7 +84,15 @@ static void fill(void *ctx)
 				symbols(e, dstar_end, DSTAR_END_BITS);
 			} else {
 				uint8_t slow[DSTAR_SLOW_DATA_BYTES];
-				dstar_slow_tx(e->slow_header, &e->tx_data, e->seq, e->data_cycle, slow);
+#if CONFIG_DSTAR_SERIAL
+				unsigned room_bytes = e->tx_data.message[0] ? 30u : 50u;
+				bool done = e->data_cycle && e->data_cycle * room_bytes >= e->tx_data.dprs_len;
+				if (!e->hooks.rx.simple_data || !dv_port_slow(e->seq, done, slow)) {
+#endif
+					dstar_slow_tx(e->slow_header, &e->tx_data, e->seq, e->data_cycle, slow);
+#if CONFIG_DSTAR_SERIAL
+				}
+#endif
 				if (!have_voice)
 					memcpy(voice, dstar_silence, sizeof(voice));
 				dstar_frame_encode(frame, voice, slow, e->seq);
