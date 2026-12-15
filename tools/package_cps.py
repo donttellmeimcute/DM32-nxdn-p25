@@ -77,6 +77,9 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
         # The Settings tab: the radio-wide settings as codeplug keys (0xD900-0xD9FF), read by firmware built with
         # --extension settings-keys (it reports SETTINGS_KEYS); each setting can be left as the radio has it
         git("apply", str(ASSETS / "settings-editor.patch"))
+        # SmartBeaconing's seven settings (0xD970 aprsSmart) in Settings > Location & APRS, for firmware built with
+        # --extension smartbeaconing (it reports APRS_SMART)
+        git("apply", str(ASSETS / "aprs-smart.patch"))
         subprocess.run(["node", "--test", str(tree / "tests/settings-keys.test.mjs")], check=True)
         # The matching package uses the same default signal tools as this firmware.
         shutil.copyfile(ASSETS / "signal-tools-custommodes.js", tree / "static/js/flasher/custommodes.js")

@@ -1,0 +1,149 @@
+diff --git a/static/css/site.css b/static/css/site.css
+index 4ae078a..82efaad 100644
+--- a/static/css/site.css
++++ b/static/css/site.css
+@@ -659,7 +659,7 @@ dialog.editor-dialog { max-width: 52rem; max-height: calc(100vh - 4rem); overflo
+ .set-zones { display: grid; grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); gap: 2px var(--space-3); width: 100%; }
+ .form-row .set-zone { font-weight: 400; }
+ .set-grid > [data-setting="fmMdcId"], .set-grid > [data-setting="defaultPrivacy"], .set-grid > [data-setting="fixedPosition"],
+-.set-grid > [data-setting="scanLimits"], .set-grid > [data-setting="crashReport"], .set-grid > [data-setting="aprsMore"],
++.set-grid > [data-setting="scanLimits"], .set-grid > [data-setting="crashReport"], .set-grid > [data-setting="aprsMore"], .set-grid > [data-setting="aprsSmart"],
+ .set-grid > [data-setting="roamZones"], .set-grid > [data-setting="backlight"] { grid-column: 1 / -1; }
+ .set-keys select { max-width: 100%; }
+ /* Signaling tone sequences */
+diff --git a/static/js/codeplug/kv.js b/static/js/codeplug/kv.js
+index 720f53c..cb24a8c 100644
+--- a/static/js/codeplug/kv.js
++++ b/static/js/codeplug/kv.js
+@@ -188,6 +188,17 @@ export const FIELD_RECORDS = [
+ 		{ name: "ambiguity", offset: 11, size: 1, min: 0, max: 4 },
+ 		{ name: "altitude", offset: 12, size: 2, signed: true, min: -32768, max: 32767 },
+ 		{ name: "freq", offset: 14, size: 4, min: 0, max: 0xFFFFFFFF }] },
++	// SmartBeaconing (settings-keys.md 0xD970, firmware reporting APRS_SMART): speeds in mph, the turn slope in 10 degree
++	// x mph, times in seconds; taken only whole, the high speed above the low
++	{ name: "aprsSmart", key: 0xD970, size: 8, fields: [
++		{ name: "lowMph", offset: 0, size: 1, min: 1, max: 30 },
++		{ name: "highMph", offset: 1, size: 1, min: 2, max: 90 },
++		{ name: "slowS", offset: 2, size: 2, min: 60, max: 6000 },
++		{ name: "fastS", offset: 4, size: 1, min: 10, max: 180 },
++		{ name: "turnDeg", offset: 5, size: 1, min: 5, max: 90 },
++		{ name: "slope10DegMph", offset: 6, size: 1, min: 1, max: 255 },
++		{ name: "turnS", offset: 7, size: 1, min: 5, max: 180 }],
++	check: (r) => r.highMph > r.lowMph },
+ 	// contact: a contact's number, 0 none
+ 	{ name: "crashReport", key: 0xD9D0, size: 3, fields: [
+ 		{ name: "mode", offset: 0, size: 1, min: 0, max: 2 },
+diff --git a/static/js/editor/settingsview.js b/static/js/editor/settingsview.js
+index 239ce2a..e68f830 100644
+--- a/static/js/editor/settingsview.js
++++ b/static/js/editor/settingsview.js
+@@ -41,7 +41,7 @@ export const SETTINGS_TABS = [
+ 	{ id: "privacy", sections: [["privacy", "defaultPrivacy"], ["keyring", "@keyring"]] },
+ 	{ id: "location", sections: [
+ 		["position", "gps", "positionFormat", "positionSource", "fixedPosition", "positionInCalls", "answerLocation", "@dstarMessage"],
+-		["aprs", "aprsBeacons", "aprsFrequency", "aprsPower", "aprsInterval", "aprsSmartBeaconing", "aprsSendVia", "aprsKiss", "aprsMore"]] },
++		["aprs", "aprsBeacons", "aprsFrequency", "aprsPower", "aprsInterval", "aprsSmartBeaconing", "aprsSmart", "aprsSendVia", "aprsKiss", "aprsMore"]] },
+ 	{ id: "data", sections: [["services", "answerRadioCheck", "answerCallAlert", "messageFormat"], ["servers", "arsServer", "ipGateway"]] },
+ 	{ id: "power", sections: [["power", "batterySaver", "batterySaverIdle", "autoPowerOff", "lowBatteryWarning", "batteryOff"]] },
+ 	{ id: "roaming", sections: [
+@@ -74,7 +74,7 @@ export const SETTING_FEATURE = {
+ 	vfoStep: "VFO", broadcastStep: "BCAST_FM", zoneDwell: "SCAN", resumeAfterCall: "SCAN", scanResume: "SCAN", scanHold: "SCAN",
+ 	scanLimits: "SCAN", vfoScanDwell: "SCAN", scanPriority: "SCAN", defaultPrivacy: "DMR_PRIVACY", gps: "GPS", positionFormat: "GPS",
+ 	answerLocation: "DMR_LRRP", aprsBeacons: "APRS", aprsFrequency: "APRS", aprsPower: "APRS", aprsInterval: "APRS",
+-	aprsSmartBeaconing: "APRS", aprsSendVia: "APRS", aprsKiss: "APRS", aprsMore: "APRS", messageFormat: "DMR_SMS",
++	aprsSmartBeaconing: "APRS", aprsSmart: "APRS_SMART", aprsSendVia: "APRS", aprsKiss: "APRS", aprsMore: "APRS", messageFormat: "DMR_SMS",
+ 	arsServer: "DMR_ARS", ipGateway: "DMR_IP_GATEWAY", batterySaver: "BATTERY_SAVE", batterySaverIdle: "BATTERY_SAVE",
+ 	roamSurvey: "DMR_ROAMING", roamBeaconInterval: "DMR_ROAMING", roamBeaconLength: "DMR_ROAMING", roamProbe: "DMR_ROAMING",
+ 	roamRssi: "DMR_ROAMING", roamHysteresis: "DMR_ROAMING", roamCheck: "DMR_ROAMING", rptBeacon: "DMR_ROAMING",
+@@ -220,6 +220,9 @@ function keyControl(ctx, name, row, value) {
+ 	return control(id, input, [input], () => check(Number(input.value)));
+ }
+ 
++// SmartBeaconing's starting values when the codeplug has no 0xD970: the firmware's defaults (aprs.md 7.1)
++const SMART_DEFAULTS = { lowMph: 5, highMph: 70, slowS: 1800, fastS: 120, turnDeg: 28, slope10DegMph: 26, turnS: 30 };
++
+ const hex = (b) => [...b].map((x) => x.toString(16).padStart(2, "0").toUpperCase()).join(" ");
+ 
+ // A field record's control
+@@ -304,6 +307,37 @@ function recordControl(ctx, name, row, value) {
+ 			return bad ? { error: t("editor.set.aprsMore.err") } : { value: r };
+ 		});
+ 	}
++	case "aprsSmart": {
++		// The firmware's units throughout: whole mph (the km/h beside it is only shown), minutes for the slow rate, seconds
++		const kmh = (mph) => t("editor.set.aprsSmart.kmh", { n: Math.round(mph * 1.609344) });
++		const sb = value ?? SMART_DEFAULTS;
++		const num = (key, val, size) => h("input", { type: "text", id: `${id}-${key}`, value: String(val), size, inputmode: "numeric", spellcheck: "false" });
++		const low = num("low", sb.lowMph, 3), high = num("high", sb.highMph, 3);
++		const slow = num("slow", +(sb.slowS / 60).toFixed(2), 5), fast = num("fast", sb.fastS, 4);
++		const angle = num("angle", sb.turnDeg, 3), slope = num("slope", sb.slope10DegMph, 4), turn = num("turn", sb.turnS, 4);
++		const lowKmh = h("output", { for: low.id, class: "small muted" }, kmh(sb.lowMph));
++		const highKmh = h("output", { for: high.id, class: "small muted" }, kmh(sb.highMph));
++		for (const [box, out] of [[low, lowKmh], [high, highKmh]]) {
++			box.addEventListener("input", () => {
++				const n = Number(box.value.trim());
++				out.textContent = Number.isFinite(n) && n > 0 ? kmh(n) : "";
++			});
++		}
++		const box = h("span", { class: "set-fields set-aprs" },
++			lab(low.id, sub("low")), low, lowKmh, lab(high.id, sub("high")), high, highKmh,
++			lab(slow.id, sub("slow")), slow, lab(fast.id, sub("fast")), fast,
++			lab(angle.id, sub("angle")), angle, lab(slope.id, sub("slope")), slope, lab(turn.id, sub("turn")), turn);
++		const int = (el) => { const n = Number(el.value.trim()); return el.value.trim() && Number.isInteger(n) ? n : NaN; };
++		return control(id, box, [low, high, slow, fast, angle, slope, turn], () => {
++			const minutes = Number(slow.value.trim());
++			const r = {
++				lowMph: int(low), highMph: int(high), slowS: slow.value.trim() && Number.isFinite(minutes) ? Math.round(minutes * 60) : NaN,
++				fastS: int(fast), turnDeg: int(angle), slope10DegMph: int(slope), turnS: int(turn),
++			};
++			const bad = Object.entries(r).find(([k, x]) => !Number.isInteger(x) || x < row.fields.find((f) => f.name === k).min || x > row.fields.find((f) => f.name === k).max);
++			return bad ? { error: t("editor.set.aprsSmart.err") } : whole({ value: r });
++		});
++	}
+ 	case "crashReport": {
+ 		const mode = selectOf(h, id, [0, 1, 2].map((n) => [n, sub(`mode.o${n}`)]), v.mode);
+ 		const list = [[0, sub("none")], ...[...api.model.contacts].sort((a, b) => a.number - b.number).map((c) => [c.number, `${c.number} · ${c.name}`])];
+diff --git a/tests/settings-keys.test.mjs b/tests/settings-keys.test.mjs
+index 053345f..55c226f 100644
+--- a/tests/settings-keys.test.mjs
++++ b/tests/settings-keys.test.mjs
+@@ -26,8 +26,8 @@ function sample(row) {
+ }
+ 
+ test("every settings key of the contract has a row, on one sub-tab", () => {
+-	assert.equal(SETTING_KEYS.length, 96);
+-	assert.equal(new Set(SETTING_KEYS.map((r) => r.key)).size, 96);
++	assert.equal(SETTING_KEYS.length, 97);
++	assert.equal(new Set(SETTING_KEYS.map((r) => r.key)).size, 97);
+ 	assert.ok(SETTING_KEYS.every((r) => r.key >= 0xD900 && r.key <= 0xD9FF));
+ 	const placed = SETTINGS_TABS.flatMap((t) => t.sections.flatMap(([, ...rows]) => rows));
+ 	for (const r of [...KEYS, ...FIELD_RECORDS, ...RAW_KEYS]) assert.equal(placed.filter((x) => x === r.name).length, 1, r.name);
+@@ -249,6 +249,13 @@ test("keys 0xD900-0xD9FF need firmware that reports SETTINGS_KEYS; the codeplug'
+ 	// Units is in the units build only; the D-STAR mic tone has the radio's four tones, 0 Treble to 3 Normal
+ 	assert.equal(settingRow(ctx(",SETTINGS_KEYS"), "units"), null);
+ 	assert.ok(settingRow(ctx(",SETTINGS_KEYS,UNITS"), "units"));
++	// SmartBeaconing's settings only where the firmware reports APRS_SMART, or where the codeplug already sets them
++	assert.equal(settingRow(ctx(",SETTINGS_KEYS,APRS"), "aprsSmart"), null);
++	assert.ok(settingRow(ctx(",SETTINGS_KEYS,APRS,APRS_SMART"), "aprsSmart"));
++	const sb = { lowMph: 5, highMph: 70, slowS: 1800, fastS: 120, turnDeg: 28, slope10DegMph: 26, turnS: 30 };
++	const sbKept = settingRow(ctx(",SETTINGS_KEYS,APRS", { aprsSmart: sb }), "aprsSmart");
++	assert.ok(sbKept && text(sbKept).includes("editor.set.not_in_radio"));
++	assert.ok(settingRow(ctx(",SETTINGS_KEYS,APRS,APRS_SMART"), "aprsSmartBeaconing"));
+ 	const tone = KEYS.find((r) => r.name === "dstarTxTone");
+ 	assert.equal(tone.key, 0xD941);
+ 	assert.equal(tone.max, 3);
+@@ -261,3 +268,14 @@ test("APRS details: the firmware's 18-byte layout, field by field", () => {
+ 	assert.deepEqual([...v], [0xA5, 0x61, 0x4D, 0x2F, 0x00, 0xF4, 0x01, 47, 62, 80, 30, 2, 0x9C, 0xFF, 0x70, 0x37, 0x9B, 0x08]);
+ 	assert.deepEqual(decode(encode(m)).general.aprsMore, m.general.aprsMore);
+ });
++
++test("SmartBeaconing: the firmware's 8-byte layout in its units, the high speed above the low", () => {
++	const m = empty();
++	m.general.aprsSmart = { lowMph: 5, highMph: 70, slowS: 1800, fastS: 120, turnDeg: 28, slope10DegMph: 26, turnS: 30 };
++	const v = getValue(decodeArea(encode(m).bytes).entries, 0xD970);
++	assert.deepEqual([...v], [5, 70, 0x08, 0x07, 120, 28, 26, 30]);
++	assert.deepEqual(decode(encode(m)).general.aprsSmart, m.general.aprsSmart);
++	const row = FIELD_RECORDS.find((r) => r.name === "aprsSmart");
++	assert.equal(row.check({ ...m.general.aprsSmart, highMph: 5 }), false, "high speed not above the low");
++	assert.equal(row.check(m.general.aprsSmart), true);
++});
