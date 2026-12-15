@@ -490,6 +490,7 @@ Usa `--extension NOMBRE` para probar funciones adicionales. Dentro de cada grupo
 - `p25-gps`, `p25-alias`, `dstar-gps`, `ysf-gps` y `m17-gps` muestran información recibida de la estación. El envío de Soft ID en P25 requiere activar Talker alias en el canal convencional.
 - `networks` y `repeaters` permiten definir redes y buscar repetidores. La acción Link puede iniciar una transmisión breve. Comprueba el destino y la autorización de tu canal antes de usarla.
 - `settings-keys` añade a `networks` los ajustes generales del radio como claves del codeplug (0xD900-0xD9FF), para que el editor de codeplug los muestre y los cambie. Prevalece lo que escribe el editor, y un cambio hecho en el radio también se guarda en el codeplug.
+- `smartbeaconing` añade a `settings-keys` los siete valores de SmartBeaconing (velocidades baja y alta, intervalos lento y rápido, ángulo, pendiente y tiempo de giro), que hoy son fijos, para cambiarlos en **Herramientas → APRS → SmartBeaconing**, en el editor de codeplug o por el enlace de depuración.
 - `units` permite seleccionar unidades métricas o imperiales.
 
 La opción `--extension saver` amplía los intervalos de ahorro de batería en FM. No cambia el valor guardado. Las funciones adicionales requieren espacio en flash y RAM. Si una combinación excede la capacidad, la compilación falla sin retirar otros modos automáticamente. Las pruebas de estos extras son de simulación y faltan pruebas en el equipo.

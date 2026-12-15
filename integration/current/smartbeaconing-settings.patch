@@ -1,0 +1,1593 @@
+diff --git a/config/features.mk b/config/features.mk
+index b437450..e2e0b02 100644
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -230,6 +230,10 @@ CONFIG_REPEATER_LIST ?= n
+ # editor can set them: applied when the codeplug changes, written back when a setting changes on the radio. The
+ # editor shows its Settings pages only when features= names SETTINGS_KEYS
+ CONFIG_SETTINGS_KEYS ?= n
++# SmartBeaconing's seven settings (low and high speed, slow and fast rate, turn angle, slope and time; docs/spec/aprs.md
++# 7.1) set on the radio (Tools > APRS > SmartBeaconing), in the codeplug's aprsSmart key 0xD970 and over the debug link,
++# in place of fixed values; features= names APRS_SMART. With the settings keys
++CONFIG_APRS_SMART_SETTINGS ?= n
+ # the zone editor in a zone's list: add, move, copy here, remove channels; rename, copy, delete zones (docs/spec/ui.md
+ # 2.2): with the channel editor
+ CONFIG_ZONE_EDIT ?= $(CONFIG_CHANNEL_EDIT)
+@@ -392,7 +396,7 @@ CONFIG_GPS_UTM ?= $(CONFIG_GPS_SKY)
+ 
+ FEATURES := USB_SERIAL_REQUEST FM SUBTONE TONE_SCAN DMR DMR_NETWORKS DMR_CRC_DIAG DMR_PRIVACY DMR_TALKER_ALIAS DMR_GPS DMR_SMS DMR_TMS DMR_ARS DMR_LRRP DMR_SIGNALING DMR_EMERGENCY DMR_ROAMING DMR_TRUNK DMR_TRUNK_TX DMR_TRUNK_SUPL DMR_TRUNK_GW VOICE_CAPTURE DMR_REPLAY DMR_IP_GATEWAY ZONE_SHARE DMR_UDP_COMPRESS NET_TCP NET_KISS NET_HTTP NET_HTTP_GZIP NET_WEBCTL NET_RIGCTL NET_APRSIS NET_USRP MDNS TFTP TFTP_IDDB IDDB_COMPACT DMR_CONTROL_STATION SNMP SFR SFR_DUALPATH_RX SFR_CWID TASK_STACKS \
+ 	USB HOSTLINK USB_NETWORK NET_PPP HOTSPOT HOTSPOT_SPLIT DEBUGLINK CPS_OPENFW CPS_FAST VFO VFO_FM VFO_DMR DIAG BACKLIGHT_TEST FONT_XL FONT_AA FONT_BIG LANG_ES LANG_IT LANG_FR LANG_ZH LANG_DEFAULT_ES LANG_DEFAULT_IT LANG_DEFAULT_FR LANG_DEFAULT_ZH UI_COLOR UI_SETTINGS STARTUP_PIN SCAN DUAL_WATCH BEEP DIGITAL_RX_TRIM FM_TX_TONES DTMF \
+-	RX_EXT RX_EXT_ON AIR_AES VOX REF_TRIM BATTERY_SAVE VIBRATE GPS AUDIO_PROBE STUB_ENTRY NAND_STORAGE CRASH_LOG CRASH_SCREEN CRASH_REPORT WATCHDOG FAULT_TRACE AM_RX BCAST_FM SPLASH_IMAGE APRS APRS_AFSK APRS_DMR APRS_RX APRS_IGATE GPS_SKY GPS_UTM KEY_ASSIGN CHANNEL_LIST CHANNEL_EDIT ZONE_EDIT CONTACT_EDIT VOLUME_BAR P25 P25_TRUNK P25_DES NXDN NXDN_SCRAMBLER YSF M17 DSTAR AIR_RAW UI_KAWAII MDC1200 REPEATER_LIST SETTINGS_KEYS
++	RX_EXT RX_EXT_ON AIR_AES VOX REF_TRIM BATTERY_SAVE VIBRATE GPS AUDIO_PROBE STUB_ENTRY NAND_STORAGE CRASH_LOG CRASH_SCREEN CRASH_REPORT WATCHDOG FAULT_TRACE AM_RX BCAST_FM SPLASH_IMAGE APRS APRS_AFSK APRS_DMR APRS_RX APRS_IGATE GPS_SKY GPS_UTM KEY_ASSIGN CHANNEL_LIST CHANNEL_EDIT ZONE_EDIT CONTACT_EDIT VOLUME_BAR P25 P25_TRUNK P25_DES NXDN NXDN_SCRAMBLER YSF M17 DSTAR AIR_RAW UI_KAWAII MDC1200 REPEATER_LIST SETTINGS_KEYS APRS_SMART_SETTINGS
+ 
+ FEATURES += P25_ADP
+ # The panel's width in pixels: the display class the board's board.toml names (hardware.gallery = "160x128", the width
+diff --git a/core/aprs/aprs.c b/core/aprs/aprs.c
+index a66697f..e845f12 100644
+--- a/core/aprs/aprs.c
++++ b/core/aprs/aprs.c
+@@ -10,7 +10,7 @@
+ #include "board.h"
+ #include "settings/settings.h"
+ 
+-#define AUTO_MIN_S	30		// hard minimum between automatic beacons
++#define AUTO_MIN_S	30		// least time between automatic beacons other than SmartBeaconing's (aprs.md 7)
+ #define PTT_GAP_S	120		// "after PTT" only when the last beacon is older than this
+ 
+ static void nolock(void) {}
+@@ -35,6 +35,7 @@ void aprs_cfg_default(aprs_cfg_t *c)
+ #endif
+ 	c->interval_s = APRS_INTERVAL_DEFAULT;
+ 	c->smart = true;
++	c->sb = (aprs_smart_t)APRS_SMART_DEFAULTS;
+ 	c->level = APRS_LEVEL_DEFAULT;
+ 	c->txdelay = APRS_TXDELAY_DEFAULT;
+ 	c->via = APRS_VIA_RF;
+@@ -133,13 +134,7 @@ static void apply_cfg(void)
+ 	b->auto_on = c->tx_on;
+ 	b->interval_s = c->interval_s;
+ 	b->smart = c->smart;
+-	b->fast_kmh = 90;
+-	b->slow_kmh = 5;
+-	b->fast_s = 180;
+-	b->slow_s = 1800;
+-	b->turn_deg = 28;
+-	b->turn_slope = 400;
+-	b->turn_s = 30;
++	b->sb = c->sb;
+ 	b->distance_m = c->distance_m;
+ 	b->after_ptt = c->after_ptt;
+ 	b->ptt_gap_s = PTT_GAP_S;
+@@ -147,6 +142,7 @@ static void apply_cfg(void)
+ 	b->min_s = AUTO_MIN_S;
+ }
+ 
++// settings_t has no room for SmartBeaconing's settings: they stay as they are (aprs_init's defaults, then the key's)
+ static void reload_cfg(void)
+ {
+ 	settings_t st;
+@@ -154,6 +150,7 @@ static void reload_cfg(void)
+ 	settings_read(&st);
+ 	cfg_from_settings(&st, &c);
+ 	LOCK();
++	c.sb = aprs_s.cfg.sb;
+ 	aprs_s.cfg = c;
+ 	apply_cfg();
+ 	UNLOCK();
+@@ -197,6 +194,7 @@ static bool beacon(uint8_t why, const position_fix_t *f)
+ void aprs_init(uint32_t now_ms)
+ {
+ 	memset(&aprs_s, 0, sizeof(aprs_s));
++	aprs_s.cfg.sb = (aprs_smart_t)APRS_SMART_DEFAULTS;
+ 	aprs_s.now = now_ms;
+ 	aprs_ax25_init(now_ms);
+ 	reload_cfg();
+@@ -254,6 +252,7 @@ void aprs_tick(const aprs_radio_t *r, uint32_t now_ms)
+ 		bp.speed_kmh = f->speed_kmh;
+ 		bp.course = f->course;
+ 	}
++	aprs_beacon_track(&aprs_s.bc, &aprs_s.bcfg, &bp);
+ 	uint8_t why = aprs_beacon_due(&aprs_s.bc, &aprs_s.bcfg, &bp, now_ms);
+ 	if (why != APRS_WHY_NONE && f != NULL) {
+ 		if (beacon(why, f)) {
+@@ -356,6 +355,9 @@ void aprs_set_cfg(const aprs_cfg_t *c, uint32_t now_ms)
+ 	settings_end(now_ms);
+ 	LOCK();
+ 	bool was_on = aprs_s.cfg.tx_on;
++	if (!aprs_smart_ok(&v.sb)) {
++		v.sb = aprs_s.cfg.sb;	// refused whole (the UI and the debug link check first)
++	}
+ 	aprs_s.cfg = v;
+ 	apply_cfg();
+ 	if (v.tx_on && !was_on) {
+diff --git a/core/aprs/aprs.h b/core/aprs/aprs.h
+index f7d9402..c955012 100644
+--- a/core/aprs/aprs.h
++++ b/core/aprs/aprs.h
+@@ -19,6 +19,7 @@
+ #include <stddef.h>
+ #include "config.h"
+ #include "aprs/ax25.h"
++#include "aprs/aprs_beacon.h"
+ #include "position/position.h"
+ 
+ #define APRS_TOCALL		"APZRDF"	// destination: the experimental APZ block (docs/spec/aprs.md 4.2)
+@@ -56,6 +57,7 @@ typedef struct {
+ 	bool messaging;		// we take messages
+ 	uint16_t interval_s;	// 0 = none
+ 	bool smart;
++	aprs_smart_t sb;	// SmartBeaconing's settings: kept only here and in the codeplug's aprsSmart key (settings-keys.md)
+ 	uint16_t distance_m;	// 0 = off
+ 	bool after_ptt;
+ 	bool boot;
+diff --git a/core/aprs/aprs_beacon.c b/core/aprs/aprs_beacon.c
+index 82cef73..7db8ad7 100644
+--- a/core/aprs/aprs_beacon.c
++++ b/core/aprs/aprs_beacon.c
+@@ -30,22 +30,78 @@ void aprs_beacon_ptt_end(aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg, uint32_
+ 	b->ptt_end_ms = now_ms;
+ }
+ 
+-uint16_t aprs_smart_rate_s(const aprs_beacon_cfg_t *cfg, uint16_t speed_kmh)
++// A speed setting (whole mph) in 1/1000 km/h, rounded: 1 mph = 1.609344 km/h
++static uint32_t mph_mkmh(uint32_t mph)
+ {
+-	if (speed_kmh <= cfg->slow_kmh || speed_kmh == 0) {
+-		return cfg->slow_s;
++	return (mph * 1609344u + 500u) / 1000u;
++}
++
++bool aprs_smart_slow(const aprs_smart_t *sb, uint16_t speed_kmh)
++{
++	return speed_kmh == 0 || (uint32_t)speed_kmh * 1000u < mph_mkmh(sb->low_mph);
++}
++
++// Above the high speed the fast rate; between, fast rate x high speed / speed (in mph terms: the same ratio in km/h),
++// never longer than the slow rate
++uint16_t aprs_smart_rate_s(const aprs_smart_t *sb, uint16_t speed_kmh)
++{
++	if (aprs_smart_slow(sb, speed_kmh)) {
++		return sb->slow_s;
+ 	}
+-	if (speed_kmh >= cfg->fast_kmh) {
+-		return cfg->fast_s;
++	uint32_t v = (uint32_t)speed_kmh * 1000u, high = mph_mkmh(sb->high_mph);
++	if (v > high) {
++		return sb->fast_s;
+ 	}
+-	uint32_t r = (uint32_t)cfg->fast_s * cfg->fast_kmh / speed_kmh;
+-	return (uint16_t)(r > cfg->slow_s ? cfg->slow_s : r);
++	uint32_t r = ((uint32_t)sb->fast_s * high + v / 2u) / v;
++	return (uint16_t)(r > sb->slow_s ? sb->slow_s : r);
++}
++
++// turn angle + 10 x slope (degree x mph) / speed (mph) = turn angle + slope x 16.09344 / speed (km/h)
++uint16_t aprs_smart_turn_deg(const aprs_smart_t *sb, uint16_t speed_kmh)
++{
++	if (speed_kmh == 0) {
++		return APRS_SB_TURN_CAP_DEG;
++	}
++	uint32_t v = (uint32_t)speed_kmh * 1000u;
++	uint32_t t = sb->turn_deg + ((uint32_t)sb->slope_10degmph * 1609344u / 100u + v / 2u) / v;
++	return (uint16_t)(t > APRS_SB_TURN_CAP_DEG ? APRS_SB_TURN_CAP_DEG : t);
++}
++
++static bool in(uint32_t v, uint32_t lo, uint32_t hi)
++{
++	return v >= lo && v <= hi;
+ }
+ 
+-uint16_t aprs_smart_turn_deg(const aprs_beacon_cfg_t *cfg, uint16_t speed_kmh)
++bool aprs_smart_ok(const aprs_smart_t *sb)
+ {
+-	uint32_t t = cfg->turn_deg + (speed_kmh != 0 ? (uint32_t)cfg->turn_slope / speed_kmh : 180u);
+-	return (uint16_t)(t > 180u ? 180u : t);
++	return in(sb->low_mph, APRS_SB_LOW_MPH_MIN, APRS_SB_LOW_MPH_MAX) &&
++	       in(sb->high_mph, APRS_SB_HIGH_MPH_MIN, APRS_SB_HIGH_MPH_MAX) && sb->high_mph > sb->low_mph &&
++	       in(sb->slow_s, APRS_SB_SLOW_S_MIN, APRS_SB_SLOW_S_MAX) &&
++	       in(sb->fast_s, APRS_SB_FAST_S_MIN, APRS_SB_FAST_S_MAX) &&
++	       in(sb->turn_deg, APRS_SB_TURN_DEG_MIN, APRS_SB_TURN_DEG_MAX) && sb->slope_10degmph >= APRS_SB_SLOPE_MIN &&
++	       in(sb->turn_s, APRS_SB_TURN_S_MIN, APRS_SB_TURN_S_MAX);
++}
++
++void aprs_smart_pack(const aprs_smart_t *sb, uint8_t r[APRS_SMART_REC_LEN])
++{
++	r[0] = sb->low_mph;
++	r[1] = sb->high_mph;
++	r[2] = (uint8_t)sb->slow_s;
++	r[3] = (uint8_t)(sb->slow_s >> 8);
++	r[4] = sb->fast_s;
++	r[5] = sb->turn_deg;
++	r[6] = sb->slope_10degmph;
++	r[7] = sb->turn_s;
++}
++
++bool aprs_smart_unpack(const uint8_t r[APRS_SMART_REC_LEN], aprs_smart_t *sb)
++{
++	aprs_smart_t v = { r[0], r[1], (uint16_t)(r[2] | r[3] << 8), r[4], r[5], r[6], r[7] };
++	if (!aprs_smart_ok(&v)) {
++		return false;
++	}
++	*sb = v;
++	return true;
+ }
+ 
+ static uint16_t turn(uint16_t a, uint16_t b)
+@@ -62,7 +118,15 @@ static uint32_t min_ms(const aprs_beacon_cfg_t *cfg)
+ 
+ static bool smart_active(const aprs_beacon_cfg_t *cfg, const aprs_beacon_pos_t *pos)
+ {
+-	return cfg->smart && pos->speed_kmh != 0xFFFFu && cfg->slow_s != 0 && cfg->fast_s != 0;
++	return cfg->smart && pos->speed_kmh != 0xFFFFu && aprs_smart_ok(&cfg->sb);
++}
++
++void aprs_beacon_track(aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg, const aprs_beacon_pos_t *pos)
++{
++	if (b->last_course == 0xFFFFu && pos->valid && pos->course != 0xFFFFu && smart_active(cfg, pos) &&
++	    !aprs_smart_slow(&cfg->sb, pos->speed_kmh)) {
++		b->last_course = pos->course;
++	}
+ }
+ 
+ uint8_t aprs_beacon_due(const aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg, const aprs_beacon_pos_t *pos,
+@@ -78,25 +142,28 @@ uint8_t aprs_beacon_due(const aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg, co
+ 	if (cfg->boot && b->boot_pending && !b->sent_once) {
+ 		return APRS_WHY_BOOT;
+ 	}
+-	if (since < min_ms(cfg)) {
++	// SmartBeaconing's own rate and turn time hold only the floor; the other triggers the minimum too
++	if (since < APRS_MIN_INTERVAL_FLOOR_S * 1000u) {
+ 		return APRS_WHY_NONE;
+ 	}
+-	if (cfg->after_ptt && b->ptt_end && now_ms - b->ptt_end_ms >= PTT_SETTLE_MS) {
++	bool min_ok = since >= min_ms(cfg);
++	if (min_ok && cfg->after_ptt && b->ptt_end && now_ms - b->ptt_end_ms >= PTT_SETTLE_MS) {
+ 		return APRS_WHY_PTT;
+ 	}
+ 	if (smart_active(cfg, pos)) {
+-		if (since >= (uint32_t)aprs_smart_rate_s(cfg, pos->speed_kmh) * 1000u) {
++		const aprs_smart_t *sb = &cfg->sb;
++		if (since >= (uint32_t)aprs_smart_rate_s(sb, pos->speed_kmh) * 1000u) {
+ 			return APRS_WHY_SMART;
+ 		}
+-		if (pos->speed_kmh > cfg->slow_kmh && pos->course != 0xFFFFu && b->last_course != 0xFFFFu &&
+-		    since >= (uint32_t)cfg->turn_s * 1000u &&
+-		    turn(pos->course, b->last_course) > aprs_smart_turn_deg(cfg, pos->speed_kmh)) {
++		if (!aprs_smart_slow(sb, pos->speed_kmh) && pos->course != 0xFFFFu && b->last_course != 0xFFFFu &&
++		    since >= (uint32_t)sb->turn_s * 1000u &&
++		    turn(pos->course, b->last_course) > aprs_smart_turn_deg(sb, pos->speed_kmh)) {
+ 			return APRS_WHY_TURN;
+ 		}
+-	} else if (cfg->interval_s != 0 && since >= (uint32_t)cfg->interval_s * 1000u) {
++	} else if (min_ok && cfg->interval_s != 0 && since >= (uint32_t)cfg->interval_s * 1000u) {
+ 		return APRS_WHY_INTERVAL;
+ 	}
+-	if (cfg->distance_m != 0 && b->have_last_pos &&
++	if (min_ok && cfg->distance_m != 0 && b->have_last_pos &&
+ 	    aprs_distance_m(b->last_lat, b->last_lon, pos->lat, pos->lon) >= cfg->distance_m) {
+ 		return APRS_WHY_DISTANCE;
+ 	}
+@@ -127,15 +194,15 @@ uint16_t aprs_beacon_next_s(const aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg
+ 	if (!cfg->auto_on || !pos->valid) {
+ 		return 0xFFFFu;
+ 	}
+-	uint32_t period;
++	uint32_t period, m = APRS_MIN_INTERVAL_FLOOR_S;
+ 	if (smart_active(cfg, pos)) {
+-		period = aprs_smart_rate_s(cfg, pos->speed_kmh);
++		period = aprs_smart_rate_s(&cfg->sb, pos->speed_kmh);
+ 	} else if (cfg->interval_s != 0) {
+ 		period = cfg->interval_s;
++		m = min_ms(cfg) / 1000u;
+ 	} else {
+ 		return 0xFFFFu;
+ 	}
+-	uint32_t m = min_ms(cfg) / 1000u;
+ 	if (period < m) {
+ 		period = m;
+ 	}
+diff --git a/core/aprs/aprs_beacon.h b/core/aprs/aprs_beacon.h
+index b14c6e5..6d645e4 100644
+--- a/core/aprs/aprs_beacon.h
++++ b/core/aprs/aprs_beacon.h
+@@ -7,7 +7,9 @@
+ //
+ // SmartBeaconing is the algorithm Tony Arnerich (KD7TA) and Steve Bragg (KA9MVA) published for the HamHUD tracker
+ // and released for anyone to use: the rate follows the speed between a slow and a fast setting, and a turn sharper
+-// than (min angle + slope / speed) sends at once after a minimum time ("corner pegging").
++// than (min angle + slope / speed) sends at once after a minimum time ("corner pegging"). Its settings are kept in
++// the published (and Kenwood's) units: speeds in whole mph, the slope in 10 degree x mph, rates and times in seconds.
++// Only the GPS speed is converted (km/h to mph, 1 mph = 1.609344 km/h), inside the arithmetic below.
+ #ifndef RFOUNDRY_APRS_BEACON_H
+ #define RFOUNDRY_APRS_BEACON_H
+ 
+@@ -17,6 +19,35 @@
+ #define APRS_MIN_INTERVAL_FLOOR_S	10	// no configuration sends more often than this
+ #define APRS_MANUAL_FLOOR_S		5	// "send now" pressed again sooner is ignored
+ 
++// The SmartBeaconing settings (docs/spec/aprs.md 7.1; the codeplug's aprsSmart record, settings-keys.md), with
++// Kenwood's defaults and the ranges the radio takes
++typedef struct {
++	uint8_t low_mph;		// below: the slow rate, no turn beacons
++	uint8_t high_mph;		// above: the fast rate
++	uint16_t slow_s;		// the slow rate
++	uint8_t fast_s;			// the fast rate
++	uint8_t turn_deg;		// the smallest turn angle
++	uint8_t slope_10degmph;		// turn slope, 10 degree x mph units (26 = 260 degree x mph)
++	uint8_t turn_s;			// the least time since the last beacon for a turn beacon
++} aprs_smart_t;
++#define APRS_SMART_DEFAULTS	{ 5, 70, 1800, 120, 28, 26, 30 }
++#define APRS_SB_LOW_MPH_MIN	1
++#define APRS_SB_LOW_MPH_MAX	30
++#define APRS_SB_HIGH_MPH_MIN	2
++#define APRS_SB_HIGH_MPH_MAX	90
++#define APRS_SB_SLOW_S_MIN	60
++#define APRS_SB_SLOW_S_MAX	6000
++#define APRS_SB_FAST_S_MIN	10
++#define APRS_SB_FAST_S_MAX	180
++#define APRS_SB_TURN_DEG_MIN	5
++#define APRS_SB_TURN_DEG_MAX	90
++#define APRS_SB_SLOPE_MIN	1
++#define APRS_SB_SLOPE_MAX	255
++#define APRS_SB_TURN_S_MIN	5
++#define APRS_SB_TURN_S_MAX	180
++#define APRS_SB_TURN_CAP_DEG	120	// the turn threshold never exceeds this
++#define APRS_SMART_REC_LEN	8	// the aprsSmart record's bytes
++
+ typedef enum {
+ 	APRS_WHY_NONE, APRS_WHY_INTERVAL, APRS_WHY_SMART, APRS_WHY_TURN, APRS_WHY_DISTANCE, APRS_WHY_PTT,
+ 	APRS_WHY_MANUAL, APRS_WHY_BOOT, APRS_WHY_COUNT,
+@@ -26,16 +57,12 @@ typedef struct {
+ 	bool auto_on;		// automatic beacons at all (the master "APRS TX" switch; manual works without it)
+ 	uint16_t interval_s;	// fixed interval, 0 = off
+ 	bool smart;		// SmartBeaconing (replaces the interval while a speed is known)
+-	uint16_t fast_kmh, slow_kmh;	// speeds for the fast and slow rates
+-	uint16_t fast_s, slow_s;	// rates at those speeds
+-	uint8_t turn_deg;	// minimum turn angle
+-	uint16_t turn_slope;	// degrees x km/h, divided by the speed and added to it (400 at 20 km/h adds 20 degrees)
+-	uint8_t turn_s;		// minimum time between turn beacons
++	aprs_smart_t sb;	// its settings
+ 	uint16_t distance_m;	// moved this far since the last beacon, 0 = off
+ 	bool after_ptt;		// after our own transmission ends ...
+ 	uint16_t ptt_gap_s;	// ... if the last beacon is at least this old
+ 	bool boot;		// the first valid position after power-up
+-	uint16_t min_s;		// hard minimum between automatic beacons (at least APRS_MIN_INTERVAL_FLOOR_S)
++	uint16_t min_s;		// least time between automatic beacons other than SmartBeaconing's (at least the floor)
+ } aprs_beacon_cfg_t;
+ 
+ typedef struct {
+@@ -59,6 +86,9 @@ typedef struct {
+ } aprs_beacon_t;
+ 
+ void aprs_beacon_init(aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg, uint32_t now_ms);
++// Every tick before aprs_beacon_due: with SmartBeaconing, a last beacon sent without a course (stopped, or none yet)
++// takes the first course while moving as the heading turns are measured from (aprs.md 7.1)
++void aprs_beacon_track(aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg, const aprs_beacon_pos_t *pos);
+ // Events
+ void aprs_beacon_manual(aprs_beacon_t *b, uint32_t now_ms);
+ // Our transmission ended: a beacon follows if after_ptt is set and the last one is at least ptt_gap_s old (else the
+@@ -69,10 +99,17 @@ uint8_t aprs_beacon_due(const aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg, co
+ 			uint32_t now_ms);
+ // The beacon for why went out (or was handed to the radio) from pos
+ void aprs_beacon_sent(aprs_beacon_t *b, uint8_t why, const aprs_beacon_pos_t *pos, uint32_t now_ms);
+-// The SmartBeaconing rate in seconds at a speed (exposed for the tests and the view)
+-uint16_t aprs_smart_rate_s(const aprs_beacon_cfg_t *cfg, uint16_t speed_kmh);
+-// The turn threshold in degrees at a speed
+-uint16_t aprs_smart_turn_deg(const aprs_beacon_cfg_t *cfg, uint16_t speed_kmh);
++// The SmartBeaconing rate in seconds at a GPS speed in km/h (exposed for the tests and the view)
++uint16_t aprs_smart_rate_s(const aprs_smart_t *sb, uint16_t speed_kmh);
++// The turn threshold in degrees at a GPS speed in km/h (at most APRS_SB_TURN_CAP_DEG)
++uint16_t aprs_smart_turn_deg(const aprs_smart_t *sb, uint16_t speed_kmh);
++// Below the low speed (or 0): the slow rate and no turn beacons
++bool aprs_smart_slow(const aprs_smart_t *sb, uint16_t speed_kmh);
++// Every field in range and the high speed above the low one
++bool aprs_smart_ok(const aprs_smart_t *sb);
++// The aprsSmart record's bytes (little endian) and back: false, sb unchanged, when a field is out of range
++void aprs_smart_pack(const aprs_smart_t *sb, uint8_t r[APRS_SMART_REC_LEN]);
++bool aprs_smart_unpack(const uint8_t r[APRS_SMART_REC_LEN], aprs_smart_t *sb);
+ // Seconds until the next time based beacon (interval or SmartBeaconing rate), 0 = due, 0xFFFF = none planned
+ uint16_t aprs_beacon_next_s(const aprs_beacon_t *b, const aprs_beacon_cfg_t *cfg, const aprs_beacon_pos_t *pos,
+ 			    uint32_t now_ms);
+diff --git a/core/codeplug/codeplug_kv.h b/core/codeplug/codeplug_kv.h
+index 64bfaa0..b9c9625 100644
+--- a/core/codeplug/codeplug_kv.h
++++ b/core/codeplug/codeplug_kv.h
+@@ -113,6 +113,7 @@
+ #define CODEPLUG_KEY_APRS_SEND_VIA	0xD96Du	// enum: APRS sent via
+ #define CODEPLUG_KEY_APRS_KISS		0xD96Eu	// bool: KISS on USB
+ #define CODEPLUG_KEY_APRS_MORE		0xD96Fu	// record: APRS details
++#define CODEPLUG_KEY_APRS_SMART		0xD970u	// record: SmartBeaconing settings
+ #define CODEPLUG_KEY_ANSWER_RADIO_CHECK	0xD980u	// bool: Answer radio checks
+ #define CODEPLUG_KEY_ANSWER_CALL_ALERT	0xD981u	// bool: Answer call alerts
+ #define CODEPLUG_KEY_MESSAGE_FORMAT	0xD982u	// enum: Message format
+diff --git a/core/config.h b/core/config.h
+index 88cb298..4ca13c5 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -262,6 +262,9 @@
+ #ifndef CONFIG_SETTINGS_KEYS
+ #define CONFIG_SETTINGS_KEYS		0
+ #endif
++#ifndef CONFIG_APRS_SMART_SETTINGS
++#define CONFIG_APRS_SMART_SETTINGS	0
++#endif
+ #ifndef CONFIG_VOLUME_BAR
+ #define CONFIG_VOLUME_BAR		1
+ #endif
+diff --git a/core/debuglink/debuglink_aprs.c b/core/debuglink/debuglink_aprs.c
+index d5f5d95..d9cbd47 100644
+--- a/core/debuglink/debuglink_aprs.c
++++ b/core/debuglink/debuglink_aprs.c
+@@ -51,6 +51,11 @@ static void view_settings(dl_text_t *t)
+ 	dl_text(t, "set.aprs_dmr_udt=%u\nset.aprs_kiss=%u\nset.aprs_rx=%u\nset.aprs_igate=%u\n",
+ 		c.dmr_udt, c.kiss, c.rx_on, c.igate);
+ 	dl_text(t, "set.aprs_igate_tx=%u\nset.aprs_digi=%u\nset.aprs_to_is=%u\n", c.igate_tx, c.digi, c.to_is);
++#if CONFIG_APRS_SMART_SETTINGS
++	dl_text(t, "set.aprs_sb_low_mph=%u\nset.aprs_sb_high_mph=%u\nset.aprs_sb_slow_s=%u\nset.aprs_sb_fast_s=%u\n"
++		"set.aprs_sb_turn_deg=%u\nset.aprs_sb_slope_10degmph=%u\nset.aprs_sb_turn_s=%u\n", c.sb.low_mph,
++		c.sb.high_mph, c.sb.slow_s, c.sb.fast_s, c.sb.turn_deg, c.sb.slope_10degmph, c.sb.turn_s);
++#endif
+ }
+ 
+ void debuglink_view_aprs(uint8_t part, dl_text_t *t)
+@@ -122,6 +127,11 @@ static uint8_t set_field(uint8_t field, uint32_t val)
+ 	aprs_cfg_t c;
+ 
+ 	aprs_get_cfg(&c);
++#if CONFIG_APRS_SMART_SETTINGS
++	if (field >= DL_APRS_F_SB_LOW_MPH && val > (field == DL_APRS_F_SB_SLOW_S ? 0xFFFFu : 0xFFu)) {
++		return DL_ST_BAD_ARG;
++	}
++#endif
+ 	switch (field) {
+ 	case DL_APRS_F_TX: c.tx_on = val != 0; break;
+ 	case DL_APRS_F_REGION:
+@@ -179,9 +189,23 @@ static uint8_t set_field(uint8_t field, uint32_t val)
+ 		}
+ 		c.txdelay = (uint8_t)val;
+ 		break;
++#if CONFIG_APRS_SMART_SETTINGS
++	case DL_APRS_F_SB_LOW_MPH: c.sb.low_mph = (uint8_t)val; break;
++	case DL_APRS_F_SB_HIGH_MPH: c.sb.high_mph = (uint8_t)val; break;
++	case DL_APRS_F_SB_SLOW_S: c.sb.slow_s = (uint16_t)val; break;
++	case DL_APRS_F_SB_FAST_S: c.sb.fast_s = (uint8_t)val; break;
++	case DL_APRS_F_SB_TURN_DEG: c.sb.turn_deg = (uint8_t)val; break;
++	case DL_APRS_F_SB_SLOPE_10DEGMPH: c.sb.slope_10degmph = (uint8_t)val; break;
++	case DL_APRS_F_SB_TURN_S: c.sb.turn_s = (uint8_t)val; break;
++#endif
+ 	default:
+ 		return DL_ST_BAD_ARG;
+ 	}
++#if CONFIG_APRS_SMART_SETTINGS
++	if (!aprs_smart_ok(&c.sb)) {
++		return DL_ST_BAD_ARG;
++	}
++#endif
+ 	aprs_set_cfg(&c, hal_millis());
+ 	return DL_ST_OK;
+ }
+diff --git a/core/debuglink/debuglink_proto.h b/core/debuglink/debuglink_proto.h
+index 69b7adf..f1d30f2 100644
+--- a/core/debuglink/debuglink_proto.h
++++ b/core/debuglink/debuglink_proto.h
+@@ -231,6 +231,15 @@ enum {
+ 	DL_APRS_F_TO_IS,		// our own packets to APRS-IS (the host helper, or the radio's own client) 0/1
+ 	DL_APRS_F_POWER,		// RF power: 0 = the radio's current level, n = the board's level n - 1
+ 	DL_APRS_F_AMBIGUITY,		// position ambiguity 0-4 (APRS101 ch. 8), for APRS packets and DMR reports
++	// SmartBeaconing (aprs.md 7.1; builds with CONFIG_APRS_SMART_SETTINGS, else bad argument), in its own units; a
++	// value that leaves the set out of range: bad argument
++	DL_APRS_F_SB_LOW_MPH,		// low speed, mph 1-30 (below the high speed)
++	DL_APRS_F_SB_HIGH_MPH,		// high speed, mph 2-90
++	DL_APRS_F_SB_SLOW_S,		// slow rate, s 60-6000
++	DL_APRS_F_SB_FAST_S,		// fast rate, s 10-180
++	DL_APRS_F_SB_TURN_DEG,		// turn angle, degrees 5-90
++	DL_APRS_F_SB_SLOPE_10DEGMPH,	// turn slope, 10 degree x mph units 1-255
++	DL_APRS_F_SB_TURN_S,		// turn time, s 5-180
+ };
+ 
+ // DL_CMD_SNMP operations (first payload byte; docs/spec/debuglink.md 3.17)
+diff --git a/core/hostlink/build_info.c b/core/hostlink/build_info.c
+index 1110acc..5773221 100644
+--- a/core/hostlink/build_info.c
++++ b/core/hostlink/build_info.c
+@@ -236,6 +236,9 @@ static const char features[] =
+ #if CONFIG_SETTINGS_KEYS
+ 	"SETTINGS_KEYS,"
+ #endif
++#if CONFIG_APRS_SMART_SETTINGS && CONFIG_APRS
++	"APRS_SMART,"
++#endif
+ #if CONFIG_UNITS
+ 	"UNITS,"
+ #endif
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 6b1f740..a330be0 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -1119,6 +1119,41 @@ msgctxt "APRS_WHY_CANT_RECEIVE"
+ msgid "This radio can't receive APRS"
+ msgstr "Esta radio no recibe APRS"
+ 
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_LOW_SPEED"
++msgid "Low speed"
++msgstr "Velocidad baja"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_HIGH_SPEED"
++msgid "High speed"
++msgstr "Velocidad alta"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_SLOW_RATE"
++msgid "Slow rate"
++msgstr "Intervalo lento"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_FAST_RATE"
++msgid "Fast rate"
++msgstr "Intervalo rápido"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_TURN_ANGLE"
++msgid "Turn angle"
++msgstr "Ángulo de giro"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_TURN_SLOPE"
++msgid "Turn slope"
++msgstr "Pendiente de giro"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_TURN_TIME"
++msgid "Turn time"
++msgstr "Tiempo de giro"
++
+ #: core/ui/ui_aprs.c
+ msgctxt "APRS_DIAG_REFRESH"
+ msgid "Refresh"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 435a6da..7e0f4b7 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -1119,6 +1119,41 @@ msgctxt "APRS_WHY_CANT_RECEIVE"
+ msgid "This radio can't receive APRS"
+ msgstr "Pas de RX APRS"
+ 
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_LOW_SPEED"
++msgid "Low speed"
++msgstr "Vitesse basse"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_HIGH_SPEED"
++msgid "High speed"
++msgstr "Vitesse haute"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_SLOW_RATE"
++msgid "Slow rate"
++msgstr "Intervalle lent"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_FAST_RATE"
++msgid "Fast rate"
++msgstr "Intervalle rapide"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_TURN_ANGLE"
++msgid "Turn angle"
++msgstr "Angle de virage"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_TURN_SLOPE"
++msgid "Turn slope"
++msgstr "Pente de virage"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_TURN_TIME"
++msgid "Turn time"
++msgstr "Délai de virage"
++
+ #: core/ui/ui_aprs.c
+ msgctxt "APRS_DIAG_REFRESH"
+ msgid "Refresh"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 452ea0d..2081797 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -1119,6 +1119,41 @@ msgctxt "APRS_WHY_CANT_RECEIVE"
+ msgid "This radio can't receive APRS"
+ msgstr "Questa radio non riceve APRS"
+ 
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_LOW_SPEED"
++msgid "Low speed"
++msgstr "Velocità bassa"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_HIGH_SPEED"
++msgid "High speed"
++msgstr "Velocità alta"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_SLOW_RATE"
++msgid "Slow rate"
++msgstr "Intervallo lento"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_FAST_RATE"
++msgid "Fast rate"
++msgstr "Intervallo veloce"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_TURN_ANGLE"
++msgid "Turn angle"
++msgstr "Angolo di svolta"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_TURN_SLOPE"
++msgid "Turn slope"
++msgstr "Pendenza svolta"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_TURN_TIME"
++msgid "Turn time"
++msgstr "Tempo di svolta"
++
+ #: core/ui/ui_aprs.c
+ msgctxt "APRS_DIAG_REFRESH"
+ msgid "Refresh"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 9a3f764..c722083 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -1121,6 +1121,41 @@ msgctxt "APRS_WHY_CANT_RECEIVE"
+ msgid "This radio can't receive APRS"
+ msgstr "本机无法接收 APRS"
+ 
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_LOW_SPEED"
++msgid "Low speed"
++msgstr "低速"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_HIGH_SPEED"
++msgid "High speed"
++msgstr "高速"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_SLOW_RATE"
++msgid "Slow rate"
++msgstr "低速间隔"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_FAST_RATE"
++msgid "Fast rate"
++msgstr "高速间隔"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_TURN_ANGLE"
++msgid "Turn angle"
++msgstr "转角"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_TURN_SLOPE"
++msgid "Turn slope"
++msgstr "转角系数"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_LABEL_TURN_TIME"
++msgid "Turn time"
++msgstr "转角时间"
++
+ #: core/ui/ui_aprs.c
+ msgctxt "APRS_DIAG_REFRESH"
+ msgid "Refresh"
+diff --git a/core/ui/ui_aprs.c b/core/ui/ui_aprs.c
+index 38dfc82..0552025 100644
+--- a/core/ui/ui_aprs.c
++++ b/core/ui/ui_aprs.c
+@@ -2,8 +2,9 @@
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Tools > APRS (docs/spec/aprs.md 10): what APRS is doing (callsign, frequency, position, next beacon, or why nothing
+ // can be sent) and the everyday choices, one row each: send now, automatic beacons, the frequency (region), the RF
+-// power (as the channel, or a level of its own), the digipeater path (the hops), our SSID, the interval, SmartBeaconing, the
+-// way out (radio / DMR / both), KISS on the host port, and the stations heard (receive builds). Where the position
++// power (as the channel, or a level of its own), the digipeater path (the hops), our SSID, the interval, SmartBeaconing
++// (with CONFIG_APRS_SMART_SETTINGS its own page, aprs-smart), the way out (radio / DMR / both), KISS on the host port,
++// and the stations heard (receive builds). Where the position
+ // comes from is the position service's (Settings > Location, ui_position.c). The rest (symbol, comment, digital
+ // format, iGate, digipeater) is set with qdmr, the debug link or tools/rfoundry_debug.py (aprs.md 11).
+ #include <string.h>
+@@ -399,7 +400,11 @@ static void aprs_select(uint16_t i, bool hold)
+ 		c.ssid = (uint8_t)((c.ssid + (hold ? 15u : 1u)) % 16u);	// 0-15, wrapping; hold steps back
+ 		break;
+ 	case AP_INTERVAL: c.interval_s = intervals[(interval_index(c.interval_s) + 1u) % N_INTERVALS]; break;
++#if CONFIG_APRS_SMART_SETTINGS
++	case AP_SMART: ui_push(SCR_APRS_SMART, 0); return;
++#else
+ 	case AP_SMART: c.smart = !c.smart; break;
++#endif
+ 	case AP_VIA: c.via = (uint8_t)((c.via + 1u) % APRS_VIA_COUNT); break;
+ 	case AP_DMR_DST:
+ 		aprs_begin_edit(AP_DMR_DST);
+@@ -431,6 +436,102 @@ const ui_scr_def_t ui_aprs_screen = {
+ 	.count = aprs_count, .item = aprs_item, .select = aprs_select, .body = aprs_body,
+ };
+ 
++// --- SmartBeaconing (aprs.md 7.1, 10; CONFIG_APRS_SMART_SETTINGS): on or off and its seven settings, in the units
++// they are kept in (speeds in whole mph, the turn slope in 10 degree x mph). OK steps up and wraps, long OK steps down ---
++#if CONFIG_APRS_SMART_SETTINGS
++enum { SB_ON, SB_LOW, SB_HIGH, SB_SLOW, SB_FAST, SB_ANGLE, SB_SLOPE, SB_TIME, SB_COUNT };
++
++static uint16_t smart_count(void) { return SB_COUNT; }
++
++static void sb_unit(sbuf_t *b, uint32_t v, const char *unit)
++{
++	sb_u32(b, v, 1);
++	sb_str(b, unit);
++}
++
++static void smart_item(uint16_t i, ui_item_t *it)
++{
++	static const tr_id_t names[SB_COUNT] = { TRN(APRS_LABEL_SMARTBEACONING, "SmartBeaconing"),
++		TRN(APRS_LABEL_LOW_SPEED, "Low speed"), TRN(APRS_LABEL_HIGH_SPEED, "High speed"),
++		TRN(APRS_LABEL_SLOW_RATE, "Slow rate"), TRN(APRS_LABEL_FAST_RATE, "Fast rate"),
++		TRN(APRS_LABEL_TURN_ANGLE, "Turn angle"), TRN(APRS_LABEL_TURN_SLOPE, "Turn slope"),
++		TRN(APRS_LABEL_TURN_TIME, "Turn time") };
++	aprs_cfg_t c;
++	if (i >= SB_COUNT) {
++		return;
++	}
++	ui_svc_aprs_cfg(&c);
++	it->num = (char)('1' + i);
++	str_copy(it->label, sizeof it->label, tr(names[i]));
++	sbuf_t b;
++	sb_init(&b, it->value, sizeof it->value);
++	const aprs_smart_t *sb = &c.sb;
++	switch (i) {
++	case SB_ON: sb_str(&b, c.smart ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off")); break;
++	case SB_LOW: sb_unit(&b, sb->low_mph, " mph"); break;
++	case SB_HIGH: sb_unit(&b, sb->high_mph, " mph"); break;
++	case SB_SLOW:
++		if (sb->slow_s % 60u == 0) {
++			sb_unit(&b, sb->slow_s / 60u, " min");
++		} else {
++			sb_unit(&b, sb->slow_s, " s");
++		}
++		break;
++	case SB_FAST: sb_unit(&b, sb->fast_s, " s"); break;
++	case SB_ANGLE: sb_unit(&b, sb->turn_deg, GLYPH_DEGREE); break;
++	case SB_SLOPE: sb_u32(&b, sb->slope_10degmph, 1); break;	// in 10 degree x mph units, as Kenwood shows it
++	default: sb_unit(&b, sb->turn_s, " s"); break;
++	}
++}
++
++// v one step of inc up (down) on the grid lo, lo + inc, ... hi, wrapping at the ends
++static uint16_t sb_step(uint16_t v, uint16_t lo, uint16_t hi, uint16_t inc, bool down)
++{
++	if (down) {
++		return v <= lo || v > hi ? hi : (uint16_t)(lo + ((v - lo + inc - 1u) / inc - 1u) * inc);
++	}
++	v = v < lo ? lo : (uint16_t)(lo + ((v - lo) / inc + 1u) * inc);
++	return v > hi ? lo : v;
++}
++
++static void smart_select(uint16_t i, bool hold)
++{
++	aprs_cfg_t c;
++	ui_svc_aprs_cfg(&c);
++	aprs_smart_t *sb = &c.sb;
++	switch (i) {
++	case SB_ON: c.smart = !c.smart; break;
++	case SB_LOW:	// below the high speed
++		sb->low_mph = (uint8_t)sb_step(sb->low_mph, APRS_SB_LOW_MPH_MIN,
++			sb->high_mph <= APRS_SB_LOW_MPH_MAX ? sb->high_mph - 1u : APRS_SB_LOW_MPH_MAX, 1, hold);
++		break;
++	case SB_HIGH:	// above the low speed
++		sb->high_mph = (uint8_t)sb_step(sb->high_mph,
++			sb->low_mph >= APRS_SB_HIGH_MPH_MIN ? sb->low_mph + 1u : APRS_SB_HIGH_MPH_MIN, APRS_SB_HIGH_MPH_MAX, 1,
++			hold);
++		break;
++	case SB_SLOW: sb->slow_s = sb_step(sb->slow_s, APRS_SB_SLOW_S_MIN, APRS_SB_SLOW_S_MAX, 60, hold); break;
++	case SB_FAST: sb->fast_s = (uint8_t)sb_step(sb->fast_s, APRS_SB_FAST_S_MIN, APRS_SB_FAST_S_MAX, 10, hold); break;
++	case SB_ANGLE:
++		sb->turn_deg = (uint8_t)sb_step(sb->turn_deg, APRS_SB_TURN_DEG_MIN, APRS_SB_TURN_DEG_MAX, 1, hold);
++		break;
++	case SB_SLOPE:
++		sb->slope_10degmph = (uint8_t)sb_step(sb->slope_10degmph, APRS_SB_SLOPE_MIN, APRS_SB_SLOPE_MAX, 1, hold);
++		break;
++	case SB_TIME: sb->turn_s = (uint8_t)sb_step(sb->turn_s, APRS_SB_TURN_S_MIN, APRS_SB_TURN_S_MAX, 5, hold); break;
++	default: return;
++	}
++	ui_svc_aprs_set_cfg(&c);
++	ui_dirty();
++}
++
++const ui_scr_def_t ui_aprs_smart_screen = {
++	.name = "aprs-smart", .flags = SF_LIST | SF_NUMBERED, .prefix = TRN(APRS_LABEL_SMARTBEACONING, "SmartBeaconing"),
++	.hint = TRN(HINT_0_9_PICK_BACK, "0-9 pick  Back"),
++	.count = smart_count, .item = smart_item, .select = smart_select,
++};
++#endif
++
+ // Full bytes are copied once; a new packet never changes the rows being inspected.
+ #if CONFIG_APRS_RX
+ static uint8_t frame_bytes[AX25_FRAME_MAX];
+diff --git a/core/ui/ui_keys.h b/core/ui/ui_keys.h
+index 3cdd08e..a26ebaf 100644
+--- a/core/ui/ui_keys.h
++++ b/core/ui/ui_keys.h
+@@ -16,6 +16,7 @@
+ #include "radio/radio_keys.h"
+ 
+ #define UI_KEYS_APRS_MORE_LEN	18	// docs/spec/settings-keys.md, aprsMore
++#define UI_KEYS_APRS_SMART_LEN	8	// ... aprsSmart (APRS_SMART_REC_LEN)
+ #define UI_KEYS_ZONES_LEN	SETTINGS_ROAM_ZONE_BYTES
+ 
+ typedef struct {
+@@ -55,6 +56,7 @@ typedef struct {
+ 	uint8_t privacy[3];		// type, key (u16)
+ 	uint8_t fixed_pos[8];		// lat, lon (i32, 1e-7 degree)
+ 	uint8_t aprs_more[UI_KEYS_APRS_MORE_LEN];
++	uint8_t aprs_sb[UI_KEYS_APRS_SMART_LEN];
+ 	uint8_t roam_zones[UI_KEYS_ZONES_LEN];
+ 	uint8_t crash[3];		// mode, contact (u16)
+ } ui_keys_t;
+@@ -128,6 +130,7 @@ static const ui_key_rec_t ui_key_recs[] = {
+ 	UI_KEY_REC(CODEPLUG_KEY_DEFAULT_PRIVACY, CONFIG_DMR_PRIVACY, ui_keys_t, privacy),
+ 	UI_KEY_REC(CODEPLUG_KEY_FIXED_POSITION, CONFIG_POSITION, ui_keys_t, fixed_pos),
+ 	UI_KEY_REC(CODEPLUG_KEY_APRS_MORE, CONFIG_APRS, ui_keys_t, aprs_more),
++	UI_KEY_REC(CODEPLUG_KEY_APRS_SMART, CONFIG_APRS && CONFIG_APRS_SMART_SETTINGS, ui_keys_t, aprs_sb),
+ 	UI_KEY_REC(CODEPLUG_KEY_ROAM_ZONES, CONFIG_DMR_ROAMING, ui_keys_t, roam_zones),
+ 	UI_KEY_REC(CODEPLUG_KEY_CRASH_REPORT, CONFIG_CRASH_REPORT, ui_keys_t, crash),
+ };
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index cc58e1c..6468083 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -88,6 +88,9 @@ extern const ui_scr_def_t ui_find_screen;
+ extern const ui_scr_def_t ui_dmr_dial_screen;
+ #endif
+ extern const ui_scr_def_t ui_aprs_screen, ui_aprs_heard_screen, ui_aprs_station_screen;	// ui_aprs.c
++#if CONFIG_APRS_SMART_SETTINGS
++extern const ui_scr_def_t ui_aprs_smart_screen;
++#endif
+ #if CONFIG_APRS_RX
+ extern const ui_scr_def_t ui_aprs_frame_screen, ui_aprs_scope_screen, ui_aprs_sonde_screen;
+ #endif
+@@ -11620,6 +11623,9 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ 	[SCR_EMERGENCY] = &emergency_screen, [SCR_SCAN] = &scan_screen,
+ 	[SCR_ROAM] = &roam_screen, [SCR_APRS] = &ui_aprs_screen, [SCR_APRS_HEARD] = &ui_aprs_heard_screen,
+ 	[SCR_APRS_STATION] = &ui_aprs_station_screen,
++#if CONFIG_APRS_SMART_SETTINGS
++	[SCR_APRS_SMART] = &ui_aprs_smart_screen,
++#endif
+ #if CONFIG_APRS_RX
+ 	[SCR_APRS_FRAME] = &ui_aprs_frame_screen,
+ 	[SCR_APRS_SCOPE] = &ui_aprs_scope_screen,
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index 577b88a..e07c01d 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -73,6 +73,9 @@ typedef enum {
+ 	SCR_SIGNAL_TOOLS,
+ #endif
+ 	SCR_NEARBY_REPEATERS, SCR_APRS_FRAME, SCR_APRS_SCOPE, SCR_APRS_SONDE,
++#if CONFIG_APRS_SMART_SETTINGS
++	SCR_APRS_SMART,			// Tools > APRS > SmartBeaconing: on or off and its settings (ui_aprs.c)
++#endif
+ #if CONFIG_DMR_NETWORKS
+ 	// A DMR repeater on a network (ui_net.c): what to ask the node, the network's directory, what a search found
+ 	SCR_NET_LINK, SCR_NET_DIR, SCR_NET_FIND,
+diff --git a/core/ui/ui_svc_setkeys.c b/core/ui/ui_svc_setkeys.c
+index 75b82c8..6428516 100644
+--- a/core/ui/ui_svc_setkeys.c
++++ b/core/ui/ui_svc_setkeys.c
+@@ -270,6 +270,7 @@ void ui_keys_unpack(ui_keys_t *k)
+ 	k->aprs_more[9] = c.level;
+ 	k->aprs_more[10] = c.txdelay;
+ 	put32(&k->aprs_more[14], c.freq_hz);
++	aprs_smart_pack(&c.sb, k->aprs_sb);
+ #endif
+ }
+ 
+@@ -390,7 +391,7 @@ void ui_keys_pack(const ui_keys_t *k, const ui_keys_t *was)
+ #endif
+ #if CONFIG_APRS
+ 	if (CH(aprs_beacons) || CH(aprs_freq) || CH(aprs_power) || CH(aprs_interval) || CH(aprs_smart) || CH(aprs_via) ||
+-	    CH(aprs_kiss) || CHR(aprs_more)) {
++	    CH(aprs_kiss) || CHR(aprs_more) || CHR(aprs_sb)) {
+ 		aprs_cfg_t c;
+ 		aprs_get_cfg(&c);
+ 		c.tx_on = k->aprs_beacons;
+@@ -414,6 +415,8 @@ void ui_keys_pack(const ui_keys_t *k, const ui_keys_t *was)
+ 			c.txdelay = r[10];
+ 			c.freq_hz = get32(&r[14]);
+ 		}
++		if (CHR(aprs_sb))
++			(void)aprs_smart_unpack(k->aprs_sb, &c.sb);	// whole, or not at all
+ 		aprs_set_cfg(&c, now);	// in use at once, and saved
+ 	}
+ #endif
+diff --git a/docs/build-config.md b/docs/build-config.md
+index 24bc41a..2f32fa0 100644
+--- a/docs/build-config.md
++++ b/docs/build-config.md
+@@ -189,6 +189,7 @@ below are for an STM32F4 radio.
+ | `CONFIG_VOLUME_BAR` | y | the volume bar over the screen for 3 s when a knob the MCU reads turns (`docs/spec/radio-features.md` 4.2). About 0.3 KB flash. Off, turning the knob shows nothing |
+ | `CONFIG_REPEATER_LIST` | n | Tools > Repeaters: a repeater list with positions, frequencies and modes, in a file of its own in the data flash (the top 128 KB of the network directories' area), found near the position or by call sign or name, tried on the VFO and added to the channels (`docs/spec/repeater-list.md`). Needs `CONFIG_CHANNEL_EDIT`. When off, its texts (the `RPT_` keys) are left out of the language tables |
+ | `CONFIG_SETTINGS_KEYS` | n | Radio-wide settings as keys of the codeplug settings area, 0xD900-0xD9FF (`docs/spec/settings-keys.md`): applied at start and whenever the codeplug changes, written back when a setting changes on the radio, so a codeplug editor can set them. The debug link's `features=` names `SETTINGS_KEYS`, and the Codeplug Editor shows its Settings pages only then; `features=` also names `UNITS` in a build with `CONFIG_UNITS`, for the Units key. `tools/build_current.py --extension settings-keys` (with the networks overlay) |
++| `CONFIG_APRS_SMART_SETTINGS` | n | SmartBeaconing's seven settings (low and high speed, slow and fast rate, turn angle, turn slope, turn time; `docs/spec/aprs.md` 7.1) can be changed: on the radio (Tools > APRS > SmartBeaconing), in the codeplug's `aprsSmart` key 0xD970 (`docs/spec/settings-keys.md` 2.4) and over the debug link (APRS SET fields 26-32). The debug link's `features=` names `APRS_SMART`, and the Codeplug Editor shows the fields only then. Needs `CONFIG_SETTINGS_KEYS` for the key. `tools/build_current.py --extension smartbeaconing` (with the settings keys overlay); without the switch the overlay's SmartBeaconing keeps the defaults of aprs.md 7.1 |
+ | `CONFIG_ZONE_EDIT` | = `CHANNEL_EDIT` | the zone editor in a zone's list: add, move, copy here and remove channels; rename, copy and delete zones (`docs/spec/ui.md` 2.2). Needs `CONFIG_CHANNEL_EDIT`; without it a zone's list only goes to its channels |
+ | `CONFIG_CONTACT_EDIT` | = `CHANNEL_EDIT` and `DMR` | the contact editor: a new contact from Find's Create contact or Save as contact in actions (`docs/spec/ui.md` 2.4). Needs `CONFIG_CHANNEL_EDIT` and `CONFIG_DMR`; without it contacts come only from a CPS |
+ | `CONFIG_KEY_ASSIGN` | y | key assignment: Settings > Keys and the codeplug's quick-key slots say what the board's programmable keys do (`docs/spec/ui.md` 3.1) |
+diff --git a/docs/spec/aprs.md b/docs/spec/aprs.md
+index b91f00a..cebe68c 100644
+--- a/docs/spec/aprs.md
++++ b/docs/spec/aprs.md
+@@ -100,8 +100,9 @@ with the DMR backend alone.
+   Our SSID comes from the APRS settings (7 by default). No callsign: nothing goes out, the page says why.
+ - RF only on amateur frequencies: the APRS frequency must be in 144-148, 222-225, 420-450 or 902-928 MHz and in a
+   band the board transmits in; else the reason is "not amateur" and nothing is keyed.
+-- A hard minimum of 30 s between automatic beacons (`AUTO_MIN_S`), 10 s for any configuration
+-  (`APRS_MIN_INTERVAL_FLOOR_S`), and "send now" pressed again within 5 s is ignored.
++- A minimum of 30 s between automatic beacons other than SmartBeaconing's rate and turn beacons (`AUTO_MIN_S`: the
++  interval, distance and after-PTT triggers), 10 s for any configuration (`APRS_MIN_INTERVAL_FLOOR_S`, SmartBeaconing
++  included), and "send now" pressed again within 5 s is ignored.
+ - Frames from the host (KISS) must carry our callsign (any SSID) as the source and are rate limited: a burst of 3,
+   then one per 10 s.
+ - CSMA before every RF transmission (section 6); our own PTT always wins (an APRS transmission is aborted, the
+@@ -290,12 +291,12 @@ are in Settings > Location and serve DMR GPS Info and LRRP as well. The engine r
+ `position_fix` every tick; GPS and host fixes carry speed and course. Host NMEA (`$GPRMC`, `$GPGGA` with valid
+ checksums) comes from KISS SetHardware 'N' or a bare `$` line on the host port.
+ 
+-Triggers (`aprs_beacon.c`), all under the hard minimum:
++Triggers (`aprs_beacon.c`), all under the 10 s floor and, except SmartBeaconing, the 30 s minimum (section 3):
+ 
+ | Trigger | Default | |
+ |---|---|---|
+ | Interval | 10 min when beacons are on | 0 = none |
+-| SmartBeaconing | on | slow 5 km/h -> 30 min, fast 90 km/h -> 3 min, linear in between; corner pegging: a turn sharper than 28 degrees + 400 / speed sends after 30 s |
++| SmartBeaconing | on | section 7.1 |
+ | Distance | off | after moving N meters |
+ | After PTT | off | after our own transmission (the user's PTT, not a DMR data burst list), if the last beacon is 2 min old |
+ | Manual | | "Send position now" (UI, debug link) |
+@@ -303,6 +304,63 @@ Triggers (`aprs_beacon.c`), all under the hard minimum:
+ 
+ Without a known speed SmartBeaconing falls back to the interval. The defaults are an open decision (section 14).
+ 
++### 7.1 SmartBeaconing
++
++The algorithm Tony Arnerich KD7TA and Steve Bragg KA9MVA published, with seven settings in the units it was published
++in. The defaults are the ones Kenwood ships (TM-D710, TH-D72), which are also the common defaults of other trackers
++and APRS software. Every setting is kept in these units: in `aprs_smart_t` (`aprs_beacon.h`), in the codeplug's
++`aprsSmart` key ([settings-keys.md](settings-keys.md) 2.2, 2.4) and on the debug link. Never in km/h.
++
++In a build with `CONFIG_APRS_SMART_SETTINGS` they can be set on the radio (Tools > APRS > SmartBeaconing, section
++10), in the `aprsSmart` key and over the debug link (SET fields 26-32, [debuglink.md](debuglink.md)). Without it they
++stay at the defaults.
++
++| Setting | Unit | Range | Default | |
++|---|---|---|---|---|
++| Low speed | mph, whole | 1-30, below the high speed | 5 mph (8.05 km/h) | below it: the slow rate, no turn beacons |
++| High speed | mph, whole | 2-90, above the low speed | 70 mph (112.65 km/h) | above it: the fast rate |
++| Slow rate | s | 60-6000 (1-100 min) | 1800 s (30 min) | the rate below the low speed |
++| Fast rate | s | 10-180 | 120 s | the rate above the high speed |
++| Turn angle | degree | 5-90 | 28 | the least turn that sends |
++| Turn slope | 10 degree x mph | 1-255 | 26 (260 degree x mph, 418 degree x km/h) | added to the turn angle, divided by the speed |
++| Turn time | s | 5-180 | 30 | the least time since the last beacon (any) for a turn beacon |
++
++The fixed values before these settings were: slow below 5 km/h, fast from 90 km/h, slow rate 30 min, fast rate 3 min,
++turn angle 28 degrees, slope 400 degree x km/h, turn time 30 s, threshold capped at 180 degrees.
++
++With the speed in mph:
++
++- Below the low speed, or 0: the rate is the slow rate; no corner pegging.
++- Else the rate is the fast rate above the high speed, else fast rate x high speed / speed, never longer than the
++  slow rate.
++- Corner pegging: threshold = turn angle + 10 x turn slope / speed, at most 120 degrees. A turn beacon goes when the
++  heading has changed by more than the threshold since the heading of the last beacon and the last beacon (any kind)
++  is at least the turn time old.
++- A beacon goes when the last one is at least the rate old, or on a turn.
++
++The speed is the GPS's in whole km/h (`position_fix_t.speed_kmh`); the only conversion is that speed's to mph, inside
++the arithmetic: the speed settings are compared as mph x 1.609344 km/h in 1/1000 km/h (rounded; for every whole km/h
++and whole mph this gives the exact comparison), the rate is fast rate x high speed (km/h) / speed (km/h) and the slope
++term turn slope x 16.09344 / speed (km/h), integer and rounded. So 8 km/h (4.97 mph) is below 5 mph and 9 km/h above
++it; 112 km/h (69.6 mph) uses the formula and 113 km/h (70.2 mph) the fast rate; 56 km/h (34.8 mph, the nearest to 35
++mph) gives 241 s against 240 s at 35.0 mph; 32 km/h (19.9 mph) gives 28 + 13 = 41 degrees.
++
++The fast rate and the turn time may be below the 30 s minimum of the other triggers; only the 10 s floor holds them
++(a turn time below 10 s acts as 10 s).
++
++Deviation from the published algorithm: the reference heading. A beacon sent without a course (stopped: the
++position service has no course at speed 0; or none since the start) left the reference unknown, so no turn was seen
++until the next timed beacon. Here, while SmartBeaconing is on and the reference is unknown, the first course with a
++speed not below the low speed becomes the reference (`aprs_beacon_track`, every tick), without sending: the next
++turn counts.
++
++Storage: `settings_t` has no room, so these settings live in RAM (`aprs_cfg_t.sb`) and in the codeplug's
++`aprsSmart` key only. At start they are the defaults, then the key's when it is present and valid (the settings
++keys' sync). A change on the radio (Tools > APRS > SmartBeaconing, the debug link) writes the key through the same
++sync; where the codeplug can't be written and holds no key, the change lasts until power off. A reload of the APRS
++settings (`aprs_reload`) keeps them. A set out of range, or with the high speed not above the low, is refused whole
++(`aprs_smart_ok`).
++
+ ## 8. Positions over DMR
+ 
+ Built with `CONFIG_APRS_DMR`. Send via (FM (AFSK) / DMR / Both; DMR always in a build without the AX.25 half): DMR
+@@ -390,7 +448,8 @@ position now, Automatic beacons, Frequency (region: N America 144.390, Europe 14
+ 144.575, Japan 144.660, China 144.640, Brazil 145.570, Custom; hold OK to enter a custom frequency), Power (As channel,
+ then each of the board's levels), Path (the
+ digipeater path of RF packets: None, WIDE1-1, WIDE1-1,WIDE2-1, WIDE2-1, WIDE2-2; OK steps to the next and WIDE2-2
+-wraps to None), Interval (Off, 1, 2, 5, 10, 30 min), SmartBeaconing, Send via (FM (AFSK), DMR, Both), DMR destination
++wraps to None), Interval (Off, 1, 2, 5, 10, 30 min), SmartBeaconing (shows On or Off; OK switches it, or with
++`CONFIG_APRS_SMART_SETTINGS` opens its page, below), Send via (FM (AFSK), DMR, Both), DMR destination
+ (OK opens a numeric editor), KISS on USB, Stations
+ heard (RX builds: the list, most recent first, dimmed when heard through a digipeater; a station with a position shows
+ its distance and compass point from ours, `position_now` as DMR GPS Info uses it, "14.5 km NE" by `sb_range`,
+@@ -408,6 +467,14 @@ The page shows the rows the build has:
+ | No `CONFIG_APRS_DMR` | Send via, DMR destination | the same |
+ | No `CONFIG_APRS_AFSK` | Frequency, Power, Path, Send via, Stations heard, SSID; "KISS on USB" reads "NMEA on USB" | position, next beacon, count |
+ 
++SmartBeaconing (`aprs-smart`, builds with `CONFIG_APRS_SMART_SETTINGS`): SmartBeaconing (On / Off), Low speed, High
++speed, Slow rate, Fast rate, Turn angle, Turn slope, Turn time, numbered 1-8. OK steps a value up and wraps at its top
++to its bottom; a long OK steps down and wraps the other way. Steps: speeds 1 mph, slow rate 1 min, fast rate 10 s,
++turn angle 1 degree, turn slope 1, turn time 5 s. The low speed stays below the high speed and the high above the low
++(each wraps inside that). The speeds show in mph ("5 mph"), the slow rate in minutes ("30 min"; seconds when a key set
++a value off the minute), the fast rate and turn time in seconds, the turn angle in degrees, the turn slope as its
++number in 10 degree x mph units (26).
++
+ The digit keys follow the rows shown. Where the position comes from, the fixed position and "Send in DMR calls" are
+ in Settings > Location ([position.md](position.md) 6).
+ 
+@@ -431,7 +498,8 @@ debug link (`rfoundry_debug.py aprs set`) and later by qdmr through the native c
+ (TX, SmartBeaconing, compressed, after PTT, boot, KISS, narrow, RX), `aprs_flags2` (iGate, iGate TX, messaging, UDT,
+ to APRS-IS), `aprs_region`, `aprs_ssid`, `aprs_freq_hz`, `aprs_dmr_dst`, `aprs_interval_s`, `aprs_distance_m`,
+ `aprs_symbol`, `aprs_path`, `aprs_level`, `aprs_power` (0 = the radio's current level, n = the board's level n - 1),
+-`aprs_txdelay`, `aprs_misc` bits 0-3 (via, digipeater). The position fields in the same record (`aprs_lat`,
++`aprs_txdelay`, `aprs_misc` bits 0-3 (via, digipeater). SmartBeaconing's own settings are not in `settings_t`
++(section 7.1). The position fields in the same record (`aprs_lat`,
+ `aprs_lon`, `aprs_alt_m`, `aprs_pos_src`, the DMR GPS Info flag, `aprs_misc` bits 4-7) are the position service's
+ ([position.md](position.md) 5): APRS never changes them, and its save keeps them. The codeplug's APRS record 1 (EEPROM 0x1588,
+ 64 bytes each) gives the SSID, path, symbol, comment and ambiguity when present; its fixed position and frequency
+@@ -454,7 +522,7 @@ is taken once at the first start-up, unless it is 0: that first time a 0 is mark
+ SSID (a byte no one set would otherwise drop the SSID from every packet). A later CPS write of another SSID is taken.
+ 
+ Defaults: TX off, region N America, SSID 7, symbol `/[`, path WIDE1-1,WIDE2-1, compressed, interval 10 min,
+-SmartBeaconing on, level 50, TX delay 300 ms, via Radio, destination 310999; messaging and RX only on boards with a
++SmartBeaconing on with the defaults of section 7.1, level 50, TX delay 300 ms, via Radio, destination 310999; messaging and RX only on boards with a
+ receive path.
+ 
+ ## 12. Size
+@@ -466,7 +534,8 @@ AX.25, the tone plan, KISS, messages and the receive path.
+ ## 13. Tests
+ 
+ Host: `make -C tests/host` runs `aprsTest` (spec vectors: AX.25, FCS, stuffing, KISS, every APRS format, NMEA, the
+-triggers, the iGate rules, a modulate / demodulate loop; `--sweep` prints the decode rate against SNR, `--wav DIR`
++triggers; SmartBeaconing against the published formula in mph at every km/h, its boundaries, the turn cap, the turn
++time, the reference heading and the `aprsSmart` record; the iGate rules, a modulate / demodulate loop; `--sweep` prints the decode rate against SNR, `--wav DIR`
+ writes `aprs_test_44k1.wav` with three frames) and `aprsRadioTest` (the engine with the radio core: beacons on the
+ air decoded back, the minimum interval, CSMA on a busy channel, PTT cutting a transmission, the not-amateur block,
+ manual and after-PTT triggers, KISS and NMEA from the host, messages with acks, the station list, digipeating and
+@@ -505,6 +574,8 @@ is still to run on the HR_C7000 boards. Per-radio levels and results are in the
+ ## 14. Open decisions
+ 
+ - Default triggers: SmartBeaconing on with a 10 min interval fallback, after-PTT and boot off.
++- SmartBeaconing's settings: the ranges of common trackers were taken as a model; the exact limits of each radio may
++  differ (section 7.1).
+ - A registered tocall instead of APZRDF.
+ - The LRRP request ID and token for unsolicited reports to BrandMeister; whether LRRP answers should use the APRS
+   position when there is no GPS. (Settings > Location > Send position, which drove nothing, is gone: the interval is
+diff --git a/docs/spec/debuglink.md b/docs/spec/debuglink.md
+index 1d674ee..50cd9c6 100644
+--- a/docs/spec/debuglink.md
++++ b/docs/spec/debuglink.md
+@@ -159,7 +159,9 @@ channels only for such a radio. `NXDN` likewise: a build with `CONFIG_NXDN` on a
+ it at either rate ([nxdn.md](nxdn.md) 6). `SETTINGS_KEYS` is in it in a build with `CONFIG_SETTINGS_KEYS`: the radio
+ applies and writes its radio-wide settings as the codeplug's keys 0xD900-0xD9FF ([settings-keys.md](settings-keys.md)),
+ so the Codeplug Editor offers its Settings pages only then. `UNITS` is in it in a build with `CONFIG_UNITS` (Settings >
+-Display > Units), so the editor offers the Units key (0xD91F) only there. `off=` lists every switch in `config/features.mk` `FEATURES`
++Display > Units), so the editor offers the Units key (0xD91F) only there. `APRS_SMART` is in it in a build with
++`CONFIG_APRS_SMART_SETTINGS` and APRS: SmartBeaconing's settings can be set (Tools > APRS > SmartBeaconing, the
++`aprsSmart` key 0xD970, the APRS SET fields 26-32), so the editor offers them only there. `off=` lists every switch in `config/features.mk` `FEATURES`
+ that the build left off, except those the board can't have or hasn't written (`BOARD_UNSUPPORTED`,
+ `BOARD_NOT_WRITTEN`). With it a host knows the whole build: the web installer's update keeps a custom build's choices
+ by it. `preset=` is the release variant the image was built as (`VARIANT`, `full` without one), or `custom` when a
+@@ -348,7 +350,7 @@ short. View 5: the `cps.*` and `cpsf.*` keys moved from `storage` to `cps` (27),
+ | 11 | `dmr_data_stats` | the DMR data service counters, split from `dmr_data` because both together exceed one reply: `data.rx_bursts rx_csbk rx_headers rx_blocks rx_blocks_stale rx_crc_errors rx_crc_flag_mismatch rx_packets rx_for_us rx_confirmed sms_received sms_duplicates sms_sent sms_acked sms_failed tms_acks_sent responses_sent csbk_answers_sent call_alerts_received radio_checks_received call_alerts_sent call_alerts_acked radio_checks_sent radio_checks_answered ars_sent ars_acks lrrp_requests lrrp_answers lrrp_no_fix tx_lists tx_ok tx_failed tx_gave_up tx_last_error` |
+ | 12 | `roam` | DMR repeater roaming ([dmr-roaming.md](dmr-roaming.md) 6.3): `roam.built roam.zone_on roam.state` (off / watch / search / survey / locked) `roam.why roam.pending` (none / weak / tx_fail / manual / check / stale) `roam.blocked` (none / mode / hotspot / scan / tx / call / reply / quiet / override / emergency) `roam.sites roam.site roam.home roam.channel roam.rssi_dbm roam.weak`, counters `roam.searches roams stays aborts probes triggers`, `site.<i>=<channel>:<rssi>` per site (rssi 0 = not measured), the survey `roam.visit` (site being visited, -1 at home) `roam.win_conf` (0 no beacon schedule, 1..3) `roam.win_next_ms` (to the next beacon window, -1 unknown) `roam.confirm` (a confirm visit is pending), counters `roam.surveys visits cuts beacons confirms`, `surv.<i>=<dbm>:<age_s>:<phase_ms>:<fresh>` per site (dbm 0 = never surveyed, age and phase -1 = unknown), the settings `set.roam_rssi_dbm set.roam_hyst_db set.roam_probe` (passive / wake) `set.roam_check_s set.roam_beacon_s set.roam_beacon_len_s set.roam_survey` (off / sync / site) `set.rpt_beacon`. Built without roaming: `roam.built=0` |
+ | 13 | `aprs` | APRS ([aprs.md](aprs.md) 13): `aprs.built aprs.afsk_built aprs.dmr_built aprs.rx_built aprs.igate_built aprs.call` (with SSID, empty = none) `aprs.block` (ok / no_call / no_freq / not_amateur / no_position / no_afsk / busy: why RF can't send) `aprs.freq_hz aprs.pos_src` (none / gps / host / fixed) `aprs.pos_valid`, when valid `aprs.lat aprs.lon` (degrees, 7 decimals) `aprs.pos_age_s`, `aprs.next_s` (-1 = no time based beacon) `aprs.last_why` (none / interval / smart / turn / distance / ptt / manual / boot) `aprs.last_ms aprs.rf_active aprs.last_info`, counters `aprs.rf_sent rf_failed`, `aprs.rf_fail` (none / aborted / no_key / no_afsk / timeout: the last failure's step, [aprs.md](aprs.md) 6), counters `aprs.rf_busy dmr_sent dmr_failed rx_frames rx_bad host_in host_out host_dropped igated is_to_rf digi_sent`, `aprs.stations messages msg_pending msg_tries msg_acked`, `aprs.rx_listening` (the receive path runs: on the APRS frequency in FM with receive on, [aprs.md](aprs.md) 5.3), RX builds `aprs.rx_peak` (largest sample since the path started: 0 = only silence) `rx_bits` (tone decisions) `rx_hdlc_frames rx_fcs_errors rx_aborts` (the HDLC decoder's) `rx_start_fails` (starts the board's receive path refused, tried again 1 s later), `aprs.msg_from msg_text` (the newest received message, when there is one), `aprs.tx_power` (the power level an APRS RF transmission keys at: the radio's current one, `power` in `core`). Built without APRS: `aprs.built=0`. Then, in every build with a position service, the `pos.*` keys ([position.md](position.md) 7); without one `pos.built=0` |
+-| 14 | `aprs_set` | the APRS settings, split from `aprs` for the reply size: `aprs.built set.aprs_tx aprs_region aprs_ssid aprs_symbol aprs_path aprs_interval_s aprs_smart aprs_distance_m aprs_after_ptt aprs_boot aprs_level aprs_txdelay aprs_via` (rf / dmr / both) `aprs_dmr_dst aprs_dmr_udt aprs_pos_src aprs_kiss aprs_rx aprs_igate aprs_igate_tx aprs_digi aprs_dmr_gps aprs_to_is aprs_power`, then the position settings and the board GPS receiver's `pos.gps_present pos.gps_on pos.gps_nmea pos.gps_baud` ([position.md](position.md) 7) |
++| 14 | `aprs_set` | the APRS settings, split from `aprs` for the reply size: `aprs.built set.aprs_tx aprs_region aprs_ssid aprs_symbol aprs_path aprs_interval_s aprs_smart aprs_distance_m aprs_after_ptt aprs_boot aprs_level aprs_txdelay aprs_via` (rf / dmr / both) `aprs_dmr_dst aprs_dmr_udt aprs_pos_src aprs_kiss aprs_rx aprs_igate aprs_igate_tx aprs_digi aprs_dmr_gps aprs_to_is aprs_power aprs_sb_low_mph aprs_sb_high_mph aprs_sb_slow_s aprs_sb_fast_s aprs_sb_turn_deg aprs_sb_slope_10degmph aprs_sb_turn_s` (SmartBeaconing, [aprs.md](aprs.md) 7.1; builds with `CONFIG_APRS_SMART_SETTINGS`), then the position settings and the board GPS receiver's `pos.gps_present pos.gps_on pos.gps_nmea pos.gps_baud` ([position.md](position.md) 7) |
+ | 15 | `dmr_ip` | IP packets over DMR ([dmr-data.md](dmr-data.md) 12.5): `ip.built ip.compress_built ip.confirmed_built`, the settings `ip.compress` (off / auto / all) `ip.confirmed` (off / rules / all) `ip.tries ip.rule0 ip.rule1` (none, `id:N` or `port:N`) `ip.gateway_id` (the off-net route's DMR ID, 0 none), the gateway packet in the service `ip.busy ip.result` (idle / ok / failed ...), compression `ip.sap3 ip.sap4 ip.octets_saved ip.blocks_saved`, the gateway's packets `ip.packets ip.sent ip.failed`, confirmed `ip.cnf ip.cnf_tx ip.cnf_retries ip.cnf_acks ip.cnf_sacks ip.cnf_nacks ip.cnf_resyncs ip.cnf_timeouts ip.cnf_failed ip.cnf_too_long ip.cnf_other ip.cnf_other_last` (responses to us that didn't answer ours, the last packed as in [dmr-data.md](dmr-data.md) 12.5), confirmed data to us `ip.rx_sacks_sent ip.rx_nacks_sent ip.rx_duplicates ip.rx_crc9_mismatch`. Built without the data features: `ip.built=0` |
+ | 16 | `net` | the radio's own services on the USB network link: with TCP (`tcp-services.md`) `tcp.open tcp.segs_in tcp.segs_out tcp.retransmits tcp.rst_out tcp.bad_checksum tcp.accepted tcp.refused tcp.no_slot tcp.timeouts` and the TCP services' keys, `net.link_up` and the netif counters; `net.built=0` without any of them (mDNS and TFTP moved to section 25 in view version 4) |
+ | 17 | `snmp` | the SNMP agent ([snmp.md](snmp.md) 7): `snmp.built snmp.flags snmp.write_set snmp.trap_port`, counters `snmp.rf_requests rf_answers rf_dropped traps_usb traps_rf traps_dropped` (the protocol counters and the other settings: the MIB). Built without the agent: `snmp.built=0` |
+@@ -684,7 +686,7 @@ The state is in the `aprs` and `aprs_set` view sections.
+ | 2 STATUS | text | a status packet (`>text`); `DL_ST_REFUSED` as above |
+ | 3 MESSAGE | `CALL text` (addressee, one space, the text) | an APRS message with acks and retries; `DL_ST_BUSY` while one is still waiting |
+ | 4 TEST_CALL | callsign, 0-9 characters | a RAM-only callsign override for bench tests; empty = back to the radio name. Not saved |
+-| 5 SET | field u8, value u32 (signed as two's complement) | one APRS setting, saved like a UI change. Fields: 0 tx, 1 region (0 NA, 1 EU, 2 AU, 3 NZ, 4 JP, 5 CN, 6 custom), 2 freq_hz (custom), 3 ssid (0-15), 4 lat, 5 lon (fixed position, 1e-7 degree), 6 pos_src (0 auto, 1 GPS, 2 host, 3 fixed), 7 interval_s, 8 smart, 9 via (0 RF, 1 DMR, 2 both), 10 dmr_dst, 11 level (0-100), 12 path (0 none, 1 WIDE1-1, 2 WIDE1-1,WIDE2-1, 3 WIDE2-1, 4 WIDE2-2), 13 kiss, 14 dmr_udt, 15 after_ptt, 16 distance_m, 17 rx, 18 igate, 19 igate_tx, 20 digi, 21 txdelay (5-100, 10 ms units), 22 dmr_gps (our position in DMR voice calls), 23 to_is (our own packets to APRS-IS: the host helper or the radio's own client, `tcp-services.md` 7), 24 power (0 = the radio's current level, n = the board's level n - 1, up to its level count; `aprs.md` 9), 25 ambiguity (0-4). Out of range: bad argument. Fields 4, 5, 6, 22 and 25 are the position service's and work in a build without APRS ([position.md](position.md) 7) |
++| 5 SET | field u8, value u32 (signed as two's complement) | one APRS setting, saved like a UI change. Fields: 0 tx, 1 region (0 NA, 1 EU, 2 AU, 3 NZ, 4 JP, 5 CN, 6 custom), 2 freq_hz (custom), 3 ssid (0-15), 4 lat, 5 lon (fixed position, 1e-7 degree), 6 pos_src (0 auto, 1 GPS, 2 host, 3 fixed), 7 interval_s, 8 smart, 9 via (0 RF, 1 DMR, 2 both), 10 dmr_dst, 11 level (0-100), 12 path (0 none, 1 WIDE1-1, 2 WIDE1-1,WIDE2-1, 3 WIDE2-1, 4 WIDE2-2), 13 kiss, 14 dmr_udt, 15 after_ptt, 16 distance_m, 17 rx, 18 igate, 19 igate_tx, 20 digi, 21 txdelay (5-100, 10 ms units), 22 dmr_gps (our position in DMR voice calls), 23 to_is (our own packets to APRS-IS: the host helper or the radio's own client, `tcp-services.md` 7), 24 power (0 = the radio's current level, n = the board's level n - 1, up to its level count; `aprs.md` 9), 25 ambiguity (0-4), and, in a build with `CONFIG_APRS_SMART_SETTINGS`, SmartBeaconing in its own units ([aprs.md](aprs.md) 7.1): 26 sb_low_mph (1-30), 27 sb_high_mph (2-90), 28 sb_slow_s (60-6000), 29 sb_fast_s (10-180), 30 sb_turn_deg (5-90), 31 sb_slope_10degmph (1-255, 10 degree x mph), 32 sb_turn_s (5-180); a value that leaves the high speed not above the low is refused too. Out of range: bad argument. Fields 4, 5, 6, 22 and 25 are the position service's and work in a build without APRS ([position.md](position.md) 7) |
+ | 6 NMEA | an NMEA sentence | taken as a host position (`$GPRMC` / `$GPGGA` with a valid checksum). Answered by the position service; unavailable in a build without its host half |
+ 
+ `rfoundry_debug.py aprs send | status TEXT | msg CALL TEXT | call [CALL] | set FIELD VALUE | nmea SENTENCE`.
+diff --git a/docs/spec/settings-keys.md b/docs/spec/settings-keys.md
+index c61361f..0a64699 100644
+--- a/docs/spec/settings-keys.md
++++ b/docs/spec/settings-keys.md
+@@ -131,6 +131,7 @@ settings. The value column gives the key's values; where the radio's differ, the
+ | 0xD96D | aprsSendVia | enum | 1 | 0 AFSK; 1 DMR; 2 Both | st.aprs_* | UI | `CONFIG_APRS` |
+ | 0xD96E | aprsKiss | bool | 1 | 0 off, 1 on | st.aprs_* | UI | `CONFIG_APRS` |
+ | 0xD96F | aprsMore | record | 18 | record, 18 bytes (below) | st.aprs_* and the position service's ambiguity and altitude: compressed, after PTT, beacon at boot, narrow, RX, igate, messaging, DMR UDT/LRRP (flags), DMR destination, distance, symbol, AFSK level, TX delay, ambiguity, altitude, custom frequency | UI | `CONFIG_APRS` |
++| 0xD970 | aprsSmart | record | 8 | record, 8 bytes (below) | none: the APRS engine's RAM (`aprs_cfg_t.sb`); absent = the defaults (2.4) | UI | `CONFIG_APRS`, `CONFIG_APRS_SMART_SETTINGS` |
+ | 0xD980 | answerRadioCheck | bool | 1 | 0 off, 1 on | ds.radioCheckReply | radio core | `CONFIG_DMR_DATA_CORE` |
+ | 0xD981 | answerCallAlert | bool | 1 | 0 off, 1 on | ds.callAlertAck | radio core | `CONFIG_DMR_DATA_CORE` |
+ | 0xD982 | messageFormat | enum | 1 | 0 ETSI IP text; 1 ETSI short data; 2 Motorola TMS | ds.smsFormat: key = 2 - dmr_sms_format_t (TMS 0, ETSI 1, ETSI IP 2) | radio core | `CONFIG_DMR_DATA_CORE`, `CONFIG_DMR_SMS` (2 needs `CONFIG_DMR_TMS`) |
+@@ -207,6 +208,13 @@ shorter value keeps the radio's fields after it.
+ | | 11 | 1 | Position ambiguity, 0-4 (the position service's) |
+ | | 12 | 2 | The fixed position's altitude, m, signed, -32768 none (the position service's) |
+ | | 14 | 4 | The Custom frequency, Hz |
++| aprsSmart | 0 | 1 | SmartBeaconing low speed, mph, 1-30, below the high speed (default 5) |
++| | 1 | 1 | High speed, mph, 2-90, above the low speed (70) |
++| | 2 | 2 | Slow rate, s, 60-6000 (1800) |
++| | 4 | 1 | Fast rate, s, 10-180 (120) |
++| | 5 | 1 | Turn angle, degrees, 5-90 (28) |
++| | 6 | 1 | Turn slope, 10 degree x mph units, 1-255 (26 = 260 degree x mph) |
++| | 7 | 1 | Turn time, s, 5-180 (30) |
+ | roamZones | 0 | 10 | Bit z % 8 of byte z / 8: zone slot z (0-79) roams (`st.roam_zones`; the radio core reads them again) |
+ | crashReport | 0 | 1 | After a crash: 0 off, 1 ask, 2 send automatically |
+ | | 1 | 2 | The contact it goes to, a codeplug contact number, 0 not set |
+@@ -221,6 +229,18 @@ overlay (`--extension units`), which can't be combined with the networks overlay
+ holds it keeps it (it is never removed); this build reads it as a key nobody has. `features=` names `UNITS` only in a
+ build with Units ([debuglink.md](debuglink.md) 3.1), so an editor can offer the key only there.
+ 
++### 2.4 aprsSmart: a key with no settings_t copy
++
++The key is in a build with `CONFIG_APRS_SMART_SETTINGS` (`tools/build_current.py --extension smartbeaconing`, which
++brings in this overlay); `features=` then names `APRS_SMART` ([debuglink.md](debuglink.md) 3.1), so an editor offers
++it only there. `settings_t` is full, so SmartBeaconing's settings ([aprs.md](aprs.md) 7.1) have no saved copy on the
++radio: the APRS engine holds them in RAM and the key is their only store. Every field is in the units SmartBeaconing
++was published in and trackers commonly show (mph, 10 degree x mph, seconds), never km/h. At start they are the
++defaults; the sync's first pass then takes the key when present and valid (every field in range and the high speed
++above the low; else, as for any record, the whole key reads as absent). A change on the radio writes the key by the
++usual rule. Removed while running, the radio keeps the values until power off, then starts on the defaults. Where the
++area can't be written and holds no key, a change lasts until power off.
++
+ ## 3. Open
+ 
+ - The Codeplug Editor that reads these keys keeps its own key table; `tools/check_keys.py --contract FILE` compares this
+diff --git a/docs/user/13-aprs.md b/docs/user/13-aprs.md
+index f82f26c..f8be0b4 100644
+--- a/docs/user/13-aprs.md
++++ b/docs/user/13-aprs.md
+@@ -37,7 +37,7 @@ frequency, your position and its source, and when the next beacon goes out. If t
+ | Power | As channel: APRS transmits at the radio's current power level. Or pick a level of its own, for example a low one for a nearby digipeater. Dimmed on radios that can't send APRS over the air |
+ | Path | How far digipeaters pass your packets on: None, WIDE1-1, WIDE1-1,WIDE2-1 (the default), WIDE2-1 or WIDE2-2. See Path below. Dimmed on radios that can't send APRS over the air |
+ | Interval | How often: Off, 1, 2, 5, 10 or 30 minutes |
+-| SmartBeaconing | More often when you move fast, at once after a turn, rarely when you stand still |
++| SmartBeaconing | More often when you move fast, at once after a turn, rarely when you stand still. Shows On or Off; **OK** turns it on or off, or, on firmware with SmartBeaconing settings, opens its page (see SmartBeaconing below) |
+ | Send via | FM (AFSK), DMR, or Both. Both sends over FM and adds a DMR report when the active channel supports DMR transmission and the radio has a DMR ID |
+ | DMR destination | Private destination ID for digital position reports. Press **OK**, type the gateway ID, then press **OK** to save |
+ | KISS on USB | The radio works as a KISS TNC for APRS programs on the computer |
+@@ -121,14 +121,45 @@ works whatever the receive setting. **Stations heard** shows the station and whe
+ 
+ ## Triggers
+ 
+-Automatic beacons go out at the interval, or with SmartBeaconing by speed and turns. Never more often than every
+-30 seconds. The radio waits for a clear APRS frequency before it sends, and gives up after 10 seconds. Pressing PTT
++Automatic beacons go out at the interval, or with SmartBeaconing by speed and turns. The interval, distance and
++after-PTT beacons never go more often than every 30 seconds; SmartBeaconing's own beacons follow its settings, but
++never more often than every 10 seconds. The radio waits for a clear APRS frequency before it sends, and gives up after 10 seconds. Pressing PTT
+ always wins: an APRS transmission in progress stops and your channel comes back.
+ 
+ An FM beacon can interrupt dual watch. It always sends on the APRS frequency you set, then dual watch resumes on the
+ channel it was listening to. A or B selection still controls where PTT transmits; it does not choose the beacon
+ frequency. A zone or VFO scan delays the beacon until the scan stops.
+ 
++## SmartBeaconing
++
++SmartBeaconing (by Tony Arnerich KD7TA and Steve Bragg KA9MVA) sends more often the faster you go, sends at once when
++you turn a corner, and rarely when you stand still. Without a speed from the GPS (a fixed position, no fix) the
++radio uses Interval instead.
++
++On firmware built with SmartBeaconing settings, Tools > APRS > SmartBeaconing opens its page. The settings, units and
++defaults are the ones common trackers and APRS programs use, so values from another radio can be copied as they are.
++Elsewhere the radio uses these defaults and the row only turns SmartBeaconing on or off.
++
++| Row | Unit | Range | Default | What it does |
++|---|---|---|---|---|
++| SmartBeaconing | | On, Off | On | Off: beacons at Interval only |
++| Low speed | mph | 1-30, below High speed | 5 mph (8 km/h) | Below it you count as stopped: a beacon every Slow rate, none for turns |
++| High speed | mph | 2-90, above Low speed | 70 mph (113 km/h) | At or above it, a beacon every Fast rate |
++| Slow rate | minutes | 1-100 | 30 min | How often when stopped |
++| Fast rate | seconds | 10-180 | 120 s | How often at High speed. Between the two speeds: Fast rate x High speed / your speed (at 35 mph, 240 s) |
++| Turn angle | degrees | 5-90 | 28 | The smallest turn that sends a beacon |
++| Turn slope | 10 degree x mph | 1-255 | 26 | Makes turns at low speed need more angle: the turn must exceed Turn angle + 10 x Turn slope / speed in mph (at 20 mph: 28 + 13 = 41 degrees), at most 120 |
++| Turn time | seconds | 5-180 | 30 | The least time since the last beacon before a turn sends another |
++
++**OK** steps a value up (wrapping at the top), holding **OK** steps it down. Speeds step by 1 mph and show in mph.
++Slow rate steps by a minute, Fast rate by 10 seconds, Turn time by 5 seconds.
++
++One difference from the original: after a beacon sent while stopped, the radio takes your heading as soon as you
++move off, so the first turn after a stop already sends a beacon.
++
++The settings are kept in the codeplug (the settings key `aprsSmart`), so the codeplug editor can set them too
++(Settings > Location & APRS). If the codeplug can't be written, a change lasts until the radio is turned off.
++
+ ## Position
+ 
+ The position comes from:
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 361b7c3..2e61991 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -897,7 +897,7 @@ ABOUT_H := out/gen/rfoundry_about.h
+ $(shell python3 $(ROOT)/tools/gen_about.py $(ROOT)/AUTHORS $(ROOT)/platform/stm32f4/THIRD_PARTY $(ABOUT_H) >/dev/null)
+ UIFLAGS := -std=gnu99 -Wall -Wextra -Wno-unused-parameter -Wshadow -g $(COVFLAGS) $(SANFLAGS) -I$(CORE) -I$(ROOT)/hal -I. -Iout/gen \
+            '-DGFX_FB_BYTES=(320u*320u*2u)' -DGFX_MAX_ROWS=320 -DCONFIG_FONT_XL=1 -DFONT_BOTH -DGFX_INDEXED=1 -DGFX_FIT_TRACE -DCONFIG_DMR_NETWORKS=1 \
+-           -DCONFIG_REPEATER_LIST=1 -DCONFIG_SETTINGS_KEYS=1
++           -DCONFIG_REPEATER_LIST=1 -DCONFIG_SETTINGS_KEYS=1 -DCONFIG_APRS_SMART_SETTINGS=1
+ UIDEPS  := $(UIAPP) $(ABOUT_H) $(LANG_H) $(wildcard $(CORE)/ui/*.h $(CORE)/ui/fonts/*.inc sim/ui_sim.h)
+ uiFlowTest: UIFLAGS += -DCONFIG_M17=1
+ TESTS   += uiFlowTest uiFlowTestNoColor uiFlowTestNxdnScrambler uiSim
+diff --git a/tests/host/aprsRadioTest.c b/tests/host/aprsRadioTest.c
+index ca7aa12..cc062c0 100644
+--- a/tests/host/aprsRadioTest.c
++++ b/tests/host/aprsRadioTest.c
+@@ -1536,11 +1536,23 @@ static void test_cfg_store(void)
+ 	c.via = APRS_VIA_BOTH;
+ 	c.dmr_dst = 5057;
+ 	c.digi = 2;
++	aprs_smart_t sb = (aprs_smart_t)APRS_SMART_DEFAULTS;
++	CHECK(memcmp(&c.sb, &sb, sizeof sb) == 0);	// the defaults (aprs.md 7.1)
++	c.sb = (aprs_smart_t){ 10, 60, 1200, 60, 20, 30, 15 };
+ 	aprs_set_cfg(&c, now);
+ 	reload_settings();
+ 	run(200);			// (taken on the radio task's next tick)
+ 	aprs_get_cfg(&b);
+ 	position_get_cfg(&pb);
++	// SmartBeaconing's settings aren't in settings_t: a reload keeps them (the codeplug key is their store)
++	CHECK(memcmp(&b.sb, &c.sb, sizeof sb) == 0);
++	sb = c.sb;
++	c.sb.high_mph = c.sb.low_mph;	// not above the low speed: refused whole
++	c.sb.fast_s = 90;
++	aprs_set_cfg(&c, now);
++	aprs_get_cfg(&b);
++	CHECK(memcmp(&b.sb, &sb, sizeof sb) == 0);
++	c.sb = sb;
+ 	CHECK(b.tx_on && b.smart && b.compressed && b.after_ptt && b.boot && b.kiss && b.narrow && b.rx_on);
+ 	CHECK(b.igate && b.igate_tx && b.messaging && b.dmr_udt && b.to_is && b.rx_mute && pb.dmr_gps);
+ 	CHECK(b.region == APRS_REGION_CUSTOM && b.freq_hz == 145825000 && b.ssid == 9 && b.sym_table == '\\' &&
+diff --git a/tests/host/aprsTest.c b/tests/host/aprsTest.c
+index 90fb67e..0256ed5 100644
+--- a/tests/host/aprsTest.c
++++ b/tests/host/aprsTest.c
+@@ -1024,35 +1024,204 @@ static aprs_beacon_cfg_t cfg_default(void)
+ 	c.auto_on = true;
+ 	c.interval_s = 600;
+ 	c.smart = true;
+-	c.fast_kmh = 90;
+-	c.slow_kmh = 5;
+-	c.fast_s = 180;
+-	c.slow_s = 1800;
+-	c.turn_deg = 28;
+-	c.turn_slope = 400;
+-	c.turn_s = 30;
++	c.sb = (aprs_smart_t)APRS_SMART_DEFAULTS;
+ 	c.min_s = 30;
+ 	c.ptt_gap_s = 300;
+ 	return c;
+ }
+ 
++#define KMH_PER_MPH	1.609344
++
++// SmartBeaconing as published, in mph (the reference the integer code in km/h must match)
++static double ref_rate_s(const aprs_smart_t *sb, double mph)
++{
++	if (mph < sb->low_mph) {
++		return sb->slow_s;
++	}
++	double r = mph > sb->high_mph ? sb->fast_s : sb->fast_s * (double)sb->high_mph / mph;
++	return r > sb->slow_s ? sb->slow_s : r;
++}
++
++static double ref_turn_deg(const aprs_smart_t *sb, double mph)
++{
++	double t = sb->turn_deg + 10.0 * sb->slope_10degmph / mph;
++	return t > 120.0 ? 120.0 : t;
++}
++
++static double absd(double x) { return x < 0 ? -x : x; }
++
++// Kenwood's settings and units, and the km/h to mph conversion at each boundary (aprs.md 7.1)
++static void test_smart_kenwood(void)
++{
++	aprs_smart_t sb = APRS_SMART_DEFAULTS;
++	CHECK(sb.low_mph == 5 && sb.high_mph == 70 && sb.slow_s == 1800 && sb.fast_s == 120 && sb.turn_deg == 28 &&
++	      sb.slope_10degmph == 26 && sb.turn_s == 30 && aprs_smart_ok(&sb), "Kenwood defaults");
++	// The rate at 0, 4, 5, 10, 35, 70, 80 mph, given as the nearest whole km/h the GPS reports
++	static const struct { uint16_t kmh; uint16_t want_s; } rates[] = {
++		{ 0, 1800 }, { 6, 1800 },	// 0 and 4 mph (6.4 km/h): below the low speed
++		{ 8, 1800 },			// 8 km/h = 4.97 mph: below 5 mph (8.05 km/h)
++		{ 9, 1502 },			// 9 km/h = 5.59 mph: 120 x 70 / 5.59
++		{ 16, 845 },			// 10 mph (16.1 km/h): 16 km/h = 9.94 mph
++		{ 56, 241 },			// 35 mph (56.3 km/h): 56 km/h = 34.80 mph, 241.4 s (240 at 35.0 mph)
++		{ 112, 121 },			// 112 km/h = 69.59 mph: still the formula
++		{ 113, 120 },			// 113 km/h = 70.21 mph: above 70 mph (112.65 km/h), the fast rate
++		{ 129, 120 },			// 80 mph
++	};
++	for (size_t i = 0; i < sizeof rates / sizeof rates[0]; i++) {
++		uint16_t r = aprs_smart_rate_s(&sb, rates[i].kmh);
++		CHECK(r == rates[i].want_s, "rate at %u km/h: %u", rates[i].kmh, r);
++	}
++	CHECK(aprs_smart_slow(&sb, 8) && !aprs_smart_slow(&sb, 9) && aprs_smart_slow(&sb, 0), "low speed 5 mph");
++	CHECK(absd(aprs_smart_rate_s(&sb, 56) - 240.0) <= 1.5, "35 mph about 240 s");
++	// Every speed: the published formula in mph, to the second
++	for (uint16_t kmh = 0; kmh <= 200; kmh++) {
++		double want = kmh == 0 ? sb.slow_s : ref_rate_s(&sb, kmh / KMH_PER_MPH);
++		CHECK(absd(aprs_smart_rate_s(&sb, kmh) - want) <= 0.51, "rate at %u km/h", kmh);
++		if (kmh > 0) {
++			double t = ref_turn_deg(&sb, kmh / KMH_PER_MPH);
++			CHECK(absd(aprs_smart_turn_deg(&sb, kmh) - t) <= 0.51, "turn at %u km/h", kmh);
++		}
++	}
++	// The threshold: 20 mph (32.2 km/h) is 28 + 260 / 20 = 41 degrees; capped at 120
++	CHECK(aprs_smart_turn_deg(&sb, 32) == 41, "turn at 20 mph %u", aprs_smart_turn_deg(&sb, 32));
++	CHECK(aprs_smart_turn_deg(&sb, 9) == 74, "turn at 5.6 mph %u", aprs_smart_turn_deg(&sb, 9));
++	aprs_smart_t steep = sb;
++	steep.slope_10degmph = 255;	// 28 + 2550 / 5.59 = 484
++	CHECK(aprs_smart_turn_deg(&steep, 9) == 120 && aprs_smart_turn_deg(&steep, 0) == 120, "120 cap");
++	CHECK(aprs_smart_turn_deg(&steep, 113) == 28 + 36, "steep at 70 mph %u", aprs_smart_turn_deg(&steep, 113));
++	// The rate is never longer than the slow rate
++	aprs_smart_t far = sb;
++	far.fast_s = 180;
++	far.high_mph = 90;
++	far.slow_s = 600;
++	CHECK(aprs_smart_rate_s(&far, 9) == 600, "capped at slow");
++
++	// Corner pegging and the turn time; FAST RATE and TURN TIME below the 30 s minimum of the plain interval
++	aprs_beacon_cfg_t c = cfg_default();
++	aprs_beacon_t b;
++	aprs_beacon_pos_t pos = { true, 400000000, -740000000, 150, 90 };	// 93 mph
++	c.sb.fast_s = 10;
++	c.sb.turn_s = 5;
++	uint32_t t = 1000;
++	aprs_beacon_init(&b, &c, t);
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 9000) == APRS_WHY_NONE, "fast 10 s: not at 9");
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 10000) == APRS_WHY_SMART, "fast 10 s");
++	CHECK(aprs_beacon_next_s(&b, &c, &pos, t + 4000) == 6, "next in %u", aprs_beacon_next_s(&b, &c, &pos, t + 4000));
++	t += 10000;
++	aprs_beacon_sent(&b, APRS_WHY_SMART, &pos, t);
++	c.sb.fast_s = 120;
++	pos.course = 180;	// 90 degrees, threshold 28 + 260 / 93 = 31
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 9000) == APRS_WHY_NONE, "turn time 5 s: the 10 s floor holds");
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 10000) == APRS_WHY_TURN, "turn after 10 s");
++	c.sb.turn_s = 15;
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 14000) == APRS_WHY_NONE, "turn time 15 s: not at 14");
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 15000) == APRS_WHY_TURN, "turn time 15 s");
++	pos.course = 120;	// 30 degrees: under the threshold
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 60000) == APRS_WHY_NONE, "30 deg at 93 mph is no turn");
++	pos.course = 122;	// 32 degrees: over it
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 60000) == APRS_WHY_TURN, "32 deg at 93 mph");
++	// Below the low speed: no corner pegging, whatever the turn
++	pos.speed_kmh = 8;
++	pos.course = 270;
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 600000) == APRS_WHY_NONE, "below low: no turn");
++	pos.speed_kmh = 9;
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 600000) == APRS_WHY_TURN, "just above low: turn");
++	// The plain interval keeps its 30 s minimum
++	c.smart = false;
++	c.interval_s = 10;
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 29000) == APRS_WHY_NONE, "interval: 30 s minimum");
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 30000) == APRS_WHY_INTERVAL, "interval after 30 s");
++
++	// The reference heading (a deviation, aprs.md 7.1): a beacon sent stopped has no course; the first course while
++	// moving becomes the reference, so the next turn counts
++	c = cfg_default();
++	t = 1000;
++	aprs_beacon_init(&b, &c, t);
++	aprs_beacon_pos_t stop = { true, 400000000, -740000000, 0, 0xFFFF };
++	aprs_beacon_sent(&b, APRS_WHY_SMART, &stop, t);
++	CHECK(b.last_course == 0xFFFF, "stopped: no course");
++	pos.speed_kmh = 50;
++	pos.course = 90;
++	aprs_beacon_t old = b;	// without the fix: no turn is seen until the next timed beacon
++	old.last_course = 0xFFFF;
++	aprs_beacon_pos_t slow = pos;
++	slow.speed_kmh = 6;
++	aprs_beacon_track(&b, &c, &slow);
++	CHECK(b.last_course == 0xFFFF, "below the low speed: not taken");
++	aprs_beacon_track(&b, &c, &pos);
++	CHECK(b.last_course == 90, "moving: course taken");
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 31000) == APRS_WHY_NONE, "taking it sends nothing");
++	aprs_beacon_track(&b, &c, &(aprs_beacon_pos_t){ true, 0, 0, 50, 200 });
++	CHECK(b.last_course == 90, "kept once set");
++	pos.course = 180;
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 31000) == APRS_WHY_TURN, "the next turn counts");
++	CHECK(aprs_beacon_due(&old, &c, &pos, t + 31000) == APRS_WHY_NONE, "without a reference: none");
++	c.smart = false;
++	aprs_beacon_track(&old, &c, &pos);
++	CHECK(old.last_course == 0xFFFF, "SmartBeaconing off: not taken");
++}
++
++// The aprsSmart record (settings-keys.md 2.2): 8 bytes, little endian, taken only whole and in range
++static void test_smart_record(void)
++{
++	aprs_smart_t sb = APRS_SMART_DEFAULTS, back;
++	uint8_t r[APRS_SMART_REC_LEN];
++	aprs_smart_pack(&sb, r);
++	static const uint8_t want[APRS_SMART_REC_LEN] = { 5, 70, 0x08, 0x07, 120, 28, 26, 30 };
++	CHECK(memcmp(r, want, sizeof r) == 0, "defaults packed");
++	memset(&back, 0, sizeof back);
++	CHECK(aprs_smart_unpack(r, &back) && memcmp(&back, &sb, sizeof sb) == 0, "round trip");
++	// Each field at its ends (good) and one past (refused, nothing changed)
++	static const struct { uint8_t at; uint16_t good_lo, good_hi, bad_lo, bad_hi; } f[] = {
++		{ 0, 1, 30, 0, 31 }, { 1, 6, 90, 5, 91 }, { 2, 60, 6000, 59, 6001 }, { 4, 10, 180, 9, 181 },
++		{ 5, 5, 90, 4, 91 }, { 6, 1, 255, 0, 0 }, { 7, 5, 180, 4, 181 },
++	};
++	for (size_t i = 0; i < sizeof f / sizeof f[0]; i++) {
++		const uint16_t vals[4] = { f[i].good_lo, f[i].good_hi, f[i].bad_lo, f[i].bad_hi };
++		for (int k = 0; k < 4; k++) {
++			uint8_t x[APRS_SMART_REC_LEN];
++			memcpy(x, want, sizeof x);
++			x[f[i].at] = (uint8_t)vals[k];
++			if (f[i].at == 2) {
++				x[3] = (uint8_t)(vals[k] >> 8);
++			}
++			aprs_smart_t got = { 1, 2, 3, 4, 5, 6, 7 }, before = got;
++			bool ok = aprs_smart_unpack(x, &got);
++			CHECK(ok == (k < 2), "field %u value %u", f[i].at, vals[k]);
++			CHECK(ok || memcmp(&got, &before, sizeof got) == 0, "refused unchanged");
++		}
++	}
++	// The high speed must be above the low one
++	uint8_t x[APRS_SMART_REC_LEN];
++	memcpy(x, want, sizeof x);
++	x[0] = 20;
++	x[1] = 20;
++	CHECK(!aprs_smart_unpack(x, &back), "high = low refused");
++	x[1] = 10;
++	CHECK(!aprs_smart_unpack(x, &back), "high < low refused");
++	x[1] = 21;
++	CHECK(aprs_smart_unpack(x, &back) && back.low_mph == 20 && back.high_mph == 21, "high just above");
++	x[0] = 1;
++	x[1] = 2;
++	CHECK(aprs_smart_unpack(x, &back), "1 and 2 mph");
++}
++
+ static void test_beacon(void)
+ {
+ 	aprs_beacon_cfg_t c = cfg_default();
+-	CHECK(aprs_smart_rate_s(&c, 0) == 1800 && aprs_smart_rate_s(&c, 5) == 1800, "slow");
+-	CHECK(aprs_smart_rate_s(&c, 90) == 180 && aprs_smart_rate_s(&c, 130) == 180, "fast");
+-	CHECK(aprs_smart_rate_s(&c, 45) == 360, "45 km/h %u", aprs_smart_rate_s(&c, 45));
+-	CHECK(aprs_smart_turn_deg(&c, 20) == 48, "turn at 20 %u", aprs_smart_turn_deg(&c, 20));
++	// 45 km/h = 27.96 mph: 120 x 70 / 27.96 = 300 s; threshold 28 + 260 / 27.96 = 37 degrees
++	CHECK(aprs_smart_rate_s(&c.sb, 45) == 300, "45 km/h %u", aprs_smart_rate_s(&c.sb, 45));
++	CHECK(aprs_smart_turn_deg(&c.sb, 45) == 37, "turn at 45 %u", aprs_smart_turn_deg(&c.sb, 45));
+ 
+ 	aprs_beacon_t b;
+ 	aprs_beacon_pos_t pos = { true, 400000000, -740000000, 45, 90 };
+ 	uint32_t t = 1000;
+ 	aprs_beacon_init(&b, &c, t);
+-	CHECK(aprs_beacon_due(&b, &c, &pos, t + 300000) == APRS_WHY_NONE, "not yet at 300 s");
+-	CHECK(aprs_beacon_due(&b, &c, &pos, t + 360000) == APRS_WHY_SMART, "smart at 360 s");
+-	t += 360000;
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 299000) == APRS_WHY_NONE, "not yet at 299 s");
++	CHECK(aprs_beacon_due(&b, &c, &pos, t + 300000) == APRS_WHY_SMART, "smart at 300 s");
++	t += 300000;
+ 	aprs_beacon_sent(&b, APRS_WHY_SMART, &pos, t);
+-	// a 60 degree turn at 45 km/h (threshold 28 + 400 / 45 = 36), after the turn time
++	// a 60 degree turn at 45 km/h (threshold 37), after the turn time
+ 	pos.course = 150;
+ 	CHECK(aprs_beacon_due(&b, &c, &pos, t + 20000) == APRS_WHY_NONE, "turn too soon (min 30 s)");
+ 	CHECK(aprs_beacon_due(&b, &c, &pos, t + 31000) == APRS_WHY_TURN, "turn");
+@@ -1495,6 +1664,8 @@ int main(int argc, char **argv)
+ 	test_nmea_sky();
+ 	test_kiss();
+ 	test_beacon();
++	test_smart_kenwood();
++	test_smart_record();
+ 	test_igate();
+ 	test_digi();
+ 
+diff --git a/tests/host/radioKeysTest.c b/tests/host/radioKeysTest.c
+index 6ada440..ecbcba9 100644
+--- a/tests/host/radioKeysTest.c
++++ b/tests/host/radioKeysTest.c
+@@ -286,12 +286,12 @@ static void test_branch_tables(void)
+ 	}
+ 	for (int k = 0; k < 256; k++)
+ 		CHECK(seen[k] <= 1);
+-	CHECK(count == 95);	// the contract's 96 keys but Units (not in this build: docs/spec/settings-keys.md 2.3)
++	CHECK(count == 96);	// the contract's 96 keys but Units (not in this build: docs/spec/settings-keys.md 2.3), and aprsSmart
+ 	// The records' lengths (docs/spec/settings-keys.md)
+ 	static const struct { uint16_t key; uint8_t len; } lens[] = {
+ 		{ CODEPLUG_KEY_FM_MDC_ID, 3 }, { CODEPLUG_KEY_SCAN_LIMITS, 8 }, { CODEPLUG_KEY_DEFAULT_PRIVACY, 3 },
+ 		{ CODEPLUG_KEY_FIXED_POSITION, 8 }, { CODEPLUG_KEY_APRS_MORE, 18 }, { CODEPLUG_KEY_ROAM_ZONES, 10 },
+-		{ CODEPLUG_KEY_CRASH_REPORT, 3 },
++		{ CODEPLUG_KEY_APRS_SMART, 8 }, { CODEPLUG_KEY_CRASH_REPORT, 3 },
+ 	};
+ 	for (size_t i = 0; i < sizeof lens / sizeof lens[0]; i++) {
+ 		bool found = false;
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 0806f96..b4459e6 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -561,6 +561,7 @@ static void aprs_sim_reset(void)
+ 	aprs_sim.cfg.ssid = 7;
+ 	aprs_sim.cfg.path = APRS_PATH_WIDE1_WIDE2;
+ 	aprs_sim.cfg.level = 50;
++	aprs_sim.cfg.sb = (aprs_smart_t)APRS_SMART_DEFAULTS;
+ }
+ bool ui_svc_aprs_view(aprs_view_t *v)
+ {
+@@ -4264,6 +4265,10 @@ static bool check(const char *kv, char *err, size_t len)
+ 	else if (strcmp(key, "aprs_dmr_dst") == 0) snprintf(got, sizeof got, "%u", aprs_sim.cfg.dmr_dst);
+ 	else if (strcmp(key, "aprs_interval") == 0) snprintf(got, sizeof got, "%u", aprs_sim.cfg.interval_s);
+ 	else if (strcmp(key, "aprs_smart") == 0) snprintf(got, sizeof got, "%u", aprs_sim.cfg.smart);
++	else if (strcmp(key, "aprs_sb") == 0)	// SmartBeaconing: low,high mph, slow,fast s, angle, slope, turn s
++		snprintf(got, sizeof got, "%u,%u,%u,%u,%u,%u,%u", aprs_sim.cfg.sb.low_mph, aprs_sim.cfg.sb.high_mph,
++			 aprs_sim.cfg.sb.slow_s, aprs_sim.cfg.sb.fast_s, aprs_sim.cfg.sb.turn_deg,
++			 aprs_sim.cfg.sb.slope_10degmph, aprs_sim.cfg.sb.turn_s);
+ 	else if (strcmp(key, "aprs_via") == 0) snprintf(got, sizeof got, "%u", aprs_sim.cfg.via);
+ 	else if (strcmp(key, "pos_source") == 0) snprintf(got, sizeof got, "%d", (int)ui_svc_setting_get(UI_SET_POS_SOURCE));
+ 	else if (strcmp(key, "aprs_power") == 0) snprintf(got, sizeof got, "%u", aprs_sim.cfg.power);
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index a440f81..d5275b5 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1612,7 +1612,36 @@ static const flow_t flows[] = {
+ 	{ "A path: WIDE2-2 then none", "ok 6 " SIM_TOOLS_APRS " 5 5", "5", "aprs_path=0 shows=None", 1, false },
+ 	{ "A path wraps to WIDE1-1", "ok 6 " SIM_TOOLS_APRS " 5 5 5", "5", "aprs_path=1", 1, false },
+ 	{ "A interval", "", "ok 6 " SIM_TOOLS_APRS " 6", "aprs_interval=60", 4, false },
++#if CONFIG_APRS_SMART_SETTINGS
++	// SmartBeaconing's page (aprs.md 7.1, 10): the defaults, speeds in mph, OK up, long OK down
++	{ "A SmartBeaconing opens its page", "", "ok 6 " SIM_TOOLS_APRS " 7", "screen=aprs-smart", 4, false },
++	{ "A SmartBeaconing on", "ok 6 " SIM_TOOLS_APRS " 7", "1", "aprs_smart=1 shows=On", 1, false },
++	{ "A SmartBeaconing: the defaults", "ok 6 " SIM_TOOLS_APRS " 7", "",
++	  "aprs_sb=5,70,1800,120,28,26,30 shows=5_mph shows=70_mph shows=30_min shows=120_s", 0, false },
++	{ "A SmartBeaconing: low speed up", "ok 6 " SIM_TOOLS_APRS " 7", "2", "aprs_sb=6,70,1800,120,28,26,30 shows=6_mph", 1,
++	  false },
++	{ "A SmartBeaconing: low speed down", "ok 6 " SIM_TOOLS_APRS " 7" " down", "long:ok", "aprs_sb=4,70,1800,120,28,26,30", 1,
++	  false },
++	{ "A SmartBeaconing: high speed down", "ok 6 " SIM_TOOLS_APRS " 7" " down down", "long:ok", "aprs_sb=5,69,1800,120,28,26,30",
++	  1, false },
++	{ "A SmartBeaconing: high speed wraps above low", "ok 6 " SIM_TOOLS_APRS " 7" " 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3", "3",
++	  "aprs_sb=5,6,1800,120,28,26,30", 1, false },
++	{ "A SmartBeaconing: low speed stays below high", "ok 6 " SIM_TOOLS_APRS " 7" " 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3", "2",
++	  "aprs_sb=1,6,1800,120,28,26,30", 1, false },
++	{ "A SmartBeaconing: slow rate by the minute", "ok 6 " SIM_TOOLS_APRS " 7", "4", "aprs_sb=5,70,1860,120,28,26,30 shows=31_min", 1,
++	  false },
++	{ "A SmartBeaconing: fast rate", "ok 6 " SIM_TOOLS_APRS " 7", "5", "aprs_sb=5,70,1800,130,28,26,30 shows=130_s", 1, false },
++	{ "A SmartBeaconing: turn angle", "ok 6 " SIM_TOOLS_APRS " 7", "6", "aprs_sb=5,70,1800,120,29,26,30", 1, false },
++	{ "A SmartBeaconing: turn slope", "ok 6 " SIM_TOOLS_APRS " 7", "7", "aprs_sb=5,70,1800,120,28,27,30 shows=27", 1, false },
++	{ "A SmartBeaconing: turn time", "ok 6 " SIM_TOOLS_APRS " 7", "8", "aprs_sb=5,70,1800,120,28,26,35 shows=35_s", 1, false },
++	{ "A SmartBeaconing: turn time down", "ok 6 " SIM_TOOLS_APRS " 7 down down down down down down down", "long:ok",
++	  "aprs_sb=5,70,1800,120,28,26,25", 1, false },
++	{ "A SmartBeaconing: fast rate wraps 10 s to 180 s", "ok 6 " SIM_TOOLS_APRS " 7 down down down down"
++	  " long:ok long:ok long:ok long:ok long:ok long:ok long:ok long:ok long:ok long:ok long:ok", "long:ok",
++	  "aprs_sb=5,70,1800,180,28,26,30", 1, false },
++#else
+ 	{ "A SmartBeaconing", "", "ok 6 " SIM_TOOLS_APRS " 7", "aprs_smart=1", 4, false },
++#endif
+ 	{ "A send via DMR", "", "ok 6 " SIM_TOOLS_APRS " 8", "aprs_via=1", 4, false },
+ 	{ "A send via both", "ok 6 " SIM_TOOLS_APRS " 8", "8", "aprs_via=2", 1, false },
+ 	{ "A DMR destination from the keypad", "ok 6 " SIM_TOOLS_APRS " 8 down ok", "3 3 4 9 9 9 ok",
+diff --git a/tools/rfoundry_debug.py b/tools/rfoundry_debug.py
+index 434a05f..ea2a1fc 100644
+--- a/tools/rfoundry_debug.py
++++ b/tools/rfoundry_debug.py
+@@ -156,7 +156,8 @@ SNMP_FLAGS = {"off": 0x01, "rf_off": 0x02, "rf_write": 0x04, "usb_traps_off": 0x
+ APRS_FIELDS = {name: i for i, name in enumerate(
+     ["tx", "region", "freq_hz", "ssid", "lat", "lon", "pos_src", "interval_s", "smart", "via", "dmr_dst", "level",
+      "path", "kiss", "dmr_udt", "after_ptt", "distance_m", "rx", "igate", "igate_tx", "digi", "txdelay",
+-     "dmr_gps", "to_is", "power", "ambiguity"])}
++     "dmr_gps", "to_is", "power", "ambiguity", "sb_low_mph", "sb_high_mph", "sb_slow_s", "sb_fast_s", "sb_turn_deg",
++     "sb_slope_10degmph", "sb_turn_s"])}
+ APRS_REGIONS = {"na": 0, "eu": 1, "au": 2, "nz": 3, "jp": 4, "cn": 5, "custom": 6, "br": 7}
+ APRS_POS_SRCS = {"auto": 0, "gps": 1, "host": 2, "fixed": 3}
+ APRS_VIAS = {"rf": 0, "dmr": 1, "both": 2}
