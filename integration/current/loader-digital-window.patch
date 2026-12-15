@@ -1,0 +1,440 @@
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index 6720c37..1a801c2 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -937,6 +937,9 @@ void radio_req_power_off_cancel(void);
+ // Soft off: the receiver asleep, the speaker quiet, no transmission. Auto power off uses it when the latch drop
+ // couldn't switch the radio off (the knob holds the supply); any key wakes it again
+ void radio_req_standby(bool on);
++// The stub entry is about to load its image: a digital mode's engine stops and gives its memory back (D-STAR and M17
++// run in the codec's window, which is the stub's). Nothing while transmitting or in hotspot mode
++void radio_req_air_stop(void);
+ // The backlight percent for the UI: batt_backlight_pct with the settings and the current battery level
+ uint8_t radio_backlight_pct(uint8_t brightness, uint32_t idle_ms);
+ // The radio does something the user would want to see, so the backlight comes on: a transmission they keyed, a
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 68fdf31..7a76b49 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -12489,6 +12489,16 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 	case RREQ_STANDBY:
+ 		standby_set(sm, req->arg != 0);
+ 		break;
++	case RREQ_AIR_STOP:
++#if CONFIG_AIR
++		if (!busy && !sm->ptt && !sm->air_tx && air_running()) {
++			end_reception(sm, now_ms);
++			air_stop(sm);
++			outputs(sm);
++			changed(sm);
++		}
++#endif
++		break;
+ 	case RREQ_RELOAD:
+ #if CONFIG_POSITION
+ 		settings_read(&st_copy);	// the task's scratch copy: a settings_t is too big for this frame
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index cf190d9..14919a3 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -227,6 +227,7 @@ typedef enum {
+ 	RREQ_CW_TOOL,		// action, WPM and pitch packed in arg
+ #endif
+ 	RREQ_STANDBY,		// soft off: arg 1 receiver asleep, speaker quiet, no transmission; 0 awake again
++	RREQ_AIR_STOP,		// the stub entry needs the digital engine's memory (radio_req_air_stop)
+ 	RREQ_DMR_REPLAY,	// arg: radio_dmr_replay_cmd_t
+ #if CONFIG_MONITOR_SCAN
+ 	RREQ_MONITOR_SCAN_START,	// radio task copies the queued configuration
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+index c65eddd..bd8621a 100644
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -1164,6 +1164,11 @@ void radio_req_standby(bool on)
+ 	post(RREQ_STANDBY, on ? 1 : 0, pdMS_TO_TICKS(50));
+ }
+ 
++void radio_req_air_stop(void)
++{
++	post(RREQ_AIR_STOP, 0, pdMS_TO_TICKS(50));
++}
++
+ bool radio_power_off_busy(void)
+ {
+ 	return power_off_busy;
+diff --git a/core/stubentry/stub_entry.c b/core/stubentry/stub_entry.c
+index ea8aeaf..7ac4958 100644
+--- a/core/stubentry/stub_entry.c
++++ b/core/stubentry/stub_entry.c
+@@ -38,6 +38,8 @@
+ #define RFOUNDRY_GIT_TIME 0u
+ #endif
+ 
++#define STUB_CLAIM_MS		300u	// for the radio task to stop a digital mode that runs in the span
++#define STUB_CLAIM_POLL_MS	5u
+ #define STUB_ENTER_DELAY_MS	100u	// let the ENTER reply leave the UART before interrupts are masked
+ 
+ static stub_load_t stub;
+@@ -88,6 +90,24 @@ static const hal_system_t *sys(void)
+ 		       : NULL;
+ }
+ 
++// The span before BEGIN clears it. A digital mode may be running there (D-STAR and M17 borrow the HR_C7000's codec
++// window): the radio core stops it first, or the upload overwrites a live engine
++static bool claim_span(const hal_system_t *s)
++{
++	if (s->stub_claim == NULL || s->stub_claim()) {
++		return true;
++	}
++	radio_req_air_stop();
++	for (uint32_t ms = 0; ms < STUB_CLAIM_MS; ms += STUB_CLAIM_POLL_MS) {
++		hal_delay_ms(STUB_CLAIM_POLL_MS);
++		if (s->stub_claim()) {
++			return true;
++		}
++	}
++	dlog("stub: refused, a digital mode still uses the span");
++	return false;
++}
++
+ size_t stub_entry_request(const uint8_t *req, uint16_t len, uint8_t *out, size_t cap)
+ {
+ 	const hal_system_t *s = sys();
+@@ -118,6 +138,10 @@ size_t stub_entry_request(const uint8_t *req, uint16_t len, uint8_t *out, size_t
+ 	bool enter = false;
+ 	uint32_t entry = 0;
+ 	stub.transmitting = tx;
++	if (len >= 1 && req[0] == STUB_OP_BEGIN && !claim_span(s)) {
++		out[0] = DL_ST_BUSY;
++		return 1;
++	}
+ 	size_t n = stub_load_request(&stub, req, len, out, cap, &enter, &entry);
+ 	if (n == 2 && out[0] == DL_ST_REFUSED && out[1] == STUB_REFUSE_WATCHDOG) {
+ 		dlog("stub: refused, it doesn't feed the watchdog (an older loader)");
+diff --git a/docs/spec/debuglink.md b/docs/spec/debuglink.md
+index 773ed74..1c4aa6a 100644
+--- a/docs/spec/debuglink.md
++++ b/docs/spec/debuglink.md
+@@ -712,7 +712,7 @@ of the whole image checked before the jump.
+ | Op | Request | Reply / effect |
+ |---|---|---|
+ | 0 INFO | none | magic u32, load_addr u32, region_size u32, max_chunk u16, armed u8, received u32: the span and transfer state. `load_addr` / `region_size` are the board's `HRC_STUB_BASE` / `HRC_STUB_SIZE` (a board's span depends on `CONFIG_DMR`: the build with DMR reports a smaller one) |
+-| 1 BEGIN | magic u32, total_len u32, crc32 u32, entry u32 | received u32 (0): zero the span and arm a transfer. Bad magic: refused; total 0 / over the span or entry outside it: bad argument |
++| 1 BEGIN | magic u32, total_len u32, crc32 u32, entry u32 | received u32 (0): zero the span and arm a transfer. Bad magic: refused; total 0 / over the span or entry outside it: bad argument; a digital mode that runs in the span did not stop (it transmits): busy, nothing written |
+ | 2 DATA | offset u32, bytes (<= max_chunk) | received u32: write a chunk (the frame's CRC-16 guards it). Not armed, or past total_len: bad argument |
+ | 3 ENTER | magic u32 | ok then (after the reply) quiesce and jump; the monitor answers next. Bad magic: refused; incomplete or the CRC-32 mismatches: bad argument; the radio transmitting: busy (the image stays loaded, ENTER again later); the platform's image check says no: refused with reason byte 1 (`STUB_REFUSE_WATCHDOG`: the STM32's IWDG runs and the image header doesn't say the stub feeds it: no header, a version before 3 or no feed flag, [stub-stm32f4.md](stub-stm32f4.md) 3.1, [watchdog.md](watchdog.md) 3.1) |
+ 
+diff --git a/docs/spec/hardware-dm32.md b/docs/spec/hardware-dm32.md
+index 0903196..9c64089 100644
+--- a/docs/spec/hardware-dm32.md
++++ b/docs/spec/hardware-dm32.md
+@@ -1585,7 +1585,10 @@ HR_C7000 so far). The wire format is debug link command `0x1A` (`docs/spec/debug
+ **RAM region.** The monitor is loaded into the codec window at the top of SRAM, `0x43A00..0x58000` (83,456 B), which `boards/dm32/memory.ld` leaves out of the image entirely (section 17.1): RadioFoundry links nothing there. A radio that hosts its codec runs it in that
+ window, so the first STUB command parks the codec (`hrc_vocoder_park`: it waits for a call in progress, then every
+ later call returns silence) before the window is handed out. Without that, an upload on a DMR channel overwrote the
+-running codec and hung the radio (bench 2026-10-15). The load span is `0x44000..0x58000` (`HRC_STUB_BASE` / `HRC_STUB_SIZE`, 80 KB, 4 KB aligned inside the window). Nothing in RadioFoundry's own RAM (below the window) is touched while the image loads, so the host link task keeps running to receive
++running codec and hung the radio (bench 2026-10-15). D-STAR and M17 borrow the same window while they run
++(`hal_vocoder_t.lend_window`), so BEGIN also claims it (`hal_system_t.stub_claim`): the radio core stops the mode, and
++the window is cleared only once it is back. It isn't lent again until the next boot, so those modes stay off after an
++upload that was given up. BEGIN answers busy if the mode doesn't stop in 300 ms, e.g. while transmitting. The load span is `0x44000..0x58000` (`HRC_STUB_BASE` / `HRC_STUB_SIZE`, 80 KB, 4 KB aligned inside the window). Nothing in RadioFoundry's own RAM (below the window) is touched while the image loads, so the host link task keeps running to receive
+ it; RadioFoundry abandons all of its RAM only at the jump.
+ 
+ The monitor (the universal build, protocol version 6) is 7,004 bytes and runs at `0x30000`, not where it was loaded.
+diff --git a/docs/spec/stub-entry.md b/docs/spec/stub-entry.md
+index 8c8243f..9797693 100644
+--- a/docs/spec/stub-entry.md
++++ b/docs/spec/stub-entry.md
+@@ -81,6 +81,7 @@ bytes, so a stub upload can't key the radio.
+ |---|---|
+ | The magic `'C7SB'` on BEGIN and ENTER, the exact length and the CRC-32 of the whole image before the jump | `stub_load.c` |
+ | ENTER while the radio core is transmitting, or the hotspot is sending, answers busy before the image is looked at | `stub_entry_request` |
++| BEGIN stops a digital mode that runs in the span (D-STAR, M17 on the HR_C7000) before the first write, or answers busy | `claim_span`, `hal_system_t.stub_claim` |
+ | The platform's image check (the STM32 IWDG: the stub must say it feeds it) | `hal_system_t.stub_image_ok`, [stub-stm32f4.md](stub-stm32f4.md) 3.1 |
+ | 100 ms after the ENTER reply, the jump is dropped if the radio is transmitting; otherwise `tx_off`, the banner, the jump | `stub_entry_service` |
+ 
+diff --git a/hal/hal_system.h b/hal/hal_system.h
+index 487118a..282daa1 100644
+--- a/hal/hal_system.h
++++ b/hal/hal_system.h
+@@ -67,6 +67,9 @@ typedef struct {
+ 	uint32_t stub_run_addr;		// last, so a file built without config.h sees the same layout before it
+ 	// Optional (NULL: any image): the loaded image may run here. The STM32 refuses one that doesn't feed the IWDG
+ 	bool (*stub_image_ok)(const uint8_t *img, uint32_t len);
++	// Optional (NULL: nothing else uses it): called before the first byte is written to the span, again until true.
++	// From the first call the platform lends the span to nobody; true once whoever had it has given it back
++	bool (*stub_claim)(void);
+ #endif
+ } hal_system_t;
+ 
+diff --git a/platform/hrc7000/system.c b/platform/hrc7000/system.c
+index 437303b..39405b3 100644
+--- a/platform/hrc7000/system.c
++++ b/platform/hrc7000/system.c
+@@ -197,6 +197,9 @@ const hal_system_t hrc_system = {
+ #if CONFIG_STUB_ENTRY
+ 	.stub_region = stub_region,
+ 	.enter_stub = enter_stub,
++#if CONFIG_DMR
++	.stub_claim = hrc_vocoder_claim_window,	// D-STAR and M17 run in the same window
++#endif
+ #endif
+ 	.irq_unhandled = hrc_irq_unhandled,
+ 	.irq_stack_free = hrc_irq_stack_free,
+diff --git a/platform/hrc7000/vocoder.c b/platform/hrc7000/vocoder.c
+index 0ed046e..15ad4a6 100644
+--- a/platform/hrc7000/vocoder.c
++++ b/platform/hrc7000/vocoder.c
+@@ -64,6 +64,7 @@ static uint32_t code_ram;
+ static int8_t presence = -1;	// the slot's check: -1 not run yet, 1 valid, 0 not
+ static volatile bool parked;	// stopped for a stub upload: the calls return at once, the slot's check still holds
+ static volatile bool window_lent;	// the code window is lent (lend_window): the calls return at once until reclaim_window
++static volatile bool window_claimed;	// the stub entry's for good (hrc_vocoder_claim_window)
+ enum { HELD_NONE, HELD_ENC, HELD_DEC };
+ static uint8_t held = HELD_NONE;	// what the state block holds now; NONE after reset() or a lend
+ static uint32_t enc_flags = AMBE2_ENC_DEFAULT;	// set_options (VOCODER_OPT_DEFAULT until then)
+@@ -301,6 +302,11 @@ static void *lend_window(size_t *len)
+ 	(void)present();
+ 	window_lent = true;
+ 	hrc_barrier();
++	if (window_claimed) {		// after window_lent is set: a claim that missed it sees the window taken
++		window_lent = false;
++		*len = 0;
++		return NULL;
++	}
+ 	while (busy) {
+ 		vTaskDelay(1);
+ 	}
+@@ -315,13 +321,20 @@ static void reclaim_window(void)
+ 	if (!window_lent) {
+ 		return;
+ 	}
+-	if (presence == 1) {
++	if (presence == 1 && !window_claimed) {	// claimed: the stub is loaded there next, and the slot's check still holds
+ 		presence = load() ? 1 : 0;
+ 	}
+ 	hrc_barrier();
+ 	window_lent = false;
+ }
+ 
++bool hrc_vocoder_claim_window(void)
++{
++	window_claimed = true;
++	hrc_barrier();
++	return !window_lent;
++}
++
+ const hal_vocoder_t hrc_vocoder = {
+ 	.present = present, .reset = reset, .encode = encode, .decode = decode, .profile = profile,
+ 	.options = options, .set_options = set_options, .encode_flags = encode_flags, .lend = lend,
+diff --git a/platform/hrc7000/vocoder.h b/platform/hrc7000/vocoder.h
+index 74dc20b..97f3df1 100644
+--- a/platform/hrc7000/vocoder.h
++++ b/platform/hrc7000/vocoder.h
+@@ -14,6 +14,9 @@ uint16_t hrc_vocoder_tag(void);	// the stock codec in the slot: its version numb
+ // Stop using the codec for good (until the next boot): waits for a call in progress, after which the codec's RAM is
+ // free (the stub entry loads the RAM monitor there)
+ void hrc_vocoder_park(void);
++// The codec's code window for the stub entry, until the next boot: no lend_window from now on. False while a borrower
++// (D-STAR, M17) still has it: call again once the radio core has stopped it
++bool hrc_vocoder_claim_window(void);
+ // fn(arg) with the stack pointer at top (call_on_stack.S; hal_vocoder_t.call_on_stack)
+ void hrc_call_on_stack(void (*fn)(void *arg), void *arg, void *top);
+ #endif
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 31ed66d..1f09e8b 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -1323,6 +1323,17 @@ run-stubEntry: stubEntryTest
+ 	./stubEntryTest
+ .PHONY: run-stubEntry
+ 
++# The stub entry's glue against a digital mode that runs in its span (core/stubentry/stub_entry.c, stub_claim)
++TESTS   += stubSpanTest
++stubSpanTest: stubSpanTest.c $(CORE)/stubentry/stub_entry.c $(CORE)/stubentry/stub_load.c $(wildcard $(CORE)/stubentry/*.h)
++	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_STUB_ENTRY=1 -DCONFIG_DEBUGLINK=1 -DCONFIG_HOTSPOT=0 -ffunction-sections \
++		-o $@ stubSpanTest.c $(CORE)/stubentry/stub_entry.c $(CORE)/stubentry/stub_load.c
++
++run: run-stubSpan
++run-stubSpan: stubSpanTest
++	./stubSpanTest
++.PHONY: run-stubSpan
++
+ # The stub entry on the wire: golden replies through the debug link's dispatch and the stub entry's own listener
+ # (core/stubentry/stub_link.c, the build without the debug link), framing from core/debuglink/dl_frame.c
+ SLINK   := stubLinkTest.c $(CORE)/stubentry/stub_load.c $(CORE)/stubentry/stub_link.c $(CORE)/debuglink/dl_frame.c
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index a098f45..4154bdb 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13996,6 +13996,15 @@ static void test_dstar_memory(void)
+ 	run(100);
+ 	CHECK(sm.view.channel_number == 3 && sm.view.ch.mode == RADIO_MODE_DSTAR &&
+ 	      radio_dstar_running() && !sim.started);
++	// The stub entry takes the engine's memory: it stops and stays stopped until the next tune.
++	req(RREQ_AIR_STOP, 0);
++	CHECK(!radio_dstar_running() && sm.view.state == RS_IDLE && !hw.keyed);
++	run(1000);
++	CHECK(!radio_dstar_running() && sm.view.ch.mode == RADIO_MODE_DSTAR);
++	req(RREQ_ZONE_POS, 1);
++	req(RREQ_ZONE_POS, 2);
++	run(100);
++	CHECK(radio_dstar_running());
+ 	CHECK(dstar_engine_open(&far, &fake_air1, &hooks, NULL));
+ 	sm.set.talk_permit = false;
+ 	aud.feed = aud.feed_signal = true;
+@@ -14016,6 +14025,8 @@ static void test_dstar_memory(void)
+ 	air_clock_step = 18000;
+ 	run(1800);
+ 	CHECK(hw.keyed && sm.view.state == RS_TX && sm.view.tx_deny == TXDENY_NONE);
++	req(RREQ_AIR_STOP, 0);	// never under a transmission
++	CHECK(hw.keyed && sm.view.state == RS_TX && radio_dstar_running());
+ 	CHECK(!strcmp(sm.view.dstar.destination, "CQCQCQ"));
+ 	air_clock_step = 0;
+ 	req(RREQ_PTT, 0);
+diff --git a/tests/host/stubSpanTest.c b/tests/host/stubSpanTest.c
+new file mode 100644
+index 0000000..162e0a8
+--- /dev/null
++++ b/tests/host/stubSpanTest.c
+@@ -0,0 +1,142 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Copyright (c) 2026 KC2IDB
++// The stub entry and a digital mode that runs in its RAM span (core/stubentry/stub_entry.c, hal_system_t.stub_claim):
++// BEGIN writes nothing until the radio core has given the span back, and answers busy when it doesn't.
++#include <stdio.h>
++#include <string.h>
++#include "board.h"
++#include "radio/radio.h"
++#include "settings/settings.h"
++#include "stubentry/stub_entry.h"
++#include "stubentry/stub_load.h"
++#include "ui/gfx.h"
++#include "ui/ui_screens.h"
++
++static int failures, checks;
++
++#define CHECK(cond)                                                                                                 \
++	do {                                                                                                        \
++		checks++;                                                                                           \
++		if (!(cond)) {                                                                                      \
++			failures++;                                                                                 \
++			printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                                      \
++		}                                                                                                   \
++	} while (0)
++
++#define SPAN 256u
++static uint8_t span[SPAN];
++static bool lent, claimed;	// a digital engine lives in the span; the platform lends it no more
++static int stops, delay_ms;	// radio_req_air_stop calls, time waited
++static int release_ms;		// the engine is gone this long after the request, -1 never
++
++// What stub_entry.c links against
++uint32_t storage_crc32(uint32_t crc, const void *buf, uint32_t len)
++{
++	const uint8_t *p = buf;
++	crc = ~crc;
++	while (len-- > 0) {
++		crc ^= *p++;
++		for (int k = 0; k < 8; k++)
++			crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
++	}
++	return ~crc;
++}
++
++void radio_req_air_stop(void) { stops++; }
++radio_state_t radio_get_state(void) { return RS_IDLE; }
++bool settings_flush(void) { return true; }
++void dlog(const char *fmt, ...) { (void)fmt; }
++const void *gfx_framebuffer(void) { return NULL; }
++int gfx_width(void) { return 0; }
++void gfx_flush(void) {}
++const char *tr(tr_id_t id) { (void)id; return ""; }
++void ui_draw_builtin_splash(const char *a, const char *b, const char *c, const char *d) { (void)a; (void)b; (void)c; (void)d; }
++
++void hal_delay_ms(uint32_t ms)
++{
++	delay_ms += (int)ms;
++	if (stops && release_ms >= 0 && delay_ms >= release_ms)
++		lent = false;
++}
++
++static uint8_t *region(uint32_t *size)
++{
++	*size = SPAN;
++	return span;
++}
++
++static bool claim(void)
++{
++	claimed = true;
++	return !lent;
++}
++
++static bool enter(uint32_t entry) { (void)entry; return false; }
++
++static hal_system_t sys = { .stub_region = region, .enter_stub = enter, .stub_run_addr = 0x1000, .stub_claim = claim };
++const board_t board = { .system = &sys };
++
++static void put32(uint8_t *p, uint32_t v)
++{
++	for (int i = 0; i < 4; i++)
++		p[i] = (uint8_t)(v >> (8 * i));
++}
++
++static uint8_t begin(void)
++{
++	uint8_t req[17] = { STUB_OP_BEGIN }, out[64];
++	put32(req + 1, STUB_MAGIC);
++	put32(req + 5, 64);
++	put32(req + 13, 0x1000);
++	stub_entry_request(req, sizeof req, out, sizeof out);
++	return out[0];
++}
++
++static bool untouched(void)
++{
++	for (unsigned i = 0; i < SPAN; i++)
++		if (span[i] != 0xA5)
++			return false;
++	return true;
++}
++
++static void setup(bool engine, int release)
++{
++	memset(span, 0xA5, sizeof span);
++	lent = engine;
++	claimed = false;
++	stops = delay_ms = 0;
++	release_ms = release;
++}
++
++int main(void)
++{
++	uint8_t info = STUB_OP_INFO, out[64];
++
++	// INFO only looks: a flasher that stops there leaves the mode running
++	setup(true, 0);
++	CHECK(stub_entry_request(&info, 1, out, sizeof out) == 20 && out[0] == DL_ST_OK);
++	CHECK(!claimed && stops == 0 && lent && untouched());
++
++	// Nothing in the span: no request, no wait
++	setup(false, 0);
++	CHECK(begin() == DL_ST_OK && claimed && stops == 0 && delay_ms == 0 && !untouched());
++
++	// The engine goes first, then the span is cleared
++	setup(true, 40);
++	CHECK(begin() == DL_ST_OK && !lent && stops == 1 && delay_ms >= 40 && delay_ms < 100 && !untouched());
++
++	// It never goes (transmitting, hotspot): busy, its memory as it was, and a later BEGIN works
++	setup(true, -1);
++	CHECK(begin() == DL_ST_BUSY && stops == 1 && delay_ms <= 500 && untouched());
++	lent = false;
++	CHECK(begin() == DL_ST_OK && !untouched());
++
++	// A platform without the hook (its span is never lent) as before
++	sys.stub_claim = NULL;
++	setup(true, -1);
++	CHECK(begin() == DL_ST_OK && stops == 0);
++
++	printf("stubSpanTest: %d checks, %d failures\n", checks, failures);
++	return failures != 0;
++}
