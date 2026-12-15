@@ -1,0 +1,1259 @@
+diff --git a/core/codeplug/codeplug_modes.h b/core/codeplug/codeplug_modes.h
+index 36e0195..c64bfef 100644
+--- a/core/codeplug/codeplug_modes.h
++++ b/core/codeplug/codeplug_modes.h
+@@ -88,7 +88,7 @@ bool radio_dstar_fits(void);
+ // Whether this build reads the mode-scoped record families (codeplug_records.h): the OR of the build conditions of the
+ // modes that use them: P25, NXDN and YSF read their radio-wide records, Tier III its systems. A test defines it 1
+ #ifndef CODEPLUG_MODE_RECORDS
+-#define CODEPLUG_MODE_RECORDS	(CONFIG_P25 || CONFIG_NXDN || CONFIG_YSF || CONFIG_DMR_TRUNK)
++#define CODEPLUG_MODE_RECORDS	(CONFIG_P25 || CONFIG_NXDN || CONFIG_YSF || CONFIG_M17 || CONFIG_DMR_TRUNK)
+ #endif
+ 
+ #define CODEPLUG_KIND_ENUM(id, token, name, built)	CODEPLUG_KIND_##token = id,
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 6645481..f9c81d4 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -3532,6 +3532,16 @@ msgctxt "MYID_LABEL_DMR_ID"
+ msgid "DMR ID"
+ msgstr "ID DMR"
+ 
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_NXDN_ID"
++msgid "NXDN ID"
++msgstr "ID NXDN"
++
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_P25_ID"
++msgid "P25 ID"
++msgstr "ID P25"
++
+ #: core/ui/ui_menus.c core/ui/ui_position.c
+ msgctxt "VALUE_NOT_SET"
+ msgid "Not set"
+@@ -3552,6 +3562,26 @@ msgctxt "MYID_LABEL_DSTAR_SUFFIX"
+ msgid "D-STAR suffix"
+ msgstr "Sufijo D-STAR"
+ 
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_YSF_CALL"
++msgid "YSF callsign"
++msgstr "Indicativo YSF"
++
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_YSF_DOWN"
++msgid "YSF downlink"
++msgstr "YSF bajada"
++
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_YSF_UP"
++msgid "YSF uplink"
++msgstr "YSF subida"
++
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_M17_CALL"
++msgid "M17 callsign"
++msgstr "Indicativo M17"
++
+ #: core/ui/ui_menus.c
+ msgctxt "MYID_LABEL_BOOT_1"
+ msgid "Boot 1"
+@@ -3592,6 +3622,11 @@ msgctxt "WHY_TYPING_NOT_IN_BUILD"
+ msgid "Typing: not in this build"
+ msgstr "Teclado: no disponible"
+ 
++#: core/ui/ui_menus.c
++msgctxt "MYID_TOAST_ID_RANGE"
++msgid "ID out of range"
++msgstr "ID fuera de rango"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_TITLE_MY_RADIO"
+ msgid "My Radio"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 30a3c6a..a0fd8d7 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -3532,6 +3532,16 @@ msgctxt "MYID_LABEL_DMR_ID"
+ msgid "DMR ID"
+ msgstr "ID DMR"
+ 
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_NXDN_ID"
++msgid "NXDN ID"
++msgstr "ID NXDN"
++
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_P25_ID"
++msgid "P25 ID"
++msgstr "ID P25"
++
+ #: core/ui/ui_menus.c core/ui/ui_position.c
+ msgctxt "VALUE_NOT_SET"
+ msgid "Not set"
+@@ -3552,6 +3562,26 @@ msgctxt "MYID_LABEL_DSTAR_SUFFIX"
+ msgid "D-STAR suffix"
+ msgstr "Suffixe D-STAR"
+ 
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_YSF_CALL"
++msgid "YSF callsign"
++msgstr "Indicatif YSF"
++
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_YSF_DOWN"
++msgid "YSF downlink"
++msgstr "Descente YSF"
++
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_YSF_UP"
++msgid "YSF uplink"
++msgstr "Montée YSF"
++
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_M17_CALL"
++msgid "M17 callsign"
++msgstr "Indicatif M17"
++
+ #: core/ui/ui_menus.c
+ msgctxt "MYID_LABEL_BOOT_1"
+ msgid "Boot 1"
+@@ -3592,6 +3622,11 @@ msgctxt "WHY_TYPING_NOT_IN_BUILD"
+ msgid "Typing: not in this build"
+ msgstr "Saisie non supportée"
+ 
++#: core/ui/ui_menus.c
++msgctxt "MYID_TOAST_ID_RANGE"
++msgid "ID out of range"
++msgstr "ID hors plage"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_TITLE_MY_RADIO"
+ msgid "My Radio"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 57f7685..91c81fa 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -3532,6 +3532,16 @@ msgctxt "MYID_LABEL_DMR_ID"
+ msgid "DMR ID"
+ msgstr "ID DMR"
+ 
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_NXDN_ID"
++msgid "NXDN ID"
++msgstr "ID NXDN"
++
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_P25_ID"
++msgid "P25 ID"
++msgstr "ID P25"
++
+ #: core/ui/ui_menus.c core/ui/ui_position.c
+ msgctxt "VALUE_NOT_SET"
+ msgid "Not set"
+@@ -3552,6 +3562,26 @@ msgctxt "MYID_LABEL_DSTAR_SUFFIX"
+ msgid "D-STAR suffix"
+ msgstr "Suffisso D-STAR"
+ 
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_YSF_CALL"
++msgid "YSF callsign"
++msgstr "Nominativo YSF"
++
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_YSF_DOWN"
++msgid "YSF downlink"
++msgstr "Downlink YSF"
++
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_YSF_UP"
++msgid "YSF uplink"
++msgstr "Uplink YSF"
++
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_M17_CALL"
++msgid "M17 callsign"
++msgstr "Nominativo M17"
++
+ #: core/ui/ui_menus.c
+ msgctxt "MYID_LABEL_BOOT_1"
+ msgid "Boot 1"
+@@ -3592,6 +3622,11 @@ msgctxt "WHY_TYPING_NOT_IN_BUILD"
+ msgid "Typing: not in this build"
+ msgstr "Digitazione: non in questa build"
+ 
++#: core/ui/ui_menus.c
++msgctxt "MYID_TOAST_ID_RANGE"
++msgid "ID out of range"
++msgstr "ID fuori intervallo"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_TITLE_MY_RADIO"
+ msgid "My Radio"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index a875b2c..f21d3da 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -3534,6 +3534,16 @@ msgctxt "MYID_LABEL_DMR_ID"
+ msgid "DMR ID"
+ msgstr "DMR ID"
+ 
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_NXDN_ID"
++msgid "NXDN ID"
++msgstr "NXDN ID"
++
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_P25_ID"
++msgid "P25 ID"
++msgstr "P25 ID"
++
+ #: core/ui/ui_menus.c core/ui/ui_position.c
+ msgctxt "VALUE_NOT_SET"
+ msgid "Not set"
+@@ -3554,6 +3564,26 @@ msgctxt "MYID_LABEL_DSTAR_SUFFIX"
+ msgid "D-STAR suffix"
+ msgstr "D-STAR 呼号尾码"
+ 
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_YSF_CALL"
++msgid "YSF callsign"
++msgstr "YSF 呼号"
++
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_YSF_DOWN"
++msgid "YSF downlink"
++msgstr "YSF 下行"
++
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_YSF_UP"
++msgid "YSF uplink"
++msgstr "YSF 上行"
++
++#: core/ui/ui_menus.c
++msgctxt "MYID_LABEL_M17_CALL"
++msgid "M17 callsign"
++msgstr "M17 呼号"
++
+ #: core/ui/ui_menus.c
+ msgctxt "MYID_LABEL_BOOT_1"
+ msgid "Boot 1"
+@@ -3594,6 +3624,11 @@ msgctxt "WHY_TYPING_NOT_IN_BUILD"
+ msgid "Typing: not in this build"
+ msgstr "输入：本版本无"
+ 
++#: core/ui/ui_menus.c
++msgctxt "MYID_TOAST_ID_RANGE"
++msgid "ID out of range"
++msgstr "ID 超出范围"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SET_TITLE_MY_RADIO"
+ msgid "My Radio"
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 71666ea..debd09e 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -15,6 +15,16 @@
+ #include "fmt.h"
+ #include "codeplug/codeplug.h"
+ #include "codeplug/codeplug_modes.h"
++#include "codeplug/codeplug_kv.h"
++#if CONFIG_NXDN
++#include "nxdn/nxdn_codeplug.h"
++#endif
++#if CONFIG_YSF
++#include "ysf/ysf_codeplug.h"
++#endif
++#if CONFIG_M17
++#include "m17/m17_codeplug.h"
++#endif
+ #include "codeplug/codeplug_tag.h"
+ #if CONFIG_AIR_AES
+ #include "codeplug/codeplug_records.h"
+@@ -6243,35 +6253,74 @@ static const ui_scr_def_t info_screen = {
+ 	.select = info_select, .title = info_title, .body = info_body,
+ };
+ 
+-// ======================= My radio: DMR ID and names (Settings > My radio) =======================
+-// The radio's own DMR ID (CONFIG_DMR) and the codeplug's name fields: the radio name and the two boot screen lines,
+-// all saved in the codeplug (a CPS read shows them). On the ID row digits type a new one, OK writes it. Typed as the
+-// channel editor's Own ID (ui.md 2.1): a digit past CODEPLUG_DMR_ID_MAX is refused, BACK takes the last digit back and
+-// with none typed leaves the ID unchanged. OK on a name row opens the text entry; keeping it writes the name
++// ======================= My radio: digital identities and names (Settings > My radio) =======================
++// Identities and names are stored in the codeplug, including the radio-wide settings of each digital mode.
++// Digits replace an ID, BACK erases one digit, and OK saves. Names use the shared text editor.
+ 
+ enum {
+ #if CONFIG_DMR
+ 	MY_ID,
+ #endif
+-	MY_NAME, MY_BOOT1, MY_BOOT2, MY_PREVIEW,
++#if CONFIG_NXDN
++	MY_NXDN_ID,
++#endif
++#if CONFIG_P25
++	MY_P25_ID,
++#endif
++	MY_ID_COUNT,
++	MY_NAME = MY_ID_COUNT, MY_BOOT1, MY_BOOT2, MY_PREVIEW,
+ #if CONFIG_DSTAR
+ 	MY_DSTAR_SUFFIX,
++#endif
++#if CONFIG_YSF
++	MY_YSF_CALL, MY_YSF_DOWN, MY_YSF_UP,
++#endif
++#if CONFIG_M17
++	MY_M17_CALL,
+ #endif
+ 	MY_COUNT };
+ static const uint8_t my_names[] = { [MY_NAME] = UI_NAME_RADIO,
+ #if CONFIG_DSTAR
+ 	[MY_DSTAR_SUFFIX] = UI_NAME_DSTAR_SUFFIX,
++#endif
++#if CONFIG_YSF
++	[MY_YSF_CALL] = UI_NAME_YSF_CALL, [MY_YSF_DOWN] = UI_NAME_YSF_DOWN, [MY_YSF_UP] = UI_NAME_YSF_UP,
++#endif
++#if CONFIG_M17
++	[MY_M17_CALL] = UI_NAME_M17_CALL,
+ #endif
+ 	[MY_BOOT1] = UI_NAME_BOOT1, [MY_BOOT2] = UI_NAME_BOOT2 };
+ static char my_text[CODEPLUG_NAME_LEN + 1];	// the name being typed, then shown until the codeplug's serial moves on
+ static uint8_t my_text_row = MY_COUNT;		// the row my_text belongs to (MY_COUNT: none)
+ static uint32_t my_text_serial;
+ 
++#define MY_NUMERIC_IDS (CONFIG_DMR || CONFIG_NXDN || CONFIG_P25)
++#if MY_NUMERIC_IDS
++static const struct {
++	tr_id_t label;
++	uint32_t max;
++	uint8_t kind;
++} my_ids[] = {
+ #if CONFIG_DMR
++	[MY_ID] = { TRN(MYID_LABEL_DMR_ID, "DMR ID"), CODEPLUG_DMR_ID_MAX, CODEPLUG_KIND_NONE },
++#endif
++#if CONFIG_NXDN
++	[MY_NXDN_ID] = { TRN(MYID_LABEL_NXDN_ID, "NXDN ID"), NXDN_CP_UNIT_MAX, CODEPLUG_KIND_NXDN },
++#endif
++#if CONFIG_P25
++	[MY_P25_ID] = { TRN(MYID_LABEL_P25_ID, "P25 ID"), P25_CP_UNIT_MAX, CODEPLUG_KIND_P25 },
++#endif
++};
+ static uint32_t dmr_id_value;
+ static uint8_t dmr_id_len;		// digits typed
+ static bool dmr_id_editing;
+-static uint32_t dmr_id_saved, dmr_id_serial;	// the ID just saved, shown until the codeplug's serial moves on
++static uint32_t dmr_id_saved, dmr_id_serial;
++static uint8_t my_saved_id_row;
++
++static uint32_t my_id_serial(uint16_t row)
++{
++	return my_ids[row].kind == CODEPLUG_KIND_NONE ? codeplug_serial() : codeplug_kv_serial();
++}
+ #endif
+ 
+ static uint16_t dmr_id_count(void) { return MY_COUNT; }
+@@ -6285,7 +6334,7 @@ void ui_menus_save_failed(void)
+ 	zones_new_pending = false;	// nothing to focus
+ #endif
+ 	my_text_row = MY_COUNT;		// the stored name shows again
+-#if CONFIG_DMR
++#if MY_NUMERIC_IDS
+ 	dmr_id_saved = 0;
+ #endif
+ #if DATA_IDS
+@@ -6297,12 +6346,16 @@ static void dmr_id_item(uint16_t i, ui_item_t *it)
+ {
+ 	sbuf_t b;
+ 	sb_init(&b, it->value, sizeof it->value);
+-#if CONFIG_DMR
+-	if (i == MY_ID) {
+-		str_copy(it->label, sizeof it->label, TR(MYID_LABEL_DMR_ID, "DMR ID"));
+-		uint32_t v = dmr_id_editing ? dmr_id_value : dmr_id_saved != 0 && codeplug_serial() == dmr_id_serial ?
+-			     dmr_id_saved : (uint32_t)ui_svc_setting_get(UI_SET_DMR_ID);
+-		if (dmr_id_editing) {
++#if MY_NUMERIC_IDS
++	if (i < MY_ID_COUNT) {
++		str_copy(it->label, sizeof it->label, tr(my_ids[i].label));
++		bool editing = dmr_id_editing && ui_frame()->focus == i;
++		bool pending = dmr_id_saved != 0 && i == my_saved_id_row && my_id_serial(i) == dmr_id_serial;
++		uint8_t kind = my_ids[i].kind;
++		uint32_t v = editing ? dmr_id_value : pending ? dmr_id_saved :
++			     kind == CODEPLUG_KIND_NONE ? (uint32_t)ui_svc_setting_get(UI_SET_DMR_ID) :
++			     ui_svc_mode_id_get(kind);
++		if (editing) {
+ 			if (dmr_id_len > 0)
+ 				sb_u32(&b, v, 1);
+ 			sb_chr(&b, '_');		// what is typed so far, as the channel editor: "3101_"
+@@ -6322,6 +6375,14 @@ static void dmr_id_item(uint16_t i, ui_item_t *it)
+ 	static const tr_id_t labels[] = { [MY_NAME] = TRN(MYID_LABEL_RADIO_NAME, "Radio name"),
+ #if CONFIG_DSTAR
+ 		[MY_DSTAR_SUFFIX] = TRN(MYID_LABEL_DSTAR_SUFFIX, "D-STAR suffix"),
++#endif
++#if CONFIG_YSF
++		[MY_YSF_CALL] = TRN(MYID_LABEL_YSF_CALL, "YSF callsign"),
++		[MY_YSF_DOWN] = TRN(MYID_LABEL_YSF_DOWN, "YSF downlink"),
++		[MY_YSF_UP] = TRN(MYID_LABEL_YSF_UP, "YSF uplink"),
++#endif
++#if CONFIG_M17
++		[MY_M17_CALL] = TRN(MYID_LABEL_M17_CALL, "M17 callsign"),
+ #endif
+ 		[MY_BOOT1] = TRN(MYID_LABEL_BOOT_1, "Boot 1"), [MY_BOOT2] = TRN(MYID_LABEL_BOOT_2, "Boot 2") };
+ 	str_copy(it->label, sizeof it->label, tr(labels[i]));
+@@ -6361,15 +6422,13 @@ static void my_text_kept(void)
+ 		ui_toast("Couldn't save: try again");
+ 		return;
+ 	}
+-#if CONFIG_DSTAR
+-	if (my_text_row == MY_DSTAR_SUFFIX)
+-		my_text_row = MY_COUNT; // the suffix uses the keyed settings serial
+-#endif
++	if (my_names[my_text_row] >= UI_NAME_DSTAR_SUFFIX)
++		my_text_row = MY_COUNT;	// read keyed names from storage once the job finishes
+ 	ui_toast(TR(TOAST_SAVED, "Saved"));
+ }
+ #endif
+ 
+-#if CONFIG_DMR
++#if MY_NUMERIC_IDS
+ static void dmr_id_begin(void)
+ {
+ 	dmr_id_editing = true;
+@@ -6377,26 +6436,30 @@ static void dmr_id_begin(void)
+ 	dmr_id_value = 0;
+ }
+ 
+-static void dmr_id_save(void)
++static void dmr_id_save(uint16_t row)
+ {
+ 	if (dmr_id_len == 0) {
+ 		dmr_id_editing = false;	// nothing typed: as it was
+ 		return;
+ 	}
+-	if (dmr_id_value == 0) {
+-		// 0 would leave the codeplug without one
++	uint8_t kind = my_ids[row].kind;
++	bool dmr = kind == CODEPLUG_KIND_NONE;
++	if (dmr_id_value == 0 && dmr) {
+ 		ui_toast(TR(MYID_TOAST_IDS_START_AT_1, "IDs start at 1"));
+ 		return;
+ 	}
+ 	dmr_id_editing = false;
+-	uint32_t serial = codeplug_serial();
+-	if (!ui_svc_setting_set(UI_SET_DMR_ID, (int32_t)dmr_id_value)) {
++	uint32_t serial = my_id_serial(row);
++	bool posted = dmr ? ui_svc_setting_set(UI_SET_DMR_ID, (int32_t)dmr_id_value) :
++			    ui_svc_mode_id_set(kind, dmr_id_value);
++	if (!posted) {
+ 		ui_toast(TR(TOAST_SAVE_FAILED, "Couldn't save: try again"));
+ 		return;
+ 	}
+ 	dmr_id_saved = dmr_id_value;
+ 	dmr_id_serial = serial;
+-	ui_toast(TR(MYID_TOAST_SAVED, "DMR ID saved"));
++	my_saved_id_row = (uint8_t)row;
++	ui_toast(dmr ? TR(MYID_TOAST_SAVED, "DMR ID saved") : TR(TOAST_SAVED, "Saved"));
+ }
+ #endif
+ 
+@@ -6419,10 +6482,10 @@ static const ui_scr_def_t splash_preview_screen = {
+ static void dmr_id_select(uint16_t i, bool hold)
+ {
+ 	(void)hold;
+-#if CONFIG_DMR
+-	if (i == MY_ID) {
++#if MY_NUMERIC_IDS
++	if (i < MY_ID_COUNT) {
+ 		if (dmr_id_editing)
+-			dmr_id_save();
++			dmr_id_save(i);
+ 		else
+ 			dmr_id_begin();
+ 		return;
+@@ -6442,6 +6505,14 @@ static void dmr_id_select(uint16_t i, bool hold)
+ #if CONFIG_DSTAR
+ 	if (i == MY_DSTAR_SUFFIX)
+ 		max = DSTAR_SUFFIX_CHARS;
++#endif
++#if CONFIG_YSF
++	if (i >= MY_YSF_CALL && i <= MY_YSF_UP)
++		max = YSF_CALLSIGN_LEN;
++#endif
++#if CONFIG_M17
++	if (i == MY_M17_CALL)
++		max = M17_CALLSIGN_LEN;
+ #endif
+ 	ui_text_open(my_text, max);
+ 	text_done = my_text_kept;
+@@ -6452,15 +6523,16 @@ static void dmr_id_select(uint16_t i, bool hold)
+ 
+ static bool dmr_id_key(const input_event_t *ev)
+ {
+-#if CONFIG_DMR
++#if MY_NUMERIC_IDS
+ 	bool press = ev->gesture == GESTURE_PRESS || ev->gesture == GESTURE_LONG;
+-	if (ev->action >= ACT_DIGIT_0 && ev->action <= ACT_DIGIT_9 && press && ui_frame()->focus == MY_ID) {
++	uint16_t row = ui_frame()->focus;
++	if (ev->action >= ACT_DIGIT_0 && ev->action <= ACT_DIGIT_9 && press && row < MY_ID_COUNT) {
+ 		if (!dmr_id_editing)
+ 			dmr_id_begin();
+ 		uint32_t v = dmr_id_value * 10u + (uint32_t)(ev->action - ACT_DIGIT_0);
+-		if (v > CODEPLUG_DMR_ID_MAX) {
+-			// the IDs above are the network's
+-			ui_toast(TR(TOAST_ID_MAX_PRIVATE, "IDs go up to 16776415"));
++		if (v > my_ids[row].max || dmr_id_len >= 8) {
++			ui_toast(my_ids[row].kind == CODEPLUG_KIND_NONE ? TR(TOAST_ID_MAX_PRIVATE, "IDs go up to 16776415") :
++				 TR(MYID_TOAST_ID_RANGE, "ID out of range"));
+ 			return true;
+ 		}
+ 		dmr_id_value = v;
+@@ -6499,7 +6571,7 @@ static void dmr_id_enter(void)
+ 
+ static const ui_scr_def_t dmr_id_screen = {
+ 	.name = "dmr-id", .flags = SF_LIST | SF_FIELD, .prefix = TRN(SET_TITLE_MY_RADIO, "My Radio"),
+-#if CONFIG_DMR
++#if MY_NUMERIC_IDS
+ 	.hint = TRN(HINT_TYPE_OK_EDIT_SAVE_BACK, "0-9 type  OK edit/save  Back"),
+ #else
+ 	.hint = TRN(HINT_OK_EDIT_BACK, "OK edit  Back"),
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 1dd3f47..147f27c 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -613,7 +613,11 @@ bool ui_svc_traffic_key(uint8_t alg, uint16_t id, const uint8_t *key, uint8_t le
+ #endif
+ // The codeplug's name fields (Settings > My radio): the radio name (8 characters; APRS takes its first word as the
+ // callsign) and the two boot screen lines (16 each). Set is a storage job: false while another one is pending
+-enum { UI_NAME_RADIO, UI_NAME_BOOT1, UI_NAME_BOOT2, UI_NAME_DSTAR_SUFFIX, UI_NAME_COUNT };
++enum { UI_NAME_RADIO, UI_NAME_BOOT1, UI_NAME_BOOT2, UI_NAME_DSTAR_SUFFIX,
++	UI_NAME_YSF_CALL, UI_NAME_YSF_DOWN, UI_NAME_YSF_UP, UI_NAME_M17_CALL, UI_NAME_COUNT };
++// Radio-wide digital unit IDs in the codeplug. Setting zero restores the mode's fallback.
++uint32_t ui_svc_mode_id_get(uint8_t kind);
++bool ui_svc_mode_id_set(uint8_t kind, uint32_t id);
+ void ui_svc_name_get(uint8_t which, char out[17]);
+ bool ui_svc_name_set(uint8_t which, const char *text);
+ 
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 389b9b6..8a4d4e8 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -24,6 +24,7 @@
+ #include "storage/storage.h"
+ #include "codeplug/codeplug.h"
+ #include "codeplug/codeplug_kv.h"
++#include "codeplug/codeplug_records.h"
+ #if CONFIG_MONITOR_SCAN
+ #include "radio/auto_channels.h"
+ #endif
+@@ -1026,6 +1027,9 @@ static union {
+ static void save_channel_job(void *ctx);
+ static void write_channel_job(void *ctx);
+ static void name_job(void *ctx);
++#if CONFIG_NXDN || CONFIG_P25
++static void mode_id_job(void *ctx);
++#endif
+ #if CONFIG_DMR
+ static void dmr_id_job(void *ctx);
+ static void save_target_job(void *ctx);
+@@ -1041,6 +1045,9 @@ static void key_write_job(void *ctx);
+ #endif
+ static void (*const cp_jobs[])(void *ctx) = {
+ 	save_channel_job, write_channel_job, name_job,
++#if CONFIG_NXDN || CONFIG_P25
++	mode_id_job,
++#endif
+ #if CONFIG_DMR
+ 	dmr_id_job, save_target_job,
+ #endif
+@@ -1278,6 +1285,73 @@ static bool dmr_id_post(uint32_t id)
+ }
+ #endif
+ 
++#if CONFIG_NXDN || CONFIG_P25 || CONFIG_YSF || CONFIG_M17
++// Replace the fields we know while retaining any fields appended by newer codeplug writers.
++static bool mode_identity_write(uint8_t kind, const uint8_t *bytes, uint16_t len)
++{
++	const codeplug_kv_op_t op = { CODEPLUG_KEY_MODE_SET + kind, CODEPLUG_KV_HEAD | len, bytes };
++	return codeplug_kv_write(&op, 1);
++}
++#endif
++
++#if CONFIG_NXDN || CONFIG_P25
++static void mode_id_job(void *ctx)
++{
++	(void)ctx;
++	uint8_t bytes[4];
++	for (unsigned i = 0; i < sizeof bytes; i++)
++		bytes[i] = (uint8_t)(job.id >> (8u * i));
++	if (mode_identity_write(job.channel, bytes, job.channel == CODEPLUG_KIND_NXDN ? 2u : 4u))
++		radio_req_reload();
++	else
++		save_failed(TRN(STORE_ERR_CODEPLUG_WRITE, "Couldn't write the codeplug: not saved"));
++}
++
++static bool mode_id_post(uint8_t kind, uint32_t id)
++{
++	if (job_busy())
++		return false;
++	job.channel = kind;
++	job.id = id;
++	return cp_post(mode_id_job);
++}
++#endif
++
++// These reads belong to My Radio. Keeping them out of the general settings getter keeps flash reads off the
++// deeper UI paths that use that getter.
++uint32_t ui_svc_mode_id_get(uint8_t kind)
++{
++	switch (kind) {
++#if CONFIG_NXDN
++	case CODEPLUG_KIND_NXDN:
++		return nxdn_radio_unit_id();
++#endif
++#if CONFIG_P25
++	case CODEPLUG_KIND_P25:
++		return p25_radio_unit_id(codeplug_dmr_id());
++#endif
++	default:
++		return 0;
++	}
++}
++
++bool ui_svc_mode_id_set(uint8_t kind, uint32_t id)
++{
++	(void)id;
++	switch (kind) {
++#if CONFIG_NXDN
++	case CODEPLUG_KIND_NXDN:
++		return id <= NXDN_CP_UNIT_MAX && mode_id_post(kind, id);
++#endif
++#if CONFIG_P25
++	case CODEPLUG_KIND_P25:
++		return id <= P25_CP_UNIT_MAX && mode_id_post(kind, id);
++#endif
++	default:
++		return false;
++	}
++}
++
+ #if CONFIG_DMR_DATA_CORE
+ // The ARS server or the IP gateway (Settings > Connections > Data services), set as every keyed setting is
+ // (docs/spec/codeplug-settings.md 5): the key is written when the settings area can be, so a CPS read shows it, and
+@@ -2047,11 +2121,41 @@ void ui_svc_name_get(uint8_t which, char out[17])
+ #if CONFIG_DSTAR
+ 	else if (which == UI_NAME_DSTAR_SUFFIX)
+ 		dstar_suffix_read(out);
++#endif
++#if CONFIG_YSF
++	else if (which >= UI_NAME_YSF_CALL && which <= UI_NAME_YSF_UP) {
++		ysf_identity_t identity;
++		ysf_identity_load(&identity);
++		strcpy(out, which == UI_NAME_YSF_CALL ? identity.src :
++			    which == UI_NAME_YSF_DOWN ? identity.down : identity.up);
++	}
++#endif
++#if CONFIG_M17
++	else if (which == UI_NAME_M17_CALL)
++		m17_source_load(out);
+ #endif
+ 	else
+ 		out[0] = '\0';
+ }
+ 
++#if CONFIG_YSF
++static bool ysf_name_write(uint8_t which, const char *name)
++{
++	uint8_t bytes[YSF_CP_IDENTITY_LEN];
++	// Keep a CPS write from changing the neighboring callsigns between the read and write.
++	storage_lock();
++	int len = codeplug_mode_settings(CODEPLUG_KIND_YSF, bytes, sizeof bytes);
++	// A short legacy record only defines whole callsigns. Start its missing fields blank.
++	for (int i = 0; i < (int)sizeof bytes; i += YSF_CALLSIGN_LEN)
++		if (len < i + (int)YSF_CALLSIGN_LEN)
++			memset(bytes + i, ' ', YSF_CALLSIGN_LEN);
++	ysf_callsign_pack(name, bytes + (which - UI_NAME_YSF_CALL) * YSF_CALLSIGN_LEN);
++	bool ok = mode_identity_write(CODEPLUG_KIND_YSF, bytes, sizeof bytes);
++	storage_unlock();
++	return ok;
++}
++#endif
++
+ // The boot lines are one record: the line not changed is read again here, so a CPS write since stays
+ static void name_job(void *ctx)
+ {
+@@ -2067,6 +2171,16 @@ static void name_job(void *ctx)
+ 			n++;
+ 		ok = n ? codeplug_kv_set(CODEPLUG_KEY_DSTAR_SUFFIX, job.name, n) :
+ 			codeplug_kv_remove(CODEPLUG_KEY_DSTAR_SUFFIX);
++#endif
++#if CONFIG_YSF
++	} else if (job.channel >= UI_NAME_YSF_CALL && job.channel <= UI_NAME_YSF_UP) {
++		ok = ysf_name_write(job.channel, job.name);
++#endif
++#if CONFIG_M17
++	} else if (job.channel == UI_NAME_M17_CALL) {
++		uint8_t bytes[M17_CP_IDENTITY_LEN];
++		m17_callsign_pack(job.name, bytes);
++		ok = mode_identity_write(CODEPLUG_KIND_M17, bytes, sizeof bytes);
+ #endif
+ 	} else {
+ 		codeplug_boot_text(l1, l2);
+@@ -2075,6 +2189,10 @@ static void name_job(void *ctx)
+ 	}
+ 	if (!ok)
+ 		save_failed(TRN(STORE_ERR_CODEPLUG_WRITE, "Couldn't write the codeplug: not saved"));
++#if CONFIG_YSF || CONFIG_M17
++	else if (job.channel >= UI_NAME_YSF_CALL)
++		radio_req_reload();
++#endif
+ }
+ 
+ bool ui_svc_name_set(uint8_t which, const char *text)
+diff --git a/core/ui/ui_svc_stub.c b/core/ui/ui_svc_stub.c
+index 5c02171..4f413c1 100644
+--- a/core/ui/ui_svc_stub.c
++++ b/core/ui/ui_svc_stub.c
+@@ -31,6 +31,8 @@ WEAK bool ui_svc_dstar_message(char text[DSTAR_MESSAGE_CHARS + 1], bool save)
+ }
+ #endif
+ WEAK void ui_svc_boot_text(char line1[17], char line2[17]) { line1[0] = line2[0] = '\0'; }
++WEAK uint32_t ui_svc_mode_id_get(uint8_t kind) { (void)kind; return 0; }
++WEAK bool ui_svc_mode_id_set(uint8_t kind, uint32_t id) { (void)kind; (void)id; return false; }
+ WEAK void ui_svc_name_get(uint8_t which, char out[17]) { (void)which; out[0] = '\0'; }
+ WEAK bool ui_svc_name_set(uint8_t which, const char *text) { (void)which; (void)text; return false; }
+ WEAK uint32_t ui_svc_feat_data(void) { return 0; }
+diff --git a/docs/spec/channel-modes.md b/docs/spec/channel-modes.md
+index 10e4e79..d74d65a 100644
+--- a/docs/spec/channel-modes.md
++++ b/docs/spec/channel-modes.md
+@@ -234,7 +234,8 @@ key ID the call carries. A key belongs to a system so that one rule covers all s
+ 
+ Key 0x0A00 + kind: one record of the kind's own layout, grown by appending, for its radio-wide identity (unit ID,
+ call sign) and options. Absent = the kind's defaults. A per-system identity is in the system record (7), a
+-per-channel one in the parameter block; the narrowest one set counts.
++per-channel one in the parameter block; the narrowest one set counts. **Settings > My radio** edits the existing
++NXDN, P25, YSF and M17 records. ID 0 selects the mode's fallback. Saving preserves fields appended by later writers.
+ 
+ ### 5.6 Per zone (reserved)
+ 
+diff --git a/docs/spec/ui.md b/docs/spec/ui.md
+index 40ce0ce..c979f73 100644
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -175,7 +175,7 @@ without its label, for the cursor's steps. With 1024 channels a key took 0.34 s
+ | Roaming | `roaming` | Tools > Roaming: roaming on for this zone, roam now, lock to this site ([dmr-roaming.md](dmr-roaming.md) 6.2) |
+ | Freq Trim | `freq-trim` | Settings > Advanced > Freq trim (radio-features.md 6.1): the trim in ppm (-10.0..+10.0) in large type, a slider under it from -10 to +10 (filled from 0 to the value; the -10 / 0 / +10 scale where there's room), then what it moves a carrier by at 440 MHz and at 144 MHz, in Hz ("At 440 MHz" where it fits beside -4400 Hz, else "@ 440 MHz"), and "+ to increase frequency" ("+ to increase freq" where the full line doesn't fit) above the hint where there's room. Up / Right / Down / Left (or the knob, one step a detent) step 0.1 ppm, 0.5 ppm a repeat while held, and are saved at once. A board that applies the trim when it tunes retunes once the value has held still for 400 ms
+ (radio-features.md 6.1), so a counter or a hotspot shows each step without a reception dropped at every press. # flips the sign; on 0 it starts a negative entry (a radio without CONTEXT gets a minus by stepping below 0, and typed digits keep it). Digits type the size in tenths as a calculator does (4 5 = 4.5 ppm), keeping the sign; a digit past 10.0 is refused ("Up to 10.0 ppm"); BACK takes the last digit back and with none left drops the entry; OK sets it. OK with nothing typed leaves the page |
+-| My Radio | `dmr-id` | Settings > My radio > DMR ID, name, splash: the radio model above the rows DMR ID (`CONFIG_DMR`), Radio name, Boot 1 and Boot 2, from the codeplug. Each boot line holds up to 16 characters. Preview splash shows the saved boot screen. BACK returns to My Radio. On DMR ID, digits type an ID as the channel editor's Own ID (2.1): the first digit replaces the shown one, a digit that would take it past `CODEPLUG_DMR_ID_MAX` (16776415) is refused, BACK takes the last digit back and with none typed leaves the ID as it was, OK writes it into the codeplug (with nothing typed, leaves it; 0 is refused: "IDs start at 1"). OK on a name row opens Text entry (2.1, `CONFIG_CHANNEL_EDIT`; without it "Typing: not in this build"); OK there writes the radio name (`codeplug_set_radio_name`) or the boot line (`codeplug_set_boot_text`) as a storage job (`ui_svc_name_set`), "Saved" |
++| My Radio | `dmr-id` | Settings > My radio > DMR ID, name, splash: the radio model above the rows DMR ID (`CONFIG_DMR`), Radio name, Boot 1 and Boot 2, from the codeplug. Each boot line holds up to 16 characters. Preview splash shows the saved boot screen. BACK returns to My Radio. On DMR ID, digits type an ID as the channel editor's Own ID (2.1): the first digit replaces the shown one, a digit that would take it past `CODEPLUG_DMR_ID_MAX` (16776415) is refused, BACK takes the last digit back and with none typed leaves the ID as it was, OK writes it into the codeplug (with nothing typed, leaves it; 0 is refused: "IDs start at 1"). OK on a name row opens Text entry (2.1, `CONFIG_CHANNEL_EDIT`; without it "Typing: not in this build"); OK there writes the radio name (`codeplug_set_radio_name`) or the boot line (`codeplug_set_boot_text`) as a storage job (`ui_svc_name_set`), "Saved". Builds with NXDN and P25 add their radio-wide unit IDs after DMR ID. Entering 0 restores the mode fallback. The YSF callsign, downlink and uplink and the M17 source callsign use the same text editor as Radio name. These settings use the existing mode records ([channel-modes.md](channel-modes.md) 5.5). |
+ | Data Services | `data-services` | Settings > Connections > Data services (`CONFIG_DMR_ARS` or `CONFIG_DMR_IP_GATEWAY`): the rows ARS server and IP gateway, each a DMR ID or Off, and above them "Saved in the codeplug" and the ARS state (Off, Registering, Registered, Refused, No answer). Digits type an ID as My Radio's DMR ID; 0 is Off. OK sets it as a storage job, "Saved": the key goes into the codeplug's settings area when the area can be written, and the setting is saved as the radio's own ([codeplug-settings.md](codeplug-settings.md) 5.2). It isn't a codeplug write that asks about another firmware's codeplug. Only a key that is present and can't be updated refuses it: "Couldn't write the codeplug: not saved" |
+ | Language | `language` | Settings > Display > Language (the last row; its value is the language in use): every language the firmware has a catalog for, each in its own name ("English", "Español"), the one in use marked "In use". OK switches at once and goes back; a language this image was built without is dimmed and OK says "Not in this build" (2.5) |
+ | About | `about` | Settings > My radio > About, and Settings > Advanced > About: a text page (`ui_draw_text_page`) in the smallest font, word-wrapped and never shortened, Up / Down / the knob scroll a line. `SF_NO_STRIP`: no status strip while the radio is idle (the owner's request); RX or TX draws it again, so the TX / RX pill still shows (P2) |
+diff --git a/docs/user/17-settings.md b/docs/user/17-settings.md
+index cb2a787..adab394 100644
+--- a/docs/user/17-settings.md
++++ b/docs/user/17-settings.md
+@@ -207,8 +207,15 @@ assigned to SK1 or SK2, on a press or a hold, without changing the other slot. E
+ | Setting | What it does |
+ |---|---|
+ | DMR ID and name | The radio model, then your DMR ID, the radio name and the two boot screen lines, as stored in the codeplug. On **DMR ID**, type a new ID with the digit keys (up to 16776415; the IDs above it are reserved for the network) and press **OK**: the radio writes it into the codeplug and uses it at once, and the Codeplug Editor or qdmr shows it on the next read. **Back** takes back the last digit, and with none left leaves the ID unchanged. On **Radio name**, **Boot 1** or **Boot 2**, **OK** opens text entry ([Text entry](07-channels-zones-vfo.md#text-entry)); **OK** there saves it, up to 16 characters |
++| NXDN ID | Directly below **DMR ID**. Shows the radio-wide unit ID used for NXDN48 and NXDN96. Type 1–65519, then press **OK**. Enter 0 to use the DMR ID if it fits, or 1 otherwise. A channel with its own unit ID uses that ID |
++| P25 ID | Shows the radio-wide P25 unit ID. Type 1–16777214, then press **OK**. Enter 0 to use the DMR ID. A channel or system with its own unit ID takes priority |
++| YSF callsign, downlink, uplink | **OK** edits each of the three Fusion callsign fields, up to 10 characters each. Clear **YSF callsign** to use **Radio name** |
++| M17 callsign | **OK** edits the M17 source callsign, up to nine characters. Clear it to use **Radio name** |
++| D-STAR suffix | **OK** edits the four-character MYCALL suffix. Set the main callsign in **Radio name** |
+ | About | The firmware version, its date and the radio model: the same page as **Settings > Advanced > About** (below) |
+ 
++The digital identity rows appear for modes included in the build. IDs and callsigns are saved in the codeplug.
++
+ ### Advanced (last row)
+ 
+ | Item | What it does |
+diff --git a/docs/ux/screens/240x320i10x5/dmr_id.png b/docs/ux/screens/240x320i10x5/dmr_id.png
+index ef9acace32973c5a35ee52ccb09b7dc8f982bbea..c28fe567c92b3f4f3852b7f3ce6a695a0833d71d 100644
+GIT binary patch
+literal 5169
+zcmZWtXH=8jvZf<luu_x{qy!L=7C?HJpb+6GMFHu(2E-6TQ3OE&g_kBZU_g*Aij)M9
+z9!h8`9T7tkS~S!U%H=!fth>&+_s{Ivd*;XNXZAcZYbQc2OnEqkI2jlic+74ZS)Hu2
+z3=E9mQ%on?vsb?H3=C)X%#8H^@pyVYU%#6EnI{1TXqXV$y05a67@OAve(RdWk|o(b
+ztjTb0F*ywKM?CX}eq<3f8wK1nA5jk<YDp;6RoXg%toYHrOJDcbo!WwfNK3)2que5b
+zfbQ|O=Vl5qTI&Wr`sjDB=&wqm>)~)~`|tO!S{Lm;pB2yYI##s2ol|vB#57ynsWjlQ
+zc63Jg?VVqT%{c|Bsy2*_Y&x{mR(;3mxcYoaQ+|kpv7vKIG5l*GYnC=>SKFb{Jk@-B
+zq$+3nIBe-rn{sJ?Sa50G3n<&(g`%xed#t||eaF^ts)b7=zQTK)M5zd1b>-g{-qH<w
+zPh(ex#=pGGf{v;{sibyNTx#SPamJucN*i1#BBsX*H{N0(qYn0DHm8MvVCI7M>~l-z
+zy+~PLK25<MLgsBnca>?0LdGliKlz$;7GUz<YiMvlE)mw4+~rIm^xq^zXpnz6C|$3&
+zx4hKB{z?EJ?}LRh?w0sp{(3ao!ZAK(ILpU!PMHXHknRwwl?lM!iSWSl-Ab|)Ott3a
+z;mEnuX_ycfVPVFHYvjXhS80mkiuw764NRSERrq#9wD^#{SJ?1!P%M%U%S%XkN_-R7
+zg;Gm)d2^R7e&--ZQ4l(}>)FEz1TH*PFleIVU*>9MFOM^)FZVX}8h2gi>HX-z!6?ZN
+z4PlTp3Yq1COvfx0&#4)l5{rY5r$+Dp**#vNwd>}OQ=GO}71}H=xK!+4^+CIkJfPsv
+zg6Q2RR676wcetM-sQe^FLBSD1oa=vX0341mXt8D7nAT2adEfiR{yfP~Qy0+d4cCm0
+zMD1~J^+H`i&)Sw7%vOh|T7O+#m%sQj)Jfr$cVPYDf?m$q=K+B-=>Ct+<Eg9H9DZ7Z
+zTema`<!zbAOnaPzUr*05LlXTFLl1UUH%a#g3;w#lYlQS}*{dNHLw6qNc`rvG1~d`R
+zgc&7;o?4meb{Ev82tkVlL1Ez!UW!HjSX-|S7x^PI$^i7xgrAH7g>jQKb1A>H!bi`s
+zx@U2BxPb6-Oh?}@^um?9Y&xSeK8I?T;~t$KWp0i*PC0F05pkD?H$_e)QjXuit8YO!
+z`nn&8I;ZXY*VXkm9eXZSgQ?VTaq2-Kj|pm4(P|@OClk6Nle-&ZRnIysDh^-N-Uopc
+zj>w<nrma}11sHX@2S~1Hk{-9|b?b@koDF$MarK-!k=Um-jABX`{;KJ_8L%bwWbiO3
+z;xn52QsrCE1?_+OLwRYJh4^zA#JZ(ehiMu|SGBE?*O20Yz;AmPbl*4M(+go;p0K=|
+zo0a6rgY4_FO4+{*-__o40=I20X2CZv$E(Sfn`HmOG7(%5>pxtdIn~S`97$xg+ZK&B
+zRiA-coVDGOK@vLgs>Gh5+nkO~m=dU?OJ;D|A-SqCR;i)oj2+{Jg!*tbi};X@oq0CM
+znJKR?ve#+@=bAh|a{-!ct#Z)ex%nAAyGm;XwzVMwZ|^%kstj>s8U*wcBT$y*@9W6U
+zxv+$a;FarTd|R@c^xHO8FQ<sb6ba{tCk6fk_wI{BF=g~Em-bHR&SXo|BcyE|`#0<o
+zVD_b*6YyxScZs0rSa|=83u+knhoSf!`<dcV*63Pi1C?eLU^yI?mNT-7;%-62oi;dy
+zn&fYy;Hb3gLyli<^IC_*>B?Gjq3*OH#&t|Zof15Eje7S=cufWYUkK&{6k@0!<p%iV
+z&(Us{4eeGqe|xLaH8|w`_^tI;dXq7xMXc)8t&St8Is6DmEwQ+-<F8X0&*+{dlZe4*
+z;6oOWY3-(a0I}w(E`OGviMJR~@0%D^%j8Zmk(}FI-pVUDJlZ1B&&v%+D_<UtRcgAE
+zTHch~leqtRn{&a#omSkT!-R`WI=TUfULwr~xYOLG4|1UQq*@sX5`cn}UDQNb-d?~j
+zXu!AHUZj%o@o3K0-8||c8H$Z`r!|pU)K0=N;U#$RbmH$87VDlxGP{HQ;L|6eE&-`W
+z4Kzp95RfQY#gC%Dub($!75`yYZV7l<a^-KF#8j?jB8d;hqT)Vn%@rQ^cLbL+gEV5&
+zp8iX^N`toX_0h+@ZO7Ech3Vr$zG>Z==t1kv57f;roMd6(YX0PVwqBBRfL{x-8-{P)
+zT>N->S^1P={Fj|SgYS<jIkWIE)vRWFj8D*@zRX|WP=4}`4GJ$zDfUi9D&OuDek;Ja
+z@}Qge4bLeJZdY{tAwyTngdm%fg=i=Hgb*Nv7bYDBy9gq1)#U0OTl-E(D!;n@;5`fa
+z$7J&~?5ZTR+Hi`O8U3jL<$I6Gv~f8j99=aF_PxR$f?PB%6aZO1t)FvaMhECG#9D+d
+zl;#vj-uxiM<<NTX94`J716BaZOz?(&VjuI#$kk#*gKeFk`dqPZI<bxf-<oFwF2q_f
+z2cHJ!^;J4$w57LgLDCFNI9QR&lC-Iw_l=Dk=Q<4ymaq65Xq=7so)9-InETijgy=NX
+zE*wKdWo+DU(-lnOr0?>85KoEcK&#w}kB{s@2>v?JC9P}w!!>vJbLyDfF^vSzo^;fj
+z@kLAx<_~}B#j?Sg?l^8<502m<hQDe0e`POGKk@IBo#ZW0wk-}bZ`WJ%ygGdMR2Dns
+zT=oFP#P!oGE=%0BalEk*OU~zD0u2rG?FWCZieJ#huZ0Pm&+enRd2w>rJll9jIsT3D
+zTTtXiv(;e-hDCtpcR_OLzwJp_a7d?>&kt@xs?}%dn|mq>LHxL0_JAT<3REYVuyj0g
+zDGUW<@fcz-j$qW<xl_Q++*WR!iD4h~GjU7`FpJeogq#2>;4fj}$$vuoMMif)+fnhW
+zbKx~7Ix`faGR_scBCH_I$|NZiGqyWnXlT&<$}twf!@=V(n>5dfBX?|afCROU--)3f
+zHGut7Xa2gwfNqHJN>?eN;a@t(<~j*Qc^rs<wiRxy?=eaK3y*(-@^29uzFn%XvMoiE
+z+LRVhT>Z(?KasoBFcbwU@bz33DPOaXa><Tl6C1+|rgvS^kiDp=yRHI4^RGfbh5Dgr
+zQ2z(MFu|8WI)stPkW{JuIXw*qwAs`KAwras@H8($6(sz;3Z?>G`6}~vSH=9Eo3D)#
+zrnYrK4;)>^0<lc10}PRB&;ky3O>TfG?$v}X{7BWWpL|Yy`&NjCFWJ63YP@~LF!M&1
+z9-IkC=3qvDD#9}7ld#FJ5t)CTAGIab`O*#pF>}1%uaE@q6rGF*>#^DBS7NCXAYj_+
+z4RreAmpWf^t=igiIp<!i%nQ9HE<ot{)1ocj;-VbQ6xUdb*L}p}^p6}dR8A<QQ<NP|
+z{u~wyf2YESK207XLau@P=ZJb!!k1TQ!2IU>(1rcOe&|0Y+wgkjm|L5Fwr(P{N1T5j
+ze1z_ZyXf}7A8a`^-(!Wy2b!)L8XOEhRst}mO0s+~n4S%)Isy0b-|z81@JG#fi6dKV
+zo*!A}p6+T*dM}eBp$HJsAI7LTt%j^oi!y_B$G9|&*IANdmeK>8t&tU3@m8hPWHT=q
+zYme5@ZJI~%p1j+Sn^H-1vfKJ$&*v4pP7|FMN_ms#71CapP3~m+!{7D4mU91cYe_ZB
+zoO3Yo`?#7K*M#Qp{><k6u0)?!9$?X$IoavU!?QSv(cp`?>r0;+{a!?w6-o~4@fD%S
+z1ff5tb&k_KEZUl_c#86Bf&M4@GtixH0!ngj*`cQlV-%($Yu%hMN$4%lZ6A=g-cd)V
+zJmrrDmLdf(;Z6gX$HvDC(l&mEIhD<&;WxkC{~8ccY<U0s_e=K*GZuZb4ZQ_Yb$Z3B
+z^<<(~p(~)?-O&iXp2dxpMnTu?5*R-Sp<1aoHK1KgpGVVqOO6B!L%ggha(YvUawbBr
+z$pTT&TRhh#)}b@qZzX@NIkLgBi345T^U9K@@$|rxmt*MMBu``duYiTXc!iu=Gkc`u
+z{%}j6b+QO9H5n_-hBrk*3g=pWSxa?hMqO8e%WO@`G8e*PEo}exxKtJyd6*F>ejA~@
+zzi~LIejZtZpYVRMBmR%Oia{o%j1KkxE~x7F<hiwwp&@qqJNOTUQHM?J_olp?``~iN
+z5g6!oIF3H=Te8jplBDy4QpZoMh+M*Bt~U}7EZy2~hVucYhJrenfcZwthxs=@gJ1B!
+zv@mAG?Z$*8v{J5jgU!nOKltA}FTjMmU;wW=IU30s_F%!$|G5#P#-we~gDvJ8$yu=i
+zpfc2~JcT}L$t+5h5#{3AVjv*6Io4n8&fWjvqq4vA$69gUqP~07vDt1uyuSVGh`Rfp
+zPjH@6|9R6EnAyBqvx|+ziOlSyo2Z@Y;s38ohB`P%Q|NDAEG6VT9ygZMkSn>ng0^Vu
+zq^Q^o(6Q5Cak@d1`5pMm7G2M~PhAw}W;4<lOD$>^9H$3BbsXR9`tOur`VL@x?)5^6
+z!*X9e1>a|e_8R6Rn9v0cEhiVF!ejeQSCQ4N?UPnmFopgzQ^_v5%MDoJtJa)#9M~?6
+z#OrG`gUzkr$I+Ya=^Dfg;f(Lsc|#owb`OK@8#(eoZfCSgMDDRKmpsdqf_FBcw=%xN
+zK-=bU!fKB84ZF(ls@C|K*kSW}LH9eT0h0xnod)Bacq>!c9;5Z2*7xc=Wuft`KITo1
+z$!V5w9ROi$->W}00I`d!&sq)%1|9wY$R)e6)MxO83u0q0rQ#j%UM&FzC&iBh0i{dV
+z(i+`l@PqX8;!Yb7sVG~##Tv<)H@Q01pef6;JTT=?ty+yL17Tnji)=qKXjCFwB5%N0
+zAxla=(rZN|O^SafNi!j2mxK_;Wf771<bca%j+~gN@&K7l){K*Wx2Ao&M@CJaa5Cuy
+zs!pdmjs*sZo`#CE0RO=%VsRrG8J2zO2J)%ICok4=hZr8UVjhBF-@lam_UgmS<JdR-
+zr@|4QMYD_5bvAui2}S~M_-#v>tlqRiwDWB$79sOmiVkilD%H#38F9=ANfI`BmX&V4
+z<ui6gCdc3gQeK4_UEsL!ee5DGcH+=A5L_oytBs5t3aM<UZe4J?Gk&ICz#u2`7s|KJ
+z_3K4IDon1mZC}#irZ!UgZH3K4xkZ#zV55y%?l)q6PEB$(O23vJtr)wQKh=7^Cq#XJ
+zV{!Yrz@?%1BrH2cUT#F$0;@;<*gbg`HStYuP!w|dRx{=Im6``!{zePS1yXW%f61t_
+z;eKzO#?|V@S{=*x>@CVBz@YIhrqxbd$<GpUq09GV$yG@Kc~KuG`!16>@=H?-p4LD4
+z-t}=L04k*PrCrPO#;#0Q?3e>CaU1idGqs6Kd^SrQ4v&&A(qhI%%r~-2&Q7!l%;=ch
+z6S7alb_z+k^5=eM!YLO;`Vo)`(D)SB&!5oY{-&r0BAOG#H#G@5jgRGvj5Zex<6;EF
+zij4j{IqMTM9o6b)KjXqS(;uvLtE>-{7K&E5jUKxtAI)E5!c<k4avc;>wQ5`{CW7To
+zOE*ov@SYaUR!sN1lD6iNwk99&>FVgr%HX-Z?s*AK^=G%$ZyX{VXcM7P1J@pDc30_Q
+zGB_Gd6*Zk`SzAqu@lt=z%bOM0q`g(+LC+(au%37k0Hcut--ic|{StNyBHkbO_8Qdj
+zIs=swo((Xhk;*3Gd{0;Ekq={W8y+yI)Q66QF+2~@IQ&EB3<QHl{xlCo-LmqbR<(aL
+zwDU%F2}s+0J#q8UX-W$BSjo{2WI)F#vA8QZDhkh}>eEPW3KEy9Q?aYU*8_S~oY(4I
+zWDri-x3?CqvQ{#o52_5yOGFk-cfn_8<3p5pB_C+H_C9onz4SimNEd`bmLzQFyJ&8R
+zvX<Z@xKP&|D$ns_u}cg>Gm)7P41LpAYWo8W<lc|PC&wk|xToF4z`K8=B`&m(tc4VQ
+z`WI<=-t?+&_Xi<MH-D<T3m{KIJ>prUDmlM-bP;JYh7Y?v&xT9v*t}CX=Er(@LjcQy
+z4t(1!hKf9)!-}0K&w8!5mgBszy7Vm=rgbK_Dhw4(kPE<TpGEFQdE_Nx?<i_T3qLC=
+zdVxE5dsM9qPKs4-PU0{#c|E_DUjIbyZ|=M&!V$^we+u;fj{<*Bs;4lH3u2*)jFQdQ
+zfr$I@#HF7!n5XvkdRd?$#k3~F?o1eFeOfk75crZ=iL-B7nY9b~xp`HH?g(AsId`FH
+zHoo4WXQIe<bo4_E6$=$|4OIt(UjJgTJ~;>tuStD1aql7B1lMSdt#5hE@5KZ;R%trM
+zmqnaAx-7pxdqIz^Hj!bFW?5~iSQs?@LQgKUKIHh&JS4NU`|KVoWa>4B7d`Q?@9l1L
+zpuf-%BF&dZ5lQJ7jZMLJ@?`%$T4hspTfL_Yx(_1M1bBQfhKyaf;7!smKQ4?c7<mra
+z{x)|>MTn&0ad2okZE$h(I?x<QIi^i>qh7Jxu(H_biql5aq>-S7O0%YAr`$=2*J!}_
+zXec!b-rwqc2J%_s3`F#43OHFMn2j*|V_4-pN7rIwFC9P)99-(8mfgp>HF))vH9)Ib
+zYUe9>G=_UDzs6&BqlzhVdq59}M5hSmCt_{l_m?9q&q(+`+IVU02;TqpU|&C*7K}6R
+zpNtggwH#lncfvWWDKg<MO>hmKG*bSEoFnF>hIw~WpT^FUuRsPfV+*5dgNIN42hA=z
+AQvd(}
+
+literal 3630
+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
+C!Wq5*
+
+diff --git a/docs/ux/screens/240x320i10x5/dmr_id_entry.png b/docs/ux/screens/240x320i10x5/dmr_id_entry.png
+index 838d7bf3342d3fba8a7e8d0201c091c8c0a59fd6..55591241eed543de981e43f399d3d639f854177a 100644
+GIT binary patch
+literal 5173
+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
+
+literal 3635
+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
+Y;PQb$`Nc`Q*?-BgK{)_V%`e>iKlxqZApigX
+
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 7b49069..3944674 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -1146,6 +1146,7 @@ static bool sim_cp_insert;		// cpwrite: zone 0 starts with channel 40, its other
+ static uint16_t sim_cp_deleted;		// cpdel:N: channel N is in no zone
+ static uint8_t sim_zone_size[3];	// zonesize:Z,N: zone Z has its first N channels only (0: all)
+ uint32_t codeplug_serial(void) { return sim_cp_serial; }
++uint8_t codeplug_kv_serial(void) { return (uint8_t)sim_cp_serial; }
+ 
+ bool codeplug_zone(uint16_t index, zone_t *out)
+ {
+@@ -2198,15 +2199,35 @@ uint32_t ui_svc_features(void)
+ }
+ // My radio's names (ui_svc_name_*): placeholders, as the user's own would be; a save writes at once
+ static char sim_names[UI_NAME_COUNT][17];
++static uint32_t sim_nxdn_id, sim_p25_id;
++uint32_t ui_svc_mode_id_get(uint8_t kind)
++{
++	uint32_t dmr = (uint32_t)ui_svc_setting_get(UI_SET_DMR_ID);
++	if (kind == CODEPLUG_KIND_NXDN)
++		return sim_nxdn_id ? sim_nxdn_id : dmr >= 1 && dmr <= 65519 ? dmr : 1;
++	return sim_p25_id ? sim_p25_id : dmr;
++}
++bool ui_svc_mode_id_set(uint8_t kind, uint32_t id)
++{
++	if (kind == CODEPLUG_KIND_NXDN)
++		sim_nxdn_id = id;
++	else
++		sim_p25_id = id;
++	return true;
++}
+ static void sim_names_reset(void)
+ {
++	memset(sim_names + UI_NAME_YSF_CALL, 0, sizeof sim_names - UI_NAME_YSF_CALL * sizeof sim_names[0]);
+ 	strcpy(sim_names[UI_NAME_RADIO], "Q0TEST");
+ 	strcpy(sim_names[UI_NAME_BOOT1], "Q0TEST");
+ 	strcpy(sim_names[UI_NAME_BOOT2], "Jamie Thompson");
+ }
+ void ui_svc_name_get(uint8_t which, char out[17])
+ {
+-	strcpy(out, which < UI_NAME_COUNT ? sim_names[which] : "");
++	const char *name = which < UI_NAME_COUNT ? sim_names[which] : "";
++	if ((which == UI_NAME_YSF_CALL || which == UI_NAME_M17_CALL) && !name[0])
++		name = sim_names[UI_NAME_RADIO];
++	strcpy(out, name);
+ }
+ bool ui_svc_name_set(uint8_t which, const char *text)
+ {
+@@ -3152,6 +3173,7 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ 	n_edits = 0;
+ 	n_ct_edits = 0;
+ 	sim_names_reset();
++	sim_nxdn_id = sim_p25_id = 0;
+ 	sim_cp_serial = 0;
+ 	sim_cp_insert = false;
+ 	sim_cp_deleted = 0;
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 35b302f..2586e20 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -68,6 +68,25 @@ typedef struct {
+ #define TALK_BACK	"ok 7 3 down down down down down down down down down ok showhome quick 7 ctx 3 5 ok "	// on, and A 3 / B 5
+ #define BCAST_881	"bcast ok 4 up ok 0 8 8 1 ok"
+ 
++// Numeric identities appear before Radio name. The feature-gated rows affect the navigation count.
++#if CONFIG_NXDN
++#define MY_RADIO_NXDN_STEP " down"
++#else
++#define MY_RADIO_NXDN_STEP ""
++#endif
++#if CONFIG_P25
++#define MY_RADIO_P25_STEP " down"
++#else
++#define MY_RADIO_P25_STEP ""
++#endif
++#if CONFIG_DSTAR
++#define MY_RADIO_DSTAR_STEP " down"
++#else
++#define MY_RADIO_DSTAR_STEP ""
++#endif
++#define MY_RADIO_NAME "ok 7 0 ok" MY_RADIO_NXDN_STEP MY_RADIO_P25_STEP " down"
++#define MY_RADIO_AFTER_BOOT MY_RADIO_NAME " down down down" MY_RADIO_DSTAR_STEP
++
+ static const flow_t flows[] = {
+ 	{ "menu entry keeps an available first row", "", "ok", "screen=hub focus=Contacts", 1, false },
+ 	{ "easy controls use the same Quick actions", "", "ok 0", "screen=quick", 2, false },
+@@ -1084,17 +1103,43 @@ static const flow_t flows[] = {
+ 	{ "S ARS server: BACK with none typed leaves it", "ok 7 6 up ok 3 1 ok", "3 back back", "set86=31 screen=data-services",
+ 	  3, false },
+ 	{ "S ARS server: past the last ID is refused", "ok 7 6 up ok", "1 6 7 7 6 4 1 6", "toast=IDs_go_up", 8, false },
+-	// My radio's names (the codeplug's radio name and boot lines): OK types the row's text, OK saves it
+-	{ "S radio name opens text entry", "ok 7 0 ok", "down ok", "screen=text", 2, false },
+-	{ "S radio name typed and saved", "ok 7 0 ok down ok", "2 ok", "screen=dmr-id toast=Saved writes=1 shows=Q0TESTA", 2, true },
+-	{ "S boot line 2 typed and saved", "ok 7 0 ok down down down ok", "2 ok", "screen=dmr-id toast=Saved writes=1 shows=Jamie_ThompsonA", 2,
+-	  true },
+-	{ "S preview the edited boot text", "ok 7 0 ok down down down ok 2 ok", "down ok",
++#if CONFIG_NXDN
++	{ "S NXDN ID immediately follows DMR ID and shows its fallback", "ok 7 0 ok 7 6 5 4 3 ok", "down",
++	  "focus=NXDN_ID shows=1", 1, false },
++	{ "S NXDN ID saves separately and is shown on reopening", "ok 7 0 ok 3 1 ok down", "6 5 5 1 9 ok back ok down",
++	  "focus=NXDN_ID shows=65519 set76=31", 9, false },
++	{ "S NXDN ID refuses a reserved ID", "ok 7 0 ok down", "6 5 5 2 0",
++	  "focus=NXDN_ID toast=ID_out_of_range", 5, false },
++	{ "S NXDN ID zero restores the DMR fallback", "ok 7 0 ok 3 1 ok down 5 5 ok", "0 ok",
++	  "focus=NXDN_ID shows=31 set76=31", 2, false },
++#endif
++#if CONFIG_P25
++	{ "S P25 ID saves separately", "ok 7 0 ok 3 1 ok" MY_RADIO_NXDN_STEP " down", "1 6 7 7 7 2 1 4 ok",
++	  "focus=P25_ID shows=16777214 set76=31", 9, false },
++#endif
++#if CONFIG_YSF
++	{ "S YSF callsign uses Radio name and can be edited", MY_RADIO_AFTER_BOOT " down",
++	  "ok 2 ok", "focus=YSF_callsign toast=Saved writes=1 shows=Q0TESTA", 3, true },
++	{ "S YSF downlink has a separate editor", MY_RADIO_AFTER_BOOT " down down",
++	  "ok 2 ok", "focus=YSF_downlink toast=Saved writes=1", 3, true },
++	{ "S YSF uplink has a separate editor", MY_RADIO_AFTER_BOOT " down down down",
++	  "ok 2 ok", "focus=YSF_uplink toast=Saved writes=1", 3, true },
++#endif
++#if CONFIG_M17 && CONFIG_YSF
++	{ "S M17 callsign uses its own editor", MY_RADIO_AFTER_BOOT " down down down down",
++	  "ok 2 ok", "focus=M17_callsign toast=Saved writes=1 shows=Q0TESTA", 3, true },
++#endif
++	// My radio's names: OK types the row's text, OK saves it.
++	{ "S radio name opens text entry", MY_RADIO_NAME, "ok", "screen=text", 1, false },
++	{ "S radio name typed and saved", MY_RADIO_NAME " ok", "2 ok", "screen=dmr-id toast=Saved writes=1 shows=Q0TESTA", 2, true },
++	{ "S boot line 2 typed and saved", MY_RADIO_NAME " down down ok", "2 ok",
++	  "screen=dmr-id toast=Saved writes=1 shows=Jamie_ThompsonA", 2, true },
++	{ "S preview the edited boot text", MY_RADIO_NAME " down down ok 2 ok", "down ok",
+ 	  "screen=splash-preview shows=Q0TEST shows=Jamie_ThompsonA writes=1", 2, true },
+-	{ "S leave the boot preview", "ok 7 0 ok down down down down ok", "back", "screen=dmr-id", 1, false },
+-	{ "S the boot splash uses the saved text", "ok 7 0 ok down down down ok 2 ok", "reboot splash",
++	{ "S leave the boot preview", MY_RADIO_NAME " down down down ok", "back", "screen=dmr-id", 1, false },
++	{ "S the boot splash uses the saved text", MY_RADIO_NAME " down down ok 2 ok", "reboot splash",
+ 	  "shows=Q0TEST shows=Jamie_ThompsonA", 0, true },
+-	{ "S digits on a name row type no ID", "ok 7 0 ok down", "3 1",
++	{ "S digits on a name row type no ID", MY_RADIO_NAME, "3 1",
+ 	  "screen=dmr-id focus=Radio_name toast=No_item_with_that_number", 2, false },
+ 	// Vibrate (Settings > Sound, radio-features.md 4.1): ui_vibe_t 0 message, 1 call, 2 emergency
+ 	{ "S vibrate on a message", "", "msg:9991234,Hi", "vibes=1 vibe=0", 0, false },

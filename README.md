@@ -172,10 +172,15 @@ En CHIRP de escritorio, habilita el modo de desarrollador (Help → Developer Mo
 
 ## Seguimiento de satélites
 
-Elige el firmware **P25 + NXDN + YSF + Satellite** (`modes-p25-nxdn-ysf-satellite`). Incluye predicción de
-pasadas y ajuste Doppler en FM. Esta variante libera RAM omitiendo M17 y D-STAR. Instala los TLE con el
-[cliente de RadioFoundry](https://github.com/RadioFoundry/RadioFoundry/blob/e51c5e81cdfc8af8c03f47c6c974d6fe14153e40/docs/user/18-satellite.md)
-y abre **Herramientas → Satélite**. El cálculo usa la posición y la hora UTC del GPS o una posición fija y una
+En el DM-32UV, instala **Full** con `SATELLITE_TLE` o **P25 + NXDN + YSF + Satellite**.
+La segunda variante omite M17 y D-STAR. Las imágenes Full anteriores y P25 Phase 2 no incluyen
+el servicio TLE. Si aparece `command 0x26: status 4`, comprueba la versión en el
+[flasher](https://donttellmeimcute.github.io/dm32-web-cps-flasher/flash/).
+
+Enciende el radio normalmente, cierra el CPS y usa el
+[actualizador TLE](https://donttellmeimcute.github.io/dm32-web-cps-flasher/satellite/).
+El envío reemplaza todos los satélites y perfiles instalados. Al terminar, abre
+**Herramientas → Satélite**. El cálculo usa la posición y la hora UTC del GPS o una posición fija y una
 referencia de hora válida.
 
 ## Gráfica RSSI

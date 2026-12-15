@@ -48,7 +48,15 @@ class SignalToolsDefaultsTest(unittest.TestCase):
                 command = self.command("--variant", preset)
                 self.assertIn("CONFIG_MONITOR_SCAN=y", command)
                 self.assertIn("CONFIG_CW=y", command)
-                self.assertIn("CONFIG_SATELLITE_TLE=n", command)
+                self.assertIn("CONFIG_SATELLITE_TLE=" + ("y" if preset == "full" else "n"), command)
+
+    def test_full_tle_keeps_voice_modes_and_the_dedicated_preset(self):
+        full = self.command()
+        self.assertTrue({"CONFIG_SATELLITE_TLE=y", "CONFIG_M17=y", "CONFIG_DSTAR=y", "LTO=1"} <= full)
+        self.assertIn("CONFIG_SATELLITE_TLE=n", self.command("--p25-phase2"))
+        self.assertIn("CONFIG_SATELLITE_TLE=n", self.command("--without", "satellite"))
+        lean = self.command("--with", "satellite")
+        self.assertTrue({"CONFIG_SATELLITE_TLE=y", "CONFIG_M17=n", "CONFIG_DSTAR=n"} <= lean)
 
     def test_explicit_omission_is_independent(self):
         scan_only = self.command("--without", "cw")

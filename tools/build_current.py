@@ -28,7 +28,7 @@ SIGNAL_MODULES = {'monitor-scan': 'MONITOR_SCAN', 'cw': 'CW'}
 OPTIONAL_MODULES = {
 	'aprs': 'APRS', 'dstar': 'DSTAR', 'm17': 'M17', 'mdc1200': 'MDC1200',
 	'nxdn': 'NXDN', 'p25': 'P25', 'rssi-graph': 'RSSI_GRAPH', 'ysf': 'YSF',
-	**SIGNAL_MODULES,
+	**SIGNAL_MODULES, 'satellite': 'SATELLITE_TLE',
 }
 EXPERIMENTAL_MODULES = {'monitor-scan': 'MONITOR_SCAN', 'cw': 'CW', 'satellite': 'SATELLITE_TLE'}
 # UI catalogs that have a CONFIG_LANG_<CODE> switch. English is always built in and needs no switch.
@@ -656,6 +656,7 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-radio-observe.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-short-control.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-narrow-replay.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'my-radio-digital-identity.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Pack the final generated UI assets, without dropping languages or visual styles.
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)
@@ -698,6 +699,10 @@ def main():
 		options['DSTAR_TX_GMSK'] = 'y'
 	options.update({name: 'y' if key in args.with_modules or (key in SIGNAL_MODULES and key not in disabled)
 	                else 'n' for key, name in EXPERIMENTAL_MODULES.items()})
+	# The published Full image has a satellite store. Keep the dedicated
+	# --with satellite preset and custom/Phase 2 configurations independent.
+	if preset == 'full':
+		options['SATELLITE_TLE'] = 'y'
 	for feature in sorted(caller):
 		options[feature.upper().replace('-', '_')] = 'y'
 	if 'units' in extra:
