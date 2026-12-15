@@ -1,0 +1,2507 @@
+diff --git a/static/js/codeplug/rpticom.js b/static/js/codeplug/rpticom.js
+new file mode 100644
+index 0000000..4fb74fd
+--- /dev/null
++++ b/static/js/codeplug/rpticom.js
+@@ -0,0 +1,189 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Icom's repeater list (the CSV in the "Repeater List, GPS Data" download for an Icom D-STAR radio) as rows of the common
++// form rptlist.js reads (DM32-nxdn-p25 tools/repeaters/icom.py, rule for rule: columns found by name, the same rows
++// left out, the same fields). The file is the user's own download: the editor never fetches it.
++//
++//   Group No, Group Name, Name, Sub Name, Repeater Call Sign, Gateway Call Sign, Frequency, Dup, Offset, Mode, TONE,
++//   Repeater Tone, RPT1USE, Position, Latitude, Longitude, UTC Offset
++
++import { unzip } from "../flasher/zip.js?v=c16ffd9bbf";
++import { csvRows, pyStrip } from "./netdir.js";
++import { callClean, pyFloat, recFromRow, readCsv, COLUMNS } from "./rptlist.js";
++
++// A header's name compared without case, spaces or signs (icom.py norm)
++export const norm = (h) => [...String(h ?? "").toLowerCase()].filter((c) => /[\p{L}\p{N}]/u.test(c)).join("");
++
++const ALIASES = {
++	group_no: ["groupno", "group"],
++	group: ["groupname"],
++	name: ["name"],
++	sub: ["subname"],
++	call: ["repeatercallsign", "callsign", "rpt1", "repeatercall"],
++	gw: ["gatewaycallsign", "gwcallsign"],
++	freq: ["frequency", "freq"],
++	dup: ["dup", "duplex"],
++	offset: ["offset", "offsetfreq"],
++	mode: ["mode"],
++	tone_mode: ["tone"],
++	tone: ["repeatertone", "rtone"],
++	position: ["position"],
++	lat: ["latitude", "lat"],
++	lon: ["longitude", "lon", "long"],
++};
++
++// {our name: column number} of a header row; null when it isn't Icom's repeater list (no frequency, latitude and
++// longitude columns)
++export function columns(header) {
++	const have = new Map();
++	(header ?? []).forEach((h, i) => have.set(norm(h), i));	// a later column of the same name wins, as in a dict
++	const out = {};
++	for (const [key, names] of Object.entries(ALIASES)) {
++		const n = names.find((x) => have.has(x));
++		if (n !== undefined) out[key] = have.get(n);
++	}
++	return ["freq", "lat", "lon"].every((k) => k in out) ? out : null;
++}
++
++// A file's bytes as text (icom.py decode): UTF-8 (a byte order mark dropped), else Windows-1252, else Shift JIS, else
++// Latin-1. Windows-1252 as Python has it: five bytes it leaves undefined make it fail
++const CP1252_HOLES = new Set([0x81, 0x8D, 0x8F, 0x90, 0x9D]);
++export function decodeText(bytes) {
++	const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
++	try {
++		return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(b);
++	} catch {
++		// not UTF-8
++	}
++	if (!b.some((x) => CP1252_HOLES.has(x))) return new TextDecoder("windows-1252").decode(b);
++	try {
++		return new TextDecoder("shift_jis", { fatal: true }).decode(b);
++	} catch {
++		return String.fromCharCode(...b);
++	}
++}
++
++// Whether a CSV text is Icom's repeater list (its header has the columns)
++export const isIcom = (text) => columns(csvRows(text)[0]) !== null;
++
++// [{name, text}] of a file's CSV tables: a zip's CSV files, or the file itself
++export async function tablesOf(name, bytes) {
++	const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
++	if (b.length >= 4 && b[0] === 0x50 && b[1] === 0x4B && b[2] === 3 && b[3] === 4) {
++		const out = [];
++		for (const [n, data] of await unzip(b)) if (n.toLowerCase().endsWith(".csv")) out.push({ name: `${name}/${n}`, text: decodeText(data) });
++		return out;
++	}
++	return [{ name, text: decodeText(b) }];
++}
++
++// A frequency as the common CSV has it (rptlist.py mhz): MHz, up to 6 decimals, no trailing zeros
++export function mhz(v) {
++	if (Number.isNaN(v)) return "nan";
++	if (!Number.isFinite(v)) return v > 0 ? "inf" : "-inf";
++	return v.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
++}
++
++// The groups of a list (Group No, Group Name, how many rows), in the list's order
++export function groupsOf(text) {
++	const rows = csvRows(text);
++	const col = columns(rows[0]);
++	if (!col) return [];
++	const out = new Map();
++	for (const row of rows.slice(1)) {
++		if (!row.some((c) => pyStrip(c))) continue;
++		const get = (k) => (col[k] !== undefined && col[k] < row.length ? pyStrip(row[col[k]]) : "");
++		const g = get("group");
++		if (!out.has(g)) out.set(g, { no: get("group_no"), name: g, rows: 0 });
++		out.get(g).rows++;
++	}
++	return [...out.values()];
++}
++
++// Common rows ({column: text, line}) of one list's text (icom.py parse); null when the text is not Icom's list.
++// groups: keep the groups whose name holds one of these (case ignored); match: instead, a test of the group's name.
++// simplex: keep simplex rows. report (rptlist.js newReport) gains icom.py's counts under icom, and a log line a row
++// left out
++export function parseIcom(text, { groups = [], match = null, simplex = false, report = null, file = "" } = {}) {
++	const rows = csvRows(text);
++	if (!rows.length) return null;
++	const col = columns(rows[0]);
++	if (!col) return null;
++	const counts = report ? (report.icom ??= {}) : {};
++	const left = (row, why, code, params = {}) => {
++		counts[why] = (counts[why] ?? 0) + 1;
++		report?.log.push({ file, line: row.line, code, params });
++	};
++	const keep = match ?? (groups.length ? (g) => groups.some((x) => g.toLowerCase().includes(String(x).toLowerCase())) : null);
++	const out = [];
++	for (const row of rows.slice(1)) {
++		if (!row.some((c) => pyStrip(c))) continue;
++		const get = (k) => (col[k] !== undefined && col[k] < row.length ? pyStrip(row[col[k]]) : "");
++		const group = get("group");
++		if (keep && !keep(group)) continue;
++		const f = pyFloat(get("freq"));
++		if (f === null) {
++			left(row, "no frequency", "icom_no_frequency", { text: get("freq") });
++			continue;
++		}
++		const call = get("call");
++		const dup = get("dup").toUpperCase();
++		const off = pyFloat(get("offset") || "0") ?? 0;
++		let inp;
++		if (dup === "DUP-" || dup === "-") inp = f - off;
++		else if (dup === "DUP+" || dup === "+") inp = f + off;
++		else {
++			inp = f;
++			if (!simplex && !call) {
++				left(row, "simplex left out", "icom_simplex", { name: get("name") });
++				continue;
++			}
++		}
++		const pos = get("position").toLowerCase();
++		const lat = get("lat"), lon = get("lon");
++		if (pos === "none" || !lat || !lon) {
++			left(row, "no position", "icom_no_position", { call: call || get("name") });
++			continue;
++		}
++		const mode = get("mode").toUpperCase();
++		const modes = ["DV", "D-STAR", "DSTAR"].includes(mode) || (!mode && call) ? "dstar" : ["FM", "FM-N", "NFM"].includes(mode) ? "fm" : "other";
++		const tm = { TONE: "tone", TSQL: "tsql", DTCS: "dcs" }[get("tone_mode").toUpperCase()] ?? "";
++		let name = get("name");
++		let sub = get("sub");
++		// Sub Name is sometimes the frequency again; otherwise it says where (a state, a country)
++		if (pyFloat(sub) !== null) sub = "";
++		if (sub && !name.toLowerCase().includes(sub.toLowerCase())) name = name ? `${name}, ${sub}` : sub;
++		const r = Object.fromEntries(COLUMNS.map((k) => [k, ""]));
++		Object.assign(r, {
++			call: callClean(call),
++			name,
++			lat,
++			lon,
++			exact: pos === "exact" ? "1" : "0",
++			freq_mhz: mhz(f),
++			input_mhz: mhz(inp),
++			modes,
++			tone_mode: modes === "fm" ? tm : "",
++			tone: tm && modes === "fm" ? get("tone").toLowerCase().replaceAll("hz", "") : "",
++			source: "icom:" + get("group_no"),
++		});
++		Object.defineProperty(r, "line", { value: row.line });
++		out.push(r);
++	}
++	return out;
++}
++
++// The repeaters of one table ({name, text}): Icom's list when its header says so (the options: parseIcom's), else the
++// common CSV. {kind: "icom" | "common", recs}
++export function readTable({ name, text }, { groups = [], match = null, simplex = false } = {}, report) {
++	if (isIcom(text)) {
++		const rows = parseIcom(text, { groups, match, simplex, report, file: name });
++		const recs = [];
++		for (const row of rows) {
++			const r = recFromRow(row, report, { file: name, line: row.line });
++			if (r) recs.push(r);
++		}
++		return { kind: "icom", recs };
++	}
++	return { kind: "common", recs: readCsv(text, report, name) };
++}
+diff --git a/static/js/codeplug/rptlist.js b/static/js/codeplug/rptlist.js
+new file mode 100644
+index 0000000..7feb624
+--- /dev/null
++++ b/static/js/codeplug/rptlist.js
+@@ -0,0 +1,501 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The repeater list file (DM32-nxdn-p25 docs/spec/repeater-list.md): repeaters with their positions, frequencies and
++// modes, for the radio's nearby repeaters and call sign search, in the top 128 KB of the network directories' area. The
++// bytes must be the ones tools/repeaters/rptlist.py build makes for the same CSV files, filters and build time:
++// rec_from_row, merge, the filters and encode are followed rule for rule, so a CSV gives the same repeaters and the same
++// counts here as with the tool. The editor only reads files the user picks: it never fetches a list from anywhere.
++//
++// A repeater here: {call, name (bytes), lat, lon (packed), freq (125 Hz units), split (1.25 kHz units), modes, tone,
++// flags, code, file, line}: the fields of rptlist.py's Rec, and where the row came from, for the import log.
++
++import { crc32 } from "../flasher/bytes.js?v=c16ffd9bbf";
++import { csvRows, pyStrip, radioText, textOf } from "./netdir.js";
++
++export const RPT_SIZE = 0x20000;		// the file's area: the top 128 KB of the directories' (rpt_list.h RPT_LIST_SIZE)
++export const HEAD = 64;
++export const REC = 24;
++const VERSION = 1;
++const BANDS = 180;
++export const NAME_MAX = 24;
++const CALL_LEN = 8;
++export const REC_MAX = 0xFFFF;
++const NAMES_MAX = 0xFFFF;
++export const FREQ_UNIT = 125;			// Hz
++const SPLIT_UNIT = 1250;			// Hz
++const SPLIT_NONE = -0x8000;
++const LAT_SCALE = (1 << 23) / 90;
++const LON_SCALE = (1 << 23) / 180;
++const I24_MAX = (1 << 23) - 1;
++const ALPHABET = " -./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
++export const SOURCE_LEN = 16;
++
++export const MODES = ["fm", "dstar", "dmr", "p25", "nxdn", "ysf", "m17", "other"];
++export const MODE_BIT = Object.fromEntries(MODES.map((m, i) => [m, 1 << i]));
++export const MODE_NAMES = { fm: "FM", dstar: "D-STAR", dmr: "DMR", p25: "P25", nxdn: "NXDN", ysf: "YSF", m17: "M17", other: "other" };
++
++const F_EXACT = 0x01, F_OFF_AIR = 0x02, TONE_SHIFT = 2, F_DCS_INV = 0x10, F_CC = 0x20;
++const TONE_KINDS = ["", "tone", "tsql", "dcs"];
++const CTCSS = [67.0, 69.3, 71.9, 74.4, 77.0, 79.7, 82.5, 85.4, 88.5, 91.5, 94.8, 97.4, 100.0, 103.5, 107.2, 110.9, 114.8,
++	118.8, 123.0, 127.3, 131.8, 136.5, 141.3, 146.2, 150.0, 151.4, 156.7, 159.8, 162.2, 165.5, 167.9, 171.3, 173.8,
++	177.3, 179.9, 183.5, 186.2, 189.9, 192.8, 196.6, 199.5, 203.5, 206.5, 210.7, 218.1, 225.7, 229.1, 233.6, 241.8,
++	250.3, 254.1];
++const DCS = [23, 25, 26, 31, 32, 36, 43, 47, 51, 53, 54, 65, 71, 72, 73, 74, 114, 115, 116, 122, 125, 131, 132, 134, 143,
++	145, 152, 155, 156, 162, 165, 172, 174, 205, 212, 223, 225, 226, 243, 244, 245, 246, 251, 252, 255, 261, 263,
++	265, 266, 271, 274, 306, 311, 315, 325, 331, 332, 343, 346, 351, 356, 364, 365, 371, 411, 412, 413, 423, 431,
++	432, 445, 446, 452, 454, 455, 462, 464, 465, 466, 503, 506, 516, 523, 526, 532, 546, 565, 606, 612, 624, 627,
++	631, 632, 654, 662, 664, 703, 712, 723, 731, 732, 734, 743, 754];
++
++// The common CSV's columns (rptlist.py COLUMNS)
++export const COLUMNS = ["call", "name", "lat", "lon", "exact", "freq_mhz", "input_mhz", "modes", "tone_mode", "tone", "dmr_cc",
++	"p25_nac", "m17_can", "on_air", "source"];
++
++export class RptError extends Error {
++	constructor(code, params = {}) {
++		super(code);
++		this.name = "RptError";
++		this.code = code;
++		this.params = params;
++	}
++}
++
++// --- Python's numbers ---
++
++// round() of a float: halves to the even neighbour (x - floor(x) is exact for a double)
++export function pyRound(x) {
++	const f = Math.floor(x), d = x - f;
++	if (d > 0.5) return f + 1;
++	if (d < 0.5) return f;
++	return f % 2 === 0 ? f : f + 1;
++}
++
++// float() of a string: null where Python raises ValueError. Digits may be grouped with "_"; inf, infinity and nan in any case
++const FLOAT = /^[+-]?(?:(?:\d(?:_?\d)*)(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?$/;
++export function pyFloat(s) {
++	const v = pyStrip(String(s ?? ""));
++	const special = /^([+-]?)(inf|infinity|nan)$/i.exec(v);
++	if (special) return special[2].toLowerCase() === "nan" ? NaN : special[1] === "-" ? -Infinity : Infinity;
++	return FLOAT.test(v) ? Number(v.replaceAll("_", "")) : null;
++}
++const failed = (v) => v === null;
++
++// int() of a string in base 10 or 16 (an optional 0x after the sign): null where Python raises ValueError
++export function pyInt(s, base = 10) {
++	const v = pyStrip(String(s ?? ""));
++	const m = base === 16 ? /^([+-]?)(?:0[xX]_?)?([0-9a-fA-F](?:_?[0-9a-fA-F])*)$/.exec(v) : /^([+-]?)(\d(?:_?\d)*)$/.exec(v);
++	if (!m) return null;
++	const n = parseInt(m[2].replaceAll("_", ""), base);
++	return m[1] === "-" ? -n : n;
++}
++
++// --- Fields (rptlist.py call_pack, call_clean, lat_pack, band_of, tone_index) ---
++
++// A call sign as the 6 bytes' value (40^8 < 2^53: exact as a number): sorts as the call signs do
++export function callValue(call) {
++	const s = String(call ?? "").toUpperCase().slice(0, CALL_LEN).padEnd(CALL_LEN, " ");
++	let v = 0;
++	for (const ch of s) {
++		const i = ALPHABET.indexOf(ch);
++		v = v * 40 + (i > 0 ? i : 0);
++	}
++	return v;
++}
++
++export function callPack(call) {
++	let v = callValue(call);
++	const out = new Uint8Array(6);
++	for (let k = 5; k >= 0; k--) {
++		out[k] = v % 256;
++		v = Math.floor(v / 256);
++	}
++	return out;
++}
++
++export function callUnpack(b) {
++	let v = 0;
++	for (const x of b) v = v * 256 + x;
++	const out = [];
++	for (let k = 0; k < CALL_LEN; k++) {
++		out.push(ALPHABET[v % 40]);
++		v = Math.floor(v / 40);
++	}
++	return out.reverse().join("").replace(/ +$/, "");
++}
++
++// The call sign as the file keeps it: upper case, the alphabet only, at most 8; a D-STAR module after a space moved to
++// the 8th place ("Q1ABC B")
++export function callClean(call) {
++	const s = [...pyStrip(String(call ?? "").toUpperCase())].map((ch) => (ALPHABET.includes(ch) ? ch : " ")).join("");
++	const parts = s.split(" ").filter(Boolean);
++	if (parts.length === 2 && parts[1].length === 1 && parts[0].length < CALL_LEN) return parts[0].padEnd(CALL_LEN - 1, " ") + parts[1];
++	return s.slice(0, CALL_LEN).replace(/ +$/, "");
++}
++
++const clamp = (v) => Math.max(-I24_MAX, Math.min(I24_MAX, v));
++export const latPack = (lat) => clamp(pyRound(lat * LAT_SCALE));
++export const lonPack = (lon) => clamp(pyRound(lon * LON_SCALE));
++const bandOf = (latRaw) => Math.min(BANDS - 1, Math.max(0, Math.floor(latRaw / LAT_SCALE) + 90));
++
++// [tone byte, flag bits] of a tone: kind tone | tsql | dcs, value Hz or a DCS code ("023", "D023N", "023I"); [0, 0] when
++// none or not a standard one. A kind Python's tool doesn't know with a standard tone stops it; here it is no tone
++function toneIndex(kind, value) {
++	if (!kind || !value) return [0, 0];
++	if (kind === "dcs") {
++		let s = String(value).toUpperCase().replace(/^D+/, "");
++		const inv = s.endsWith("I") || s.endsWith("R");
++		s = s.replace(/[NIR]+$/, "");
++		if (!/^[0-9]+$/.test(s) || !DCS.includes(Number(s))) return [0, 0];
++		return [DCS.indexOf(Number(s)) + 1, (3 << TONE_SHIFT) | (inv ? F_DCS_INV : 0)];
++	}
++	const hz = pyFloat(String(value).toLowerCase().replaceAll("hz", ""));
++	if (failed(hz)) return [0, 0];
++	const i = CTCSS.findIndex((x) => Math.abs(x - hz) < 0.05);
++	if (i < 0 || !TONE_KINDS.includes(kind)) return [0, 0];
++	return [i + 1, TONE_KINDS.indexOf(kind) << TONE_SHIFT];
++}
++
++// --- Rows (rptlist.py rec_from_row, read_csv, merge) ---
++
++// A report: counts by rptlist.py's reasons (the same keys, the same numbers as the tool's report), and log, each row left
++// out, merged or changed as {file, line, code, params}
++export function newReport() {
++	return { counts: {}, log: [] };
++}
++
++const count = (report, why) => {
++	report.counts[why] = (report.counts[why] ?? 0) + 1;
++};
++const logLine = (report, where, code, params = {}) => report.log.push({ file: where.file, line: where.line, code, params });
++
++// A repeater from a CSV row ({column: text}), or null when it can't go in the file (counted and logged)
++export function recFromRow(row, report, where = { file: "", line: 0 }) {
++	const get = (k) => row[k] ?? null;	// a short row's missing columns are None, as csv.DictReader leaves them
++	const bad = (why, code, params = {}) => {
++		count(report, why);
++		logLine(report, where, code, params);
++		return null;
++	};
++	const r = { file: where.file, line: where.line };
++	r.call = callClean(get("call") ?? "");
++	if (!r.call && !pyStrip(get("name") || "")) return bad("no call sign or name", "no_call");
++	const lat = pyFloat(get("lat") || "nan"), lon = pyFloat(get("lon") || "nan");
++	if (failed(lat) || failed(lon) || !(lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) || (lat === 0 && lon === 0))
++		return bad("no position", "no_position", { lat: get("lat") ?? "", lon: get("lon") ?? "" });
++	r.lat = latPack(lat);
++	r.lon = lonPack(lon);
++	r.exact = ["1", "yes", "true", "exact"].includes(pyStrip(String(get("exact") ?? "None")).toLowerCase());
++	const mhz = pyFloat(get("freq_mhz") ?? "");
++	// (a frequency of inf, or a row too short to have one, stops the tool; here it is no frequency)
++	if (!Number.isFinite(mhz)) return bad("no frequency", "no_frequency", { text: get("freq_mhz") ?? "" });
++	const outHz = pyRound(mhz * 1e6);
++	r.freq = pyRound(outHz / FREQ_UNIT);
++	if (!(r.freq > 0 && r.freq <= 0xFFFFFF)) return bad("frequency out of range", "freq_range", { text: get("freq_mhz") });
++	if (r.freq * FREQ_UNIT !== outHz) {
++		count(report, "frequency rounded");
++		logLine(report, where, "freq_rounded", { text: get("freq_mhz"), mhz: (r.freq * FREQ_UNIT) / 1e6 });
++	}
++	r.split = 0;
++	const inp = get("input_mhz") || "";
++	if (pyStrip(inp)) {
++		const v = pyFloat(inp);
++		const d = Number.isFinite(v) ? pyRound(v * 1e6) - outHz : 0;
++		const s = pyRound(d / SPLIT_UNIT);
++		if (!(s >= -0x7FFF && s <= 0x7FFF)) {
++			r.split = SPLIT_NONE;
++			count(report, "input not stored (too far)");
++			logLine(report, where, "input_far", { text: inp });
++		} else {
++			r.split = s;
++			if (s * SPLIT_UNIT !== d) {
++				count(report, "input rounded");
++				logLine(report, where, "input_rounded", { text: inp });
++			}
++		}
++	}
++	r.modes = 0;
++	for (let m of (get("modes") || "").toLowerCase().replaceAll(",", "+").split("+")) {
++		m = pyStrip(m);
++		if (m) r.modes |= MODE_BIT[m] ?? MODE_BIT.other;
++	}
++	if (!r.modes) return bad("no mode", "no_mode", { text: get("modes") ?? "" });
++	[r.tone, r.flags] = toneIndex(pyStrip(get("tone_mode") || "").toLowerCase(), pyStrip(get("tone") || ""));
++	if (get("tone") && !r.tone) {
++		count(report, "tone not standard");
++		logLine(report, where, "tone", { kind: get("tone_mode") ?? "", text: get("tone") });
++	}
++	if (r.exact) r.flags |= F_EXACT;
++	if (["0", "no", "false", "off"].includes(pyStrip(String(get("on_air") ?? "None")).toLowerCase())) r.flags |= F_OFF_AIR;
++	let code = 0, ccKnown = false;
++	for (const [col, lo, hi, shift] of [["dmr_cc", 0, 15, 0], ["m17_can", 0, 15, 0], ["p25_nac", 0, 0xFFF, 4]]) {
++		const v = pyStrip(get(col) || "");
++		if (!v) continue;
++		const n = pyInt(v, col === "p25_nac" ? 16 : 10);
++		if (n === null) continue;
++		if (!(n >= lo && n <= hi) || (shift === 0 && ccKnown)) continue;
++		code |= n << shift;
++		ccKnown = ccKnown || shift === 0;
++	}
++	r.code = code;
++	if (ccKnown) r.flags |= F_CC;
++	const raw = get("name") || "";
++	r.name = radioText(raw, NAME_MAX);
++	const plain = pyStrip(raw).split(/\s+/).filter(Boolean).join(" ");
++	if (plain && textOf(r.name) !== plain) logLine(report, where, "name", { text: raw, stored: textOf(r.name), limit: NAME_MAX });
++	return r;
++}
++
++// The repeaters of a common CSV file's text (rptlist.py read_csv): lines starting with '#' skipped, the first line left
++// the header, a blank line no row. Each kept row is logged as kept only in the counts (report.read)
++export function readCsv(text, report = newReport(), file = "") {
++	// the file's lines as Python reads them with newline="" (any of \r\n, \r, \n ends one, kept), '#' lines dropped
++	const s = String(text).replace(/^﻿/, "");
++	const lines = s.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g) ?? [];
++	const keep = [], from = [];
++	lines.forEach((ln, i) => {
++		if (!ln.startsWith("#")) {
++			keep.push(ln);
++			from.push(i + 1);
++		}
++	});
++	// line numbers in csvRows count the kept text's lines: back to the file's
++	const lineOf = (n) => from[Math.min(n, from.length) - 1] ?? n;
++	const rows = csvRows(keep.join(""));
++	const out = [];
++	let names = null;
++	for (const row of rows) {
++		if (names === null) {
++			names = row;		// csv.DictReader's field names: the first row, even an empty one
++			continue;
++		}
++		if (!row.length) continue;
++		const d = {};
++		names.forEach((k, i) => {
++			if (i < row.length) d[k] = row[i];
++			else if (!(k in d)) d[k] = null;
++		});
++		const r = recFromRow(d, report, { file, line: lineOf(row.line) });
++		if (r) out.push(r);
++	}
++	if (names !== null && !COLUMNS.slice(0, 8).some((k) => names.includes(k))) logLine(report, { file, line: lineOf(1) }, "header", { first: names.slice(0, 4).join(",") });
++	return out;
++}
++
++// One list from several (rptlist.py merge): the first row of a call sign (or, with none, name) and output frequency
++// kept, the modes of the others joined to it and their missing fields taken. The repeaters given are not changed
++export function merge(lists, report = newReport()) {
++	const seen = new Map(), out = [];
++	for (const recs of lists) {
++		for (const r of recs) {
++			const k = (r.call ? `c${r.call}` : `n${textOf(r.name)}`) + `\0${r.freq}`;
++			if (!seen.has(k)) {
++				const own = { ...r };
++				seen.set(k, own);
++				out.push(own);
++				continue;
++			}
++			count(report, "duplicate merged");
++			const first = seen.get(k);
++			logLine(report, r, "merged", { call: r.call || textOf(r.name), first_file: first.file, first_line: first.line });
++			first.modes |= r.modes;
++			if (!first.name.length) first.name = r.name;
++			if (!(first.flags & F_EXACT) && r.flags & F_EXACT) {
++				first.lat = r.lat;
++				first.lon = r.lon;
++				first.flags |= F_EXACT;
++			}
++			if (!first.tone && r.tone) {
++				first.tone = r.tone;
++				first.flags |= r.flags & ((3 << TONE_SHIFT) | F_DCS_INV);
++			}
++			if (!first.code && !(first.flags & F_CC)) {
++				first.code = r.code;
++				first.flags |= r.flags & F_CC;
++			}
++			if (!first.split) first.split = r.split;
++		}
++	}
++	return out;
++}
++
++// --- The filters (rptlist.py main build: --modes, --bands, --near and --km) ---
++
++// A mode list ("dstar,dmr" or ["fm", "d-star"]) as bits; throws RptError for a mode the list doesn't have
++export function parseModes(text) {
++	let m = 0;
++	for (let part of Array.isArray(text) ? text : String(text ?? "").split(",")) {
++		part = pyStrip(String(part)).toLowerCase().replaceAll("-", "");
++		if (!part) continue;
++		if (!(part in MODE_BIT)) throw new RptError("rpt_mode", { mode: part });
++		m |= MODE_BIT[part];
++	}
++	return m;
++}
++
++// MHz ranges ("144-148,420-450"; one number is a range of one): [[lo, hi]]. Throws RptError for one that isn't
++export function parseBands(text) {
++	const out = [];
++	for (const part of String(text ?? "").split(",")) {
++		if (!pyStrip(part)) continue;
++		const at = part.indexOf("-");
++		const a = at < 0 ? part : part.slice(0, at), b = at < 0 ? "" : part.slice(at + 1);
++		const lo = pyFloat(a), hi = pyFloat(b || a);
++		if (failed(lo) || failed(hi)) throw new RptError("rpt_bands", { text: pyStrip(part) });
++		out.push([lo, hi]);
++	}
++	return out;
++}
++
++// "LAT,LON" as [lat, lon]; throws RptError for anything else
++export function parsePoint(text) {
++	const parts = String(text ?? "").split(",");
++	const p = parts.map(pyFloat);
++	if (p.length !== 2 || p.some(failed)) throw new RptError("rpt_point", { text: String(text ?? "") });
++	return p;
++}
++
++const rad = (x) => x * (Math.PI / 180);
++
++// [km, initial bearing in degrees] on a sphere (rptlist.py distance)
++export function distance(lat1, lon1, lat2, lon2) {
++	const p1 = rad(lat1), p2 = rad(lat2), dl = rad(lon2 - lon1);
++	const a = Math.sin((p2 - p1) / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
++	const d = 2 * 6371.0 * Math.asin(Math.min(1.0, Math.sqrt(a)));
++	const y = Math.sin(dl) * Math.cos(p2);
++	const x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
++	return [d, ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360];
++}
++
++// The repeaters the filters keep, as build keeps them: modes bits (0 all), bands [[lo, hi]] MHz ([] all), near [lat,
++// lon] with km (null all). A repeater kept for some of its modes keeps only those. New objects: recs are not changed
++export function applyFilters(recs, { modes = 0, bands = [], near = null, km = 300 } = {}) {
++	const kept = [];
++	for (const r0 of recs) {
++		const r = { ...r0 };
++		if (modes) {
++			r.modes &= modes;
++			if (!r.modes) continue;
++		}
++		if (bands.length && !bands.some(([lo, hi]) => lo <= (r.freq * FREQ_UNIT) / 1e6 && (r.freq * FREQ_UNIT) / 1e6 <= hi)) continue;
++		if (near && distance(near[0], near[1], r.lat / LAT_SCALE, r.lon / LON_SCALE)[0] > km) continue;
++		kept.push(r);
++	}
++	return kept;
++}
++
++// --- The file (rptlist.py encode) ---
++
++const le16 = (v) => [v & 0xFF, (v >> 8) & 0xFF];
++const le24 = (v) => [v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF];
++const le32 = (v) => [v & 0xFF, (v >>> 8) & 0xFF, (v >>> 16) & 0xFF, (v >>> 24) & 0xFF];
++const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
++
++// The file's bytes: records by latitude band, then longitude; a call sign index; each name stored once. built: seconds
++// since 1970. Throws RptError past 65,535 repeaters or names (the size is checked by fileFor, as net_write.py does)
++export function encode(recs, source = "", built = Math.floor(Date.now() / 1000)) {
++	if (recs.length > REC_MAX) throw new RptError("rpt_too_many", { n: recs.length, max: REC_MAX });
++	recs = [...recs].sort((a, b) => cmp(bandOf(a.lat), bandOf(b.lat)) || cmp(a.lon, b.lon) || cmp(a.lat, b.lat) || cmp(a.call, b.call) || cmp(a.freq, b.freq));
++	const names = new Map(), pool = [], nameOff = [];
++	for (const r of recs) {
++		const k = textOf(r.name);
++		if (!names.has(k)) {
++			names.set(k, nameOff.length);
++			nameOff.push(pool.length);
++			pool.push(r.name.length, ...r.name);
++		}
++	}
++	if (nameOff.length > NAMES_MAX) throw new RptError("rpt_too_many_names", { n: nameOff.length, max: NAMES_MAX });
++	const band = new Array(BANDS + 1).fill(0);
++	for (const r of recs) band[bandOf(r.lat) + 1]++;
++	for (let b = 0; b < BANDS; b++) band[b + 1] += band[b];
++	const data = [];
++	const align = () => {
++		while (data.length % 4) data.push(0);
++	};
++	for (const v of band) data.push(...le16(v));
++	align();
++	const offRecs = HEAD + data.length;
++	for (const r of recs) {
++		data.push(...le24(r.lat), ...le24(r.lon), ...le24(r.freq), ...le16(r.split), ...callPack(r.call), r.modes, r.tone,
++			...le16(r.code), r.flags, ...le16(names.get(textOf(r.name))));
++	}
++	align();
++	const offCalls = HEAD + data.length;
++	const values = recs.map((r) => callValue(r.call));
++	const calls = recs.map((_, i) => i).sort((a, b) => cmp(values[a], values[b]) || cmp(recs[a].freq, recs[b].freq));
++	for (const i of calls) data.push(...le16(i));
++	align();
++	const offNames = HEAD + data.length;
++	for (const o of nameOff) data.push(...le24(o));
++	align();
++	const offPool = HEAD + data.length;
++	for (const x of pool) data.push(x);
++	align();
++	const body = Uint8Array.from(data);
++	const size = HEAD + body.length;
++	const src = [...String(source)].map((c) => (c.codePointAt(0) < 0x80 ? c.charCodeAt(0) : 0x3F)).slice(0, SOURCE_LEN);
++	while (src.length < SOURCE_LEN) src.push(0);
++	const head = [0x52, 0x4C, 0x73, 0x74, VERSION, HEAD, 0, 0, ...le32(recs.length), ...le32(built >>> 0), ...le32(HEAD),
++		...le32(offRecs), ...le32(offCalls), ...le32(offNames), ...le32(offPool), ...le16(nameOff.length), 0, 0,
++		...le32(size), ...le32(crc32(body)), ...src];
++	const out = new Uint8Array(size);
++	out.set(head);
++	out.set(body, HEAD);
++	return out;
++}
++
++// --- Reading a file (rptlist.py ListFile, net_write.py rpt_check and show) ---
++
++const u16 = (d, p) => d[p] | (d[p + 1] << 8);
++const u32 = (d, p) => (d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24)) >>> 0;
++
++// What a file's header says, or null when data doesn't start one (no RLst): {count, built, names, size, source, ok}.
++// ok: the version and header size are this editor's and the size fits the area (its CRC is checkFile's)
++export function readHeader(data) {
++	if (!data || data.length < HEAD || data[0] !== 0x52 || data[1] !== 0x4C || data[2] !== 0x73 || data[3] !== 0x74) return null;
++	const size = u32(data, 40);
++	const source = textOf(data.subarray(48, 64)).split("\0")[0].replace(/[^\x20-\x7E]/g, "?");
++	return { count: u32(data, 8), built: u32(data, 12), names: u16(data, 36), size, source,
++		ok: data[4] === VERSION && data[5] === HEAD && size >= HEAD && size <= RPT_SIZE };
++}
++
++// data, when it is a whole file the radio reads: its header, its size and its CRC as rpt_list.c checks them; throws
++// RptError otherwise (net_write.py rpt_check)
++export function checkFile(data) {
++	const h = readHeader(data);
++	if (!h || data[4] !== VERSION || data[5] !== HEAD) throw new RptError("rpt_not_list");
++	if (h.size !== data.length || crc32(data.subarray(HEAD)) !== u32(data, 44)) throw new RptError("rpt_damaged");
++	if (h.size > RPT_SIZE) throw new RptError("rpt_too_big", { bytes: h.size, max: RPT_SIZE });
++	return data;
++}
++
++// A file's repeaters as plain values (rptlist.py ListFile.rec), for the tests and the preview
++export function decodeFile(data) {
++	checkFile(data);
++	const offRecs = u32(data, 20), offNames = u32(data, 28), offPool = u32(data, 32);
++	const i24 = (p) => (((data[p] | (data[p + 1] << 8) | (data[p + 2] << 16)) << 8) >> 8);
++	const out = [];
++	for (let i = 0, n = u32(data, 8); i < n; i++) {
++		const p = offRecs + REC * i;
++		const ni = u16(data, p + 22), o = offPool + (data[offNames + 3 * ni] | (data[offNames + 3 * ni + 1] << 8) | (data[offNames + 3 * ni + 2] << 16));
++		const split = (u16(data, p + 9) << 16) >> 16, flags = data[p + 21];
++		out.push({ call: callUnpack(data.subarray(p + 11, p + 17)), freq: i24(p + 6) & 0xFFFFFF, split, lat: i24(p), lon: i24(p + 3),
++			modes: data[p + 17], tone: data[p + 18], code: u16(data, p + 19), flags, name: textOf(data.subarray(o + 1, o + 1 + data[o])) });
++	}
++	return out;
++}
++
++// The file for the radio from merged repeaters, the filters and a label: {file, kept, left} (left: repeaters the
++// filters left out). Throws RptError when it doesn't fit the area or the counts
++export function fileFor(recs, filters = {}, source = "", built = Math.floor(Date.now() / 1000)) {
++	const kept = applyFilters(recs, filters);
++	const file = encode(kept, source, built);
++	if (file.length > RPT_SIZE) throw new RptError("rpt_too_big", { bytes: file.length, max: RPT_SIZE, n: kept.length });
++	return { file, kept: kept.length, left: recs.length - kept.length };
++}
++
++// The modes a file's repeaters have: {mode: count} (net_write.py and rptlist.py show)
++export function modeCounts(recs) {
++	const out = {};
++	for (const r of recs) for (const m of MODES) if (r.modes & MODE_BIT[m]) out[m] = (out[m] ?? 0) + 1;
++	return out;
++}
+diff --git a/static/js/codeplug/transport.js b/static/js/codeplug/transport.js
+index c0a82d2..4cf89c4 100644
+--- a/static/js/codeplug/transport.js
++++ b/static/js/codeplug/transport.js
+@@ -19,6 +19,7 @@ import { encodeBlock } from "../flasher/lz4.js?v=c16ffd9bbf";
+ import { FastLink, FastError, BLOCK, REASON } from "./fastlink.js?v=d7aaac3b33";
+ import { note } from "../diag.js?v=c16ffd9bbf";
+ import { dirBase, iddbRoomEnd, readDirHeader, decodeDirs, PAGE, DIR_FILE_MAX } from "./netdir.js";
++import { RPT_SIZE, readHeader as readRptHeader, checkFile as checkRptFile } from "./rptlist.js";
+ 
+ import { BOOT_COLOR_AREA } from "./bootimage.js?v=e2482525d8";
+ 
+@@ -572,8 +573,87 @@ export class CpsSerial {
+ 	}
+ 
+ 	// One page's bytes: blank or matching cache (the file as last read) without reading it again over the fast protocol
+-	async dirGet(i, { cache = null, sums = null } = {}) {
+-		const a = this.dirPage(i);
++	async dirGet(i, opts = {}) {
++		return this.pageGet(this.dirPage(i), i, opts);
++	}
++
++	// The radio's directory file: {file} with its pages in use (the header says how many), file null when it holds
++	// none (no header, or a damaged one), or null when this radio's room has no area for it
++	async readDirs({ cache = null, signal, progress = () => {} } = {}) {
++		if (this.dirBase === null) return null;
++		const head = await this.dirGet(0, { cache });
++		const h = readDirHeader(head);
++		if (!h || h.pages * PAGE > DIR_FILE_MAX) return { file: null };
++		const file = await this.pagesGet((i) => this.dirPage(i), head, h.pages, { cache, signal, progress });
++		return { file: decodeDirs(file) ? file : null };
++	}
++
++	// What leaving want on the radio takes: [[page, bytes]] of the pages that differ (want null: the header page
++	// erased, so no file). have: the file as last read from this radio, trusted over the CPS only while the radio's
++	// header page is still its header page. The fast protocol compares every page by its CRC
++	async planDirs(want, have = null) {
++		if (this.dirBase === null) throw new TransportError("dir_no_room");
++		return this.planPages((i) => this.dirPage(i), want, have, DIR_FILE_MAX, "dir_range");
++	}
++
++	// Write a planDirs() plan in the radio's safe order (dmr-networks.md 4): the header page erased first, the other
++	// pages, the header page last, so a write cut short leaves no file rather than a new header over old pages. Then
++	// each page is checked on the radio. Returns the pages written
++	async writeDirs(plan, opts = {}) {
++		return this.writePages((i) => this.dirPage(i), plan, "directories", opts);
++	}
++
++	// --- The repeater list (DM32-nxdn-p25 docs/spec/repeater-list.md, rptlist.js) ---
++	// The top 128 KB of the directories' area: its own pages, never below it, so never into the directory file
++
++	// Pages of the list's area, as image addresses: checked before any is read or written
++	rptPage(i) {
++		const base = this.dirBase;
++		if (base === null || !Number.isInteger(i) || i < 0 || (i + 1) * PAGE > RPT_SIZE) throw new TransportError("rpt_range", { page: i });
++		return base + DIR_FILE_MAX + i * PAGE;
++	}
++
++	// The radio's repeater list: {file} (its size in bytes), file null when it holds none (no RLst header: the radio
++	// has no list), {file: null, other: header} for one this editor can't take (another version, a size past the area,
++	// a CRC that doesn't match: the radio doesn't read it either), or null when this radio's room has no area for it
++	async readRpt({ cache = null, signal, progress = () => {} } = {}) {
++		if (this.dirBase === null) return null;
++		const at = (i) => this.rptPage(i);
++		const head = await this.pageGet(at(0), 0, { cache });
++		const h = readRptHeader(head);
++		if (!h) return { file: null };
++		if (!h.ok) return { file: null, other: h };
++		const all = await this.pagesGet(at, head, Math.ceil(h.size / PAGE), { cache, signal, progress });
++		const file = all.slice(0, h.size);
++		try {
++			checkRptFile(file);
++		} catch {
++			return { file: null, other: h };
++		}
++		return { file };
++	}
++
++	// planDirs() for the repeater list: want the file (any length up to 128 KB: its last page filled with 0xFF, as
++	// net_write.py repeaters does), null to erase it (its header page). have: the list as last read from this radio
++	async planRpt(want, have = null) {
++		if (this.dirBase === null) throw new TransportError("rpt_no_room");
++		const pad = (b) => {
++			if (!b) return b;
++			const out = new Uint8Array(Math.ceil(b.length / PAGE) * PAGE).fill(0xFF);
++			out.set(b);
++			return out;
++		};
++		return this.planPages((i) => this.rptPage(i), pad(want), pad(have), RPT_SIZE, "rpt_range");
++	}
++
++	// Write a planRpt() plan in the same safe order: a write cut short leaves no list rather than a damaged one
++	async writeRpt(plan, opts = {}) {
++		return this.writePages((i) => this.rptPage(i), plan, "repeater list", opts);
++	}
++
++	// --- Pages of an area apart from the codeplug (the directories, the repeater list): at(i) its i-th page's address ---
++
++	async pageGet(a, i, { cache = null, sums = null } = {}) {
+ 		if (this.fast) {
+ 			const s = sums?.get(a) ?? (await this.fastSums([a])).get(a);
+ 			if (s.blank) return new Uint8Array(PAGE).fill(0xFF);
+@@ -588,39 +668,30 @@ export class CpsSerial {
+ 		return r.data;
+ 	}
+ 
+-	// The radio's directory file: {file} with its pages in use (the header says how many), file null when it holds
+-	// none (no header, or a damaged one), or null when this radio's room has no area for it
+-	async readDirs({ cache = null, signal, progress = () => {} } = {}) {
+-		if (this.dirBase === null) return null;
+-		const head = await this.dirGet(0, { cache });
+-		const h = readDirHeader(head);
+-		if (!h || h.pages * PAGE > DIR_FILE_MAX) return { file: null };
+-		const file = new Uint8Array(h.pages * PAGE);
++	// n pages from the first (head, already read)
++	async pagesGet(at, head, n, { cache = null, signal, progress = () => {} } = {}) {
++		const file = new Uint8Array(n * PAGE);
+ 		file.set(head);
+-		const sums = this.fast && h.pages > 1 ? await this.fastSums(Array.from({ length: h.pages - 1 }, (_, k) => this.dirPage(k + 1))) : null;
+-		progress(1, h.pages);
+-		for (let i = 1; i < h.pages; i++) {
++		const sums = this.fast && n > 1 ? await this.fastSums(Array.from({ length: n - 1 }, (_, k) => at(k + 1))) : null;
++		progress(1, n);
++		for (let i = 1; i < n; i++) {
+ 			if (signal?.aborted) throw new TransportError("stopped");
+-			file.set(await this.dirGet(i, { cache, sums }), i * PAGE);
+-			progress(i + 1, h.pages);
++			file.set(await this.pageGet(at(i), i, { cache, sums }), i * PAGE);
++			progress(i + 1, n);
+ 		}
+-		return { file: decodeDirs(file) ? file : null };
++		return file;
+ 	}
+ 
+-	// What leaving want on the radio takes: [[page, bytes]] of the pages that differ (want null: the header page
+-	// erased, so no file). have: the file as last read from this radio, trusted over the CPS only while the radio's
+-	// header page is still its header page. The fast protocol compares every page by its CRC
+-	async planDirs(want, have = null) {
+-		if (this.dirBase === null) throw new TransportError("dir_no_room");
++	async planPages(at, want, have, max, range) {
+ 		const blank = new Uint8Array(PAGE).fill(0xFF);
+ 		const pages = want ? Array.from({ length: want.length / PAGE }, (_, i) => want.subarray(i * PAGE, (i + 1) * PAGE)) : [blank];
+-		if (pages.length * PAGE > DIR_FILE_MAX || want?.length % PAGE) throw new TransportError("dir_range", { page: pages.length });
++		if (pages.length * PAGE > max || want?.length % PAGE) throw new TransportError(range, { page: pages.length });
+ 		let differs;
+ 		if (this.fast) {
+-			const sums = await this.fastSums(pages.map((_, i) => this.dirPage(i)));
+-			differs = pages.map((p, i) => crc32(p) !== sums.get(this.dirPage(i)).crc);
++			const sums = await this.fastSums(pages.map((_, i) => at(i)));
++			differs = pages.map((p, i) => crc32(p) !== sums.get(at(i)).crc);
+ 		} else {
+-			const head = await this.dirGet(0);
++			const head = await this.pageGet(at(0), 0);
+ 			const same = (a, b) => a.length === b.length && a.every((x, k) => x === b[k]);
+ 			if (same(head, pages[0])) differs = pages.map(() => false);
+ 			else {
+@@ -637,16 +708,13 @@ export class CpsSerial {
+ 		return { plan, pages: plan.length, bytes: plan.reduce((n, [, b]) => n + size(b), 0) + (plan.length && !this.fast ? PAGE : 0) };
+ 	}
+ 
+-	// Write a planDirs() plan in the radio's safe order (dmr-networks.md 4): the header page erased first, the other
+-	// pages, the header page last, so a write cut short leaves no file rather than a new header over old pages. Then
+-	// each page is checked on the radio. Returns the pages written
+-	async writeDirs({ plan }, { signal, progress = () => {} } = {}) {
++	async writePages(at, { plan }, what, { signal, progress = () => {} } = {}) {
+ 		if (!plan.length) return 0;
+ 		const blank = new Uint8Array(PAGE).fill(0xFF);
+ 		const head = plan.find(([i]) => i === 0)?.[1] ?? null;
+ 		const order = [[0, blank], ...plan.filter(([i]) => i !== 0)];
+ 		if (head && head.some((x) => x !== 0xFF)) order.push([0, head]);
+-		const blocks = order.map(([i, b]) => [this.dirPage(i), b]);
++		const blocks = order.map(([i, b]) => [at(i), b]);
+ 		let done = 0;
+ 		const step = () => progress(++done, blocks.length);
+ 		if (this.fast) {
+@@ -667,7 +735,7 @@ export class CpsSerial {
+ 				await this.fl.commit();
+ 			} catch (e) {
+ 				await this.fl.abort();
+-				if (e instanceof FastError) throw new TransportError(e.status === "no answer" ? "write_no_answer" : "write_refused", { addr: 0, step: `directories ${e.what} (${e.message})` });
++				if (e instanceof FastError) throw new TransportError(e.status === "no answer" ? "write_no_answer" : "write_refused", { addr: 0, step: `${what} ${e.what} (${e.message})` });
+ 				throw e;
+ 			}
+ 		} else {
+diff --git a/static/js/editor/app.js b/static/js/editor/app.js
+index 991afa8..93ac52b 100644
+--- a/static/js/editor/app.js
++++ b/static/js/editor/app.js
+@@ -29,6 +29,7 @@ import { networkForm, blankNetwork, importDefinitions, importDmrGateway } from "
+ import { NET_MAX } from "../codeplug/networks.js";
+ import { directoriesPanel } from "./dirsview.js";
+ import { decodeDirs, dirsFile } from "../codeplug/netdir.js";
++import { rptSection } from "./rptview.js";
+ import { drawBootPreview, BOOT_PREVIEW_WIDTH, BOOT_PREVIEW_HEIGHT } from "./bootpreview.js?v=e2482525d8";
+ import { syncModes, withoutSecrets } from "../codeplug/channelmodes.js?v=dfce712279";
+ import { openFile, saveBytes, secretFreeBytes, settingsForWrite, isRestrictedSnapshot, writeBaseline, tftpBytes, datedName, FileError, imageFrom, saveDraft, loadDraft, clearDraft } from "./files.js?v=4cdafb8752";
+@@ -105,7 +106,9 @@ function draftSoon() {
+ 		try {
+ 			// the network directories with it (a codeplug file doesn't carry them): the file to write, null for none
+ 			const dirs = S.model.dirs ? { file: dirsFile(S.model.dirs) } : null;
+-			saveDraft({ bytes: secretFreeBytes(encode(S.model)), dirs, name: S.fileName, dirty: S.dirty, at: new Date().toISOString() });
++			// and the repeater list: the file to write, null for none
++			const rpt = S.model.rpt ? { file: S.model.rpt.file } : null;
++			saveDraft({ bytes: secretFreeBytes(encode(S.model)), dirs, rpt, name: S.fileName, dirty: S.dirty, at: new Date().toISOString() });
+ 		} catch {
+ 			// an invalid model can't be encoded yet; the next change saves it
+ 		}
+@@ -198,7 +201,7 @@ function renderToolbar(errors) {
+ function renderView(p) {
+ 	const tab = S.tab;
+ 	if (tab === "radio") return view.replaceChildren(radioTab());
+-	if (tab === "iddb") return view.replaceChildren(extensions.iddbTab(api()));
++	if (tab === "iddb") return view.replaceChildren(extensions.iddbTab(api()), rptSection(api()));
+ 	if (tab === "systems") return view.replaceChildren(systemsTab(api(), features()));
+ 	if (tab === "problems") return view.replaceChildren(problemsTab(p));
+ 	// a table: keep the grid (focus, sort, selection) when only its rows changed
+@@ -1138,7 +1141,7 @@ async function readRadio() {
+ 			const readDb = dbBytes > 0 && (seconds < IDDB_ASK || await askIddb(c, db, dbBytes, seconds));
+ 			const t0 = performance.now(), moved = c.transport.moved;
+ 			// the header just read serves as the cache for its own block on a first read
+-			let dirs = null;
++			let dirs = null, rpt = null;
+ 			const img = await withProgress(t("editor.reading", { radio: c.radio.name }), async (bar, signal) => {
+ 				const r = await c.transport.read({ iddb: readDb, signal, cache: c.image || head, progress: (n, total) => bar.set(n, total) });
+ 				// the network directories' file: only its pages in use, those unchanged since the last read not read again
+@@ -1149,6 +1152,13 @@ async function readRadio() {
+ 					if (signal?.aborted || c.transport.lost || !(e instanceof FastError || e?.code === "read_refused")) throw e;
+ 					diag.note("directories not read", { error: e.message });
+ 				}
++				// the repeater list, the same way: its pages in use, and unknown when the radio refuses the area
++				try {
++					rpt = await c.transport.readRpt({ cache: c.rptFile, signal, progress: (n, total) => bar.set(n, total, t("editor.rpt.reading")) });
++				} catch (e) {
++					if (signal?.aborted || c.transport.lost || !(e instanceof FastError || e?.code === "read_refused")) throw e;
++					diag.note("repeater list not read", { error: e.message });
++				}
+ 				return r;
+ 			});
+ 			// how fast this radio and cable read, for the next estimate (a read from the cache says nothing): by the bytes
+@@ -1167,6 +1177,10 @@ async function readRadio() {
+ 			// what the radio holds (null: this radio has no room for the file, so the editor doesn't know any)
+ 			c.dirFile = dirs?.file ?? null;
+ 			S.model.dirs = dirs ? dirsFrom(dirs.file) : null;
++			// the repeater list as the radio holds it; one this editor can't read is unknown, so a write leaves it
++			c.rptFile = rpt?.file ?? null;
++			c.rptRead = rpt;
++			S.model.rpt = rpt && !rpt.other ? { file: rpt.file } : null;
+ 			refresh();
+ 			c.dbKnown = !db || readDb;
+ 			S.iddbSkipped = db && !readDb ? { count: db.count, bytes: dbBytes, seconds } : null;
+@@ -1258,6 +1272,24 @@ async function planDirs(c, file, iddb) {
+ 	return { want, plan: await c.transport.planDirs(want, c.dirFile ?? null) };
+ }
+ 
++// What a write does to the radio's repeater list (repeater-list.md 1): null when nothing (the model doesn't know it,
++// or the radio has no room: said once), else {want, plan}. Not over a DMR ID database that runs into its area
++async function planRpt(c, file, iddb) {
++	const rpt = S.model.rpt;
++	if (!rpt) return null;
++	const base = c.transport.dirBase;
++	if (base === null) {
++		if (rpt.file) say(t("editor.rpt.no_room", { radio: c.radio.name }), "warn");
++		return null;
++	}
++	const top = iddb ? idDbEnd(file.bytes) : dbHeader(c.image.bytes) ? idDbEnd(c.image.bytes) : 0;
++	if (top > c.transport.rptPage(0)) {
++		say(t("editor.rpt.iddb_overlap"), "warn");
++		return null;
++	}
++	return { want: rpt.file, plan: await c.transport.planRpt(rpt.file, c.rptFile ?? null) };
++}
++
+ function writeRadio() {
+ 	return exclusive(planWrite);
+ }
+@@ -1305,19 +1337,22 @@ async function planWrite() {
+ 		const plans = { file: await c.transport.plan(file, c.image, { iddb }) };
+ 		stage = "plan directories";
+ 		const dirs = await planDirs(c, file, iddb);
++		stage = "plan repeater list";
++		const rpt = await planRpt(c, file, iddb);
+ 		plans.kept = differs ? await c.transport.plan(kept, c.image, { iddb }) : plans.file;
+ 		let keep = keepPref() && differs;
+ 		const choice = () => (keep ? { want: kept, ...plans.kept } : { want: file, ...plans.file });
+-		diag.note("write plan", { bytes: choice().bytes, sectors: choice().plan.length, iddb, keep, dirPages: dirs?.plan.pages ?? null });
++		diag.note("write plan", { bytes: choice().bytes, sectors: choice().plan.length, iddb, keep, dirPages: dirs?.plan.pages ?? null, rptPages: rpt?.plan.pages ?? null });
+ 		const prepared = c.prepared ? `${t("editor.storage.done", { radio: c.radio.name })} ` : "";
+ 		c.prepared = false;
+ 		// by the plan, not its bytes: a block written blank counts no bytes
+-		if (!choice().plan.length && !dirs?.plan.pages) return say(prepared + t("editor.write_nothing", { radio: c.radio.name }), "ok");
++		if (!choice().plan.length && !dirs?.plan.pages && !rpt?.plan.pages) return say(prepared + t("editor.write_nothing", { radio: c.radio.name }), "ok");
+ 		const summary = h("p", {});
+ 		const summarize = () => {
+-			const bytes = choice().bytes + (dirs?.plan.bytes || 0);
+-			const text = [t("editor.write_summary", { radio: c.radio.name, bytes: fmtNum(bytes), seconds: estimate(bytes, c.cable, (choice().blocks || 0) + (dirs?.plan.pages || 0)) })];
++			const bytes = choice().bytes + (dirs?.plan.bytes || 0) + (rpt?.plan.bytes || 0);
++			const text = [t("editor.write_summary", { radio: c.radio.name, bytes: fmtNum(bytes), seconds: estimate(bytes, c.cable, (choice().blocks || 0) + (dirs?.plan.pages || 0) + (rpt?.plan.pages || 0)) })];
+ 			if (dirs?.plan.pages) text.push(t("editor.dirs.write_summary", { n: dirs.plan.pages }));
++			if (rpt?.plan.pages) text.push(t(rpt.want ? "editor.rpt.write_summary" : "editor.rpt.erase_summary", { n: rpt.plan.pages }));
+ 			if (iddb) text.push(t(c.transport.fast ? "editor.write_iddb_fast" : "editor.write_iddb", { n: dbHeader(file.bytes)?.count ?? 0 }));
+ 			if (older) text.push(t("editor.write_iddb_older"));
+ 			if (older?.dropped) text.push(t("editor.write_iddb_cut", { dropped: fmtNum(older.dropped) }));
+@@ -1338,7 +1373,7 @@ async function planWrite() {
+ 		}
+ 		dialog(t("editor.write"), body, t("editor.write"), (close) => {
+ 			close();
+-			writeChosen(c, choice(), iddb, prepared, editBase, dirs);
++			writeChosen(c, choice(), iddb, prepared, editBase, dirs, rpt);
+ 		});
+ 	} catch (e) {
+ 		await fail(stage, e);
+@@ -1369,7 +1404,7 @@ function keepPref(v) {
+ 	return !!v;
+ }
+ 
+-function writeChosen(c, { want }, iddb, prepared, editBase, dirs = null) {
++function writeChosen(c, { want }, iddb, prepared, editBase, dirs = null, rpt = null) {
+ 	return exclusive(async () => {
+ 		let step = "write codeplug";
+ 		try {
+@@ -1383,6 +1418,10 @@ function writeChosen(c, { want }, iddb, prepared, editBase, dirs = null) {
+ 					step = "write directories";
+ 					await c.transport.writeDirs(dirs.plan, { signal, progress: (n, total) => bar.set(n, total, t("editor.dirs.writing")) });
+ 				}
++				if (rpt?.plan.pages) {
++					step = "write repeater list";
++					await c.transport.writeRpt(rpt.plan, { signal, progress: (n, total) => bar.set(n, total, t("editor.rpt.writing")) });
++				}
+ 				step = "finish write";
+ 				await c.transport.finish();
+ 				return r;
+@@ -1395,13 +1434,17 @@ function writeChosen(c, { want }, iddb, prepared, editBase, dirs = null) {
+ 				// the file now on the radio: the next write compares it as read, and sends nothing for it
+ 				if (S.model.dirs) S.model.dirs = { ...S.model.dirs, raw: dirs.want };
+ 			}
++			if (rpt) {
++				c.rptFile = rpt.want;
++				c.rptRead = { file: rpt.want };
++			}
+ 			S.iddbChanged = false;
+ 			S.model.base = editBase ?? want;
+ 			S.areaSource = c;
+ 			S.model.iddb = dbHeader(want.bytes);	// format N when it went to a radio that reads only that
+ 			S.dirty = false;
+ 			refresh();
+-			say(prepared + t("editor.write_done", { radio: c.radio.name, bytes: fmtNum(res.bytes + (dirs?.plan.pages ? dirs.plan.bytes : 0)) }), "ok", { offerSupport: true });
++			say(prepared + t("editor.write_done", { radio: c.radio.name, bytes: fmtNum(res.bytes + (dirs?.plan.pages ? dirs.plan.bytes : 0) + (rpt?.plan.pages ? rpt.plan.bytes : 0)) }), "ok", { offerSupport: true });
+ 		} catch (e) {
+ 			await fail(step, e);
+ 		}
+@@ -1492,6 +1535,9 @@ function api() {
+ 		},
+ 		// the radio's ID database when a read skipped it ({count, bytes, seconds}), and reading it now
+ 		get iddbSkipped() { return S.iddbSkipped; },
++		// what the connected radio's repeater list was at the last read or write ({file} or {file: null, other}); undefined
++		// when not known
++		get rptRadio() { return S.conn?.rptRead ?? undefined; },
+ 		readSkippedIddb,
+ 		encode: () => encode(S.model),
+ 		decode, numberAll,
+@@ -1534,6 +1580,7 @@ async function start() {
+ 	if (draft?.bytes) {
+ 		load(decode(imageFrom(draft.bytes)), draft.name || "codeplug");
+ 		if (draft.dirs) S.model.dirs = dirsFrom(draft.dirs.file);
++		if (draft.rpt) S.model.rpt = { file: draft.rpt.file };
+ 		S.dirty = !!draft.dirty;
+ 		refresh();
+ 		say(t("editor.draft_restored", { time: fmtDate(new Date(draft.at), { dateStyle: "medium", timeStyle: "short" }) }), "info");
+diff --git a/static/js/editor/rptview.js b/static/js/editor/rptview.js
+new file mode 100644
+index 0000000..5041874
+--- /dev/null
++++ b/static/js/editor/rptview.js
+@@ -0,0 +1,241 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The codeplug editor's repeater list (DM32-nxdn-p25 docs/spec/repeater-list.md): on the ID databases tab, the list the
++// radio's nearby repeaters and call sign search read, made from CSV files the user picks (Icom's repeater list, or the
++// common form), as tools/repeaters/rptlist.py build and icom.py make it (rptlist.js, rpticom.js). The file lives in the
++// model's rpt and goes to the radio with Write to Radio, into its own 128 KB; a codeplug file doesn't carry it. Nothing
++// is fetched: lists come only from the user's own files.
++
++import { num as fmtNum, date as fmtDate } from "../flasher/dom.js?v=c16ffd9bbf";
++import { MODES, MODE_NAMES, RPT_SIZE, SOURCE_LEN, RptError, newReport, merge, fileFor, readHeader, decodeFile, modeCounts,
++	parseModes, parseBands, parsePoint } from "../codeplug/rptlist.js";
++import { tablesOf, isIcom, groupsOf, readTable } from "../codeplug/rpticom.js";
++import { csvRows } from "../codeplug/netdir.js";
++
++const LOG_SHOWN = 2000;
++const kb = (n) => fmtNum(Math.ceil(n / 1024));
++
++// pick one or more files: then([{name, bytes}])
++function pickFiles(accept, then) {
++	const input = document.createElement("input");
++	input.type = "file";
++	input.accept = accept;
++	input.multiple = true;
++	input.addEventListener("change", async () => {
++		const files = [...(input.files ?? [])];
++		if (files.length) then(await Promise.all(files.map(async (f) => ({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) }))));
++	});
++	input.click();
++}
++
++// A file's summary line: "1,234 repeaters (FM 900, DMR 300, …), 52 KB of 128 KB, label, made 1 Dec 2026"
++export function fileLine(t, file) {
++	const head = readHeader(file);
++	if (!head) return "";
++	let modes = "";
++	try {
++		const c = modeCounts(decodeFile(file));
++		modes = MODES.filter((m) => c[m]).map((m) => `${m === "other" ? t("editor.rpt.mode_other") : MODE_NAMES[m]} ${fmtNum(c[m])}`).join(", ");
++	} catch {
++		// a damaged file: its header's numbers only
++	}
++	return t("editor.rpt.file_line", { n: fmtNum(head.count), modes: modes ? ` (${modes})` : "", used: kb(head.size), max: kb(RPT_SIZE),
++		source: head.source || "–", date: fmtDate(new Date(head.built * 1000), { dateStyle: "medium" }) });
++}
++
++const sameBytes = (a, b) => !!a && !!b && a.length === b.length && a.every((x, i) => x === b[i]);
++
++// One log entry in words
++export function logText(t, { code, params: p }) {
++	return t(`editor.rpt.log.${code}`, p);
++}
++
++function logView(api, report) {
++	const { t, h, button } = api;
++	if (!report.log.length) return null;
++	const lines = report.log.map((e) => t("editor.rpt.log.at", { file: e.file, line: e.line, text: logText(t, e) }));
++	const copy = button(t("editor.dirs.log.copy"), async () => {
++		try {
++			await navigator.clipboard.writeText(lines.join("\n") + "\n");
++			copy.textContent = t("editor.dirs.log.copied");
++		} catch {
++			copy.textContent = t("editor.dirs.log.copy_failed");
++		}
++	}, { quiet: true });
++	const more = lines.length - LOG_SHOWN;
++	return h("details", { class: "ed-log" },
++		h("summary", {}, t("editor.dirs.log.title", { n: fmtNum(lines.length) })),
++		h("ol", { class: "ed-log-lines small" }, ...lines.slice(0, LOG_SHOWN).map((r) => h("li", {}, r))),
++		more > 0 ? h("p", { class: "small muted" }, t("editor.rpt.log_more", { n: fmtNum(more) })) : null,
++		copy);
++}
++
++// The counts of a report as warnings: the tool's reasons and Icom's, each with its number
++function warnings(t, report) {
++	const one = (prefix, counts) => Object.entries(counts ?? {}).sort(([a], [b]) => (a < b ? -1 : 1))
++		.map(([why, n]) => t(`editor.rpt.${prefix}.${why.replace(/[^a-z]+/g, "_").replace(/_$/, "")}`, { n: fmtNum(n) }));
++	return [...one("icom_count", report.icom), ...one("count", report.counts)];
++}
++
++const errText = (t, e) => t(`editor.rpt.err.${e.code}`, { ...e.params, bytes: e.params.bytes && kb(e.params.bytes),
++	n: e.params.n && fmtNum(e.params.n), max: e.code === "rpt_too_big" ? kb(e.params.max) : e.params.max && fmtNum(e.params.max) });
++
++// --- The import dialog ---
++
++// The files picked: their tables, Icom's and the common form's; a zip's other CSV files left out
++async function tablesFrom(files) {
++	const out = [], skipped = [];
++	for (const f of files) {
++		let tables;
++		try {
++			tables = await tablesOf(f.name, f.bytes);
++		} catch {
++			skipped.push(f.name);
++			continue;
++		}
++		const zip = tables.length !== 1 || tables[0].name !== f.name;
++		for (const tb of tables) {
++			const icom = isIcom(tb.text);
++			// in a zip, only the repeater list: Icom's, or one with the common form's header
++			if (zip && !icom && !(csvRows(tb.text.replace(/^(#[^\n]*\n)+/, ""))[0] ?? []).includes("freq_mhz")) continue;
++			out.push({ ...tb, icom });
++		}
++		if (zip && !tables.some((tb) => out.some((x) => x.name === tb.name))) skipped.push(f.name);
++	}
++	return { tables: out, skipped };
++}
++
++export function importDialog(api) {
++	const { t, h, dialog, say, change, model: m } = api;
++	pickFiles(".csv,.zip,.txt", async (files) => {
++		const { tables, skipped } = await tablesFrom(files);
++		if (!tables.length) return say(t("editor.rpt.no_tables", { files: files.map((f) => f.name).join(", ") }), "bad");
++		// the groups of Icom's lists, by name: none ticked keeps every group
++		const groups = new Map();
++		for (const tb of tables.filter((x) => x.icom)) for (const g of groupsOf(tb.text)) groups.set(g.name, (groups.get(g.name) ?? 0) + g.rows);
++		const o = { groups: new Set(), simplex: false, near: "", km: "300", modes: new Set(), bands: "", source: "" };
++		let result = null;
++		const live = h("div", { "aria-live": "polite" });
++		const compute = () => {
++			const report = newReport();
++			const opts = { match: o.groups.size ? (g) => o.groups.has(g) : null, simplex: o.simplex };
++			const merged = merge(tables.map((tb) => readTable(tb, opts, report).recs), report);
++			const errors = [];
++			const filters = {};
++			const field = (fn) => {
++				try {
++					return fn();
++				} catch (e) {
++					if (!(e instanceof RptError)) throw e;
++					errors.push(errText(t, e));
++					return undefined;
++				}
++			};
++			filters.modes = field(() => parseModes([...o.modes]));
++			filters.bands = field(() => parseBands(o.bands));
++			filters.near = o.near.trim() ? field(() => parsePoint(o.near)) : null;
++			filters.km = Number(o.km);
++			if (filters.near && !(filters.km > 0)) errors.push(t("editor.rpt.err.rpt_km"));
++			result = null;
++			let problem = null;
++			if (!errors.length) {
++				try {
++					result = fileFor(merged, filters, o.source);
++				} catch (e) {
++					if (!(e instanceof RptError)) throw e;
++					problem = errText(t, e);
++				}
++			}
++			const counts = h("p", {}, t("editor.rpt.read_summary", { n: fmtNum(merged.length), files: fmtNum(tables.length) }),
++				result ? ` ${t("editor.rpt.kept_summary", { kept: fmtNum(result.kept), left: fmtNum(result.left), used: kb(result.file.length), max: kb(RPT_SIZE) })}` : "");
++			live.replaceChildren(...[counts,
++				...errors.map((e) => h("p", { class: "notice bad small" }, e)),
++				problem ? h("p", { class: "notice bad small" }, problem) : null,
++				result && !result.kept ? h("p", { class: "notice warn small" }, t("editor.rpt.none_kept")) : null,
++				...warnings(t, report).map((w) => h("p", { class: "notice warn small" }, w)),
++				logView(api, report)].filter(Boolean));
++		};
++		let timer = null;
++		const soon = () => {
++			clearTimeout(timer);
++			timer = setTimeout(compute, 150);
++		};
++		const field = (label, input, help) => h("label", { class: "rid-field" }, h("span", {}, label), input, help ? h("span", { class: "small muted" }, help) : null);
++		const text = (k, attrs = {}) => h("input", { type: "text", value: o[k], ...attrs, oninput: (e) => {
++			o[k] = e.target.value;
++			soon();
++		} });
++		const box = (label, on, set) => h("label", { class: "small" }, h("input", { type: "checkbox", ...(on ? { checked: true } : {}), onchange: (e) => {
++			set(e.target.checked);
++			soon();
++		} }), ` ${label}`);
++		const setOf = (s, v) => (on) => (on ? s.add(v) : s.delete(v));
++		const icomPart = groups.size ? [
++			h("h3", {}, t("editor.rpt.icom_title")),
++			h("p", { class: "small muted" }, t("editor.rpt.groups_help")),
++			h("div", { class: "rid-row" }, ...[...groups].map(([g, n]) => box(`${g || t("editor.rpt.no_group")} (${fmtNum(n)})`, false, setOf(o.groups, g)))),
++			h("div", { class: "rid-row" }, box(t("editor.rpt.simplex"), false, (on) => (o.simplex = on))),
++		] : [];
++		const body = [
++			h("p", { class: "small" }, t("editor.rpt.files", { files: tables.map((tb) => `${tb.name} (${t(tb.icom ? "editor.rpt.kind_icom" : "editor.rpt.kind_common")})`).join(", ") })),
++			skipped.length ? h("p", { class: "notice warn small" }, t("editor.rpt.skipped", { files: skipped.join(", ") })) : null,
++			...icomPart,
++			h("h3", {}, t("editor.rpt.filters")),
++			h("div", { class: "rid-row" },
++				field(t("editor.rpt.near"), text("near", { placeholder: "40.50, -105.00", size: 18 }), t("editor.rpt.near_help")),
++				field(t("editor.rpt.km"), text("km", { inputmode: "decimal", size: 6 })),
++				field(t("editor.rpt.bands"), text("bands", { placeholder: "144-148, 420-450", size: 18 }), t("editor.rpt.bands_help"))),
++			field(t("editor.rpt.modes"), h("div", { class: "rid-row" }, ...MODES.map((md) => box(md === "other" ? t("editor.rpt.mode_other") : MODE_NAMES[md], false, setOf(o.modes, md)))),
++				t("editor.rpt.modes_help")),
++			field(t("editor.rpt.label"), text("source", { maxlength: SOURCE_LEN, size: 18 }), t("editor.rpt.label_help")),
++			live,
++			m.rpt ? null : h("p", { class: "notice warn small" }, t("editor.rpt.unknown")),
++		];
++		compute();
++		dialog(t("editor.rpt.import_title"), body.filter(Boolean), t("editor.rpt.use"), (close) => {
++			clearTimeout(timer);
++			compute();
++			if (!result) return say(t("editor.rpt.cant_use"), "bad");
++			close();
++			const file = result.file;
++			change(t("editor.rpt.undo_import"), () => {
++				m.rpt = { file };
++			});
++		});
++	});
++}
++
++// --- The section on the ID databases tab ---
++
++export function rptSection(api) {
++	const { t, h, button, change, model: m } = api;
++	const radio = api.rptRadio;		// what the radio held at the last read or write: undefined when not known
++	const lines = [];
++	if (!m.rpt) lines.push(h("p", { class: "small muted" }, t("editor.rpt.unknown")));
++	else if (!m.rpt.file) lines.push(h("p", {}, t("editor.rpt.none")));
++	else lines.push(h("p", {}, fileLine(t, m.rpt.file)));
++	if (radio) {
++		const held = radio.other ? t("editor.rpt.radio_other", { n: fmtNum(radio.other.count) })
++			: radio.file ? t("editor.rpt.radio_has", { line: fileLine(t, radio.file) }) : t("editor.rpt.radio_none");
++		lines.push(h("p", { class: "small muted" }, held));
++		const pending = m.rpt && !(m.rpt.file ? sameBytes(m.rpt.file, radio.file) : !radio.file && !radio.other);
++		if (pending) lines.push(h("p", { class: "notice info small" }, t(m.rpt.file ? "editor.rpt.pending" : "editor.rpt.pending_erase")));
++	} else if (m.rpt) lines.push(h("p", { class: "small muted" }, t("editor.rpt.with_write")));
++	const canErase = !m.rpt || m.rpt.file || radio?.file || radio?.other;
++	return h("section", { class: "ed-rpt" },
++		h("h3", {}, t("editor.rpt.title")),
++		h("p", { class: "small" }, t("editor.rpt.lead")),
++		...lines,
++		h("div", { class: "rid-row" },
++			button(t("editor.rpt.import"), () => importDialog(api)),
++			canErase ? button(t("editor.rpt.erase"), () => change(t("editor.rpt.undo_erase"), () => {
++				m.rpt = { file: null };
++			}), { quiet: true, danger: true }) : null),
++		h("details", { class: "small" },
++			h("summary", {}, t("editor.rpt.formats_title")),
++			h("p", {}, t("editor.rpt.formats_icom")),
++			h("p", {}, h("code", {}, t("editor.rpt.formats_icom_columns"))),
++			h("p", {}, t("editor.rpt.formats_icom_where")),
++			h("p", {}, t("editor.rpt.formats_common")),
++			h("p", {}, h("code", {}, t("editor.rpt.formats_common_columns")))));
++}
+diff --git a/static/js/editor/undo.js b/static/js/editor/undo.js
+index 2eec9ea..e8bad8b 100644
+--- a/static/js/editor/undo.js
++++ b/static/js/editor/undo.js
+@@ -4,7 +4,8 @@
+ // a shallow copy of every record. Records hold plain values and references to other records (never shared arrays),
+ // so restoring the copies into the same objects brings back the codeplug exactly, references included. The image
+ // under the model (base, which holds the DMR ID database) is kept by reference: a change to it puts a new image in
+-// place, never edits the old one. The network directories (dirs, netdir.js) likewise: an edit puts a new object in place.
++// place, never edits the old one. The network directories (dirs, netdir.js) and the repeater list (rpt, rptlist.js)
++// likewise: an edit puts a new object in place.
+ 
+ const TABLES = ["channels", "zones", "contacts", "rxLists", "dtmfContacts", "aprs", "systems", "networks"];
+ const LIMIT = 100;
+@@ -17,7 +18,7 @@ function snapshot(m) {
+ 		for (const r of tables[t]) objects.set(r, copy(r));
+ 	}
+ 	for (const v of m.vfo) if (v) objects.set(v, copy(v));
+-	return { tables, objects, general: { ...m.general }, modeSettings: { ...m.modeSettings }, base: m.base, iddb: m.iddb, dirs: m.dirs };
++	return { tables, objects, general: { ...m.general }, modeSettings: { ...m.modeSettings }, base: m.base, iddb: m.iddb, dirs: m.dirs, rpt: m.rpt };
+ }
+ 
+ function copy(r) {
+@@ -37,6 +38,7 @@ function restore(m, s) {
+ 	m.base = s.base;
+ 	m.iddb = s.iddb;
+ 	m.dirs = s.dirs;
++	m.rpt = s.rpt;
+ }
+ 
+ export class History {
+diff --git a/tests/fixtures/rptlist/common-a.csv b/tests/fixtures/rptlist/common-a.csv
+new file mode 100644
+index 0000000..1058af1
+--- /dev/null
++++ b/tests/fixtures/rptlist/common-a.csv
+@@ -0,0 +1,23 @@
++# A made-up repeater list in the common form (docs/spec/repeater-list.md). Q call signs are never issued.
++call,name,lat,lon,exact,freq_mhz,input_mhz,modes,tone_mode,tone,dmr_cc,p25_nac,m17_can,on_air,source
++Q1AA,Hilltop,40.5012,-105.1001,1,146.940,146.340,fm,tsql,100.0,,,,1,sample
++Q1AA,Hilltop,40.5012,-105.1001,1,447.000,442.000,dmr+fm,tone,88.5,1,,,1,sample
++Q1AB B,"Ridge, north",40.7311,-104.9922,exact,145.1125,144.5125,dstar,,,,,,yes,sample
++Q1AB C,Ridge north,40.7311,-104.9922,0,442.0125,447.0125,dstar,,,,,,,sample
++Q1AC,Zürich Ost Station Name That Is Long,47.3769,8.5417,0,439.4625,431.8625,"dmr,ysf",dcs,D023N,3,,,1,sample
++Q1AD,Mesa,-33.8688,151.2093,1,147.0000,147.6000,p25,,,,293,,1,sample
++Q1AE,Coast,-33.9000,151.1000,0,438.123456,430.0,nxdn,tone,123.4,,,,off,sample
++Q1AF,Far,64.8378,-147.7164,1,146.880,,m17,,,,,7,1,sample
++Q1AG,Dateline East,-17.7134,179.9,1,146.700,146.100,fm,dcs,754I,,,,1,sample
++Q1AH,Dateline West,-17.7,-179.95,1,146.760,146.160,fm,tone,151.4,,0x2A1,,1,sample
++,Name only repeater,10.5,20.5,0,433.500,,fm,,,,,,1,sample
++Q1AI,No position,,,1,146.520,,fm,,,,,,1,sample
++Q1AJ,Null island,0,0,1,146.520,,fm,,,,,,1,sample
++Q1AK,No mode,41.0,-105.0,1,146.520,,,,,,,,1,sample
++Q1AL,Bad freq,41.0,-105.0,1,abc,,fm,,,,,,1,sample
++Q1AM,Odd mode,41.1,-105.1,0,224.940,223.340,d-star,,,,,,1,sample
++
++Q1AN,Too far input,41.2,-105.2,0,1296.000,144.000,fm,,,,,,1,sample
++Q1AO,Polar,89.99,0.0,1,145.500,,fm,,,,,,1,sample
++q1ap/b,lower case,-89.5,-10,1,52.525,,fm,tone,1_00.0,15,FFF,,true,sample
++Q1AQ,Huge freq,40.0,-100.0,1,9999.0,,fm,,,,,,1,sample
+diff --git a/tests/fixtures/rptlist/common-b.csv b/tests/fixtures/rptlist/common-b.csv
+new file mode 100644
+index 0000000..a1ce818
+--- /dev/null
++++ b/tests/fixtures/rptlist/common-b.csv
+@@ -0,0 +1,7 @@
++call,name,lat,lon,exact,freq_mhz,input_mhz,modes,tone_mode,tone,dmr_cc,p25_nac,m17_can,on_air,source
++Q1AA,Hilltop (second list),40.5000,-105.1000,0,146.940,146.340,dmr,,,2,,,1,other
++Q1AB C,,40.7300,-104.9900,0,442.0125,,fm,tone,100.0,,,,1,other
++Q2BA,Plains,39.7392,-104.9903,1,145.3100,144.7100,fm+dmr,tsql,103.5,4,,,1,other
++Q2BB,Plains Low,39.7392,-104.9903,0,440.1000,445.1000,dmr,,,,,,1,other
++,Name only repeater,10.5,20.5,1,433.500,,dstar,,,,,,1,other
++Q2BC,Ŝpecial ﬁ name,51.5,-0.12,1,145.6000,145.0000,fm,tsql,67,,,,1,other
+diff --git a/tests/fixtures/rptlist/expected.json b/tests/fixtures/rptlist/expected.json
+new file mode 100644
+index 0000000..896120e
+--- /dev/null
++++ b/tests/fixtures/rptlist/expected.json
+@@ -0,0 +1,681 @@
++{
++ "built": 1765000000,
++ "builds": {
++  "one": {
++   "files": [
++    "common-a.csv"
++   ],
++   "options": {},
++   "source": "sample",
++   "counts": {
++    "frequency out of range": 1,
++    "frequency rounded": 1,
++    "input not stored (too far)": 1,
++    "input rounded": 1,
++    "no frequency": 1,
++    "no mode": 1,
++    "no position": 2,
++    "tone not standard": 1
++   },
++   "left": 0,
++   "count": 15,
++   "size": 1024,
++   "file": "eNq9kk1oE0EUx/+bzSbdJrtJiig0ClMwByWHoEmhPS3EigdrSxUrJYcsybZZusmG3a0iEpJL2psIoqig5KInD15S8GLjx0VQK+hZAkppA+kHVChYrLObSnsrKjh/BmZ+8+a9N/Pe2HnTYiQgAEB6fVqlSzxlgEMsEKczTadIGdxAJLbRNuV8UVOwbzD/WewB4v5Snn9QN/z7JBwo8Y9l18c3X7n5dSunemg1SnPj4QYj7OxEgMzbxZYxnbqReLjkLlWfEASpsYvBwufFj7PTjY1Qk6G8HEQXYicYF2qflnr5itQKkZ/u0mx4FExv8CTHYuHD0rt2Ob3s8OqmBCYHHHNjbVVcuS02W/G9ktPBgX8wcDRZb6517PkmGAHgPbu8cas/vd7hHM8g4sGL9sDLy/U38x372HrAZfvy7vJvm4lawOFBm9Nkr94bbMfqiD9Chb6Xe9aJy0O0BvuS9fRMGD9o/l9qqNi8G1NycqvHE3+ckJapnyvAcYZF1Ifn/Snh+12shux/q76PQYIXfX6ktsv0XvOVw+eiDcc/fYPdC14an6e1dFEo0OZn4aMRxN8/4APorcM0BHAKGAKGgQlgErCAEnAHuO9kpenXFINkZFPhkrpsWu5hxZSFM7KlaGpBIeOKae3thqhBzwU5rxC9oF0nhlJU6JHhPadqmqUX/WNqdkqJkoJuWDmfs+mshUu6TiZlg6iF4ozVNZLNkryeVY5MbBtqJkdGTItctGRL1QvE9s6elQ1uVNdkA78AAgu4xQ==",
++   "calls": [
++    "Q1AP/B",
++    "Q1AE",
++    "Q1AD",
++    "Q1AH",
++    "Q1AG",
++    "",
++    "Q1AA",
++    "Q1AA",
++    "Q1AB   B",
++    "Q1AB   C",
++    "Q1AN",
++    "Q1AM",
++    "Q1AC",
++    "Q1AF",
++    "Q1AO"
++   ]
++  },
++  "merged": {
++   "files": [
++    "common-a.csv",
++    "common-b.csv"
++   ],
++   "options": {},
++   "source": "two lists",
++   "counts": {
++    "duplicate merged": 3,
++    "frequency out of range": 1,
++    "frequency rounded": 1,
++    "input not stored (too far)": 1,
++    "input rounded": 1,
++    "no frequency": 1,
++    "no mode": 1,
++    "no position": 2,
++    "tone not standard": 1
++   },
++   "left": 0,
++   "count": 18,
++   "size": 1144,
++   "file": "eNq9U01IFFEc/83OzLq7OvvhoUgLnpCQ4WEplfQQC5thYCkabcRCO+yO7uQ4s8xMWYTtHlJvFRQSQuGlunTo0BpS5FoRBJVBnWOhEFvwIzAQkuy93ZW6ROSh+fGY9/+9//f/vZ5Oy+ZCQDWA0PP9Kt3iPgdEeSBD10O6ApQ7LwBn6jtm7SGDaKplW9j8uP8M/i8QtwjnluFCFby/wVeG/48I/DPYfCqnMlc+rSVVJyAMj0Vqc5y0sVEPxF/NFcyB6MXmW/PC8MhdQgMADg4zH+bejQ7kvgbyHOXTfpposIFzYPL9fI07EyoEyA9heLS2G1yNf6/IY+bt/OvFdGyhyI+shsAlgV0Clpe8X65784WmzZHzbOwiJi4f2BHJrjxh+pfSHTGIXgENzjJPppsnfZQ3UhCYUQXcE607w9n8csm/Ow9RcqDBVeZz11piK2XezaHehaeLrbMnsi+mSvrBFZ+DxXWX+c+rzD/j/bxEO+LBuZtti8Esmm4jQ/sjPqCXhXUNXrutLpyNna3Fd1rvx0lkGF+Ffjm8Vu1sutMcWqB+TgK7OR6NEm4cPLKnsIGXpbrGM+CoI7cX0y1R6ds4lgKs/yNvggjRoup8iK6nqb/8syI/1pgrxuX89E7R2uBhGcBBST9tBA+JRmYvykmNfaUEmbyNhgf2Ae1AJxABTgMafXjAKHAVuAc8Ah5TA49mDCkmicuWIoYN2bKFo4olS4dkW9FUXSERxbJ/Se1UofqYPKgQQ9cuEFNJKfTIdHZrsqpbntKPdBpDFR2qptlGqqpHTfQrjUQ3TDtZWRRKe+m4YZA+2SSqnjpru7oSCTJoJJTtp9ZNNZ4kXZZNem3ZVg2dsHi+3pQSV2WN9KlEpzJ/WDbFbkOTTQA/AWMK3hQ=",
++   "calls": [
++    "Q1AP/B",
++    "Q1AE",
++    "Q1AD",
++    "Q1AH",
++    "Q1AG",
++    "",
++    "Q2BA",
++    "Q2BB",
++    "Q1AA",
++    "Q1AA",
++    "Q1AB   B",
++    "Q1AB   C",
++    "Q1AN",
++    "Q1AM",
++    "Q1AC",
++    "Q2BC",
++    "Q1AF",
++    "Q1AO"
++   ]
++  },
++  "modes": {
++   "files": [
++    "common-a.csv",
++    "common-b.csv"
++   ],
++   "options": {
++    "modes": "dmr,d-star"
++   },
++   "source": "",
++   "counts": {
++    "duplicate merged": 3,
++    "frequency out of range": 1,
++    "frequency rounded": 1,
++    "input not stored (too far)": 1,
++    "input rounded": 1,
++    "no frequency": 1,
++    "no mode": 1,
++    "no position": 2,
++    "tone not standard": 1
++   },
++   "left": 10,
++   "count": 8,
++   "size": 756,
++   "file": "eNoL8ikuYXRgYOBgYGBwOGycCWQyrGFkYMhhYmCoAeIpQMwOFPsCpBWq2vIZhi1gJBsyA0MIGXLQBDIwvH/H93Iy34NXJjAnM4GdzTCrxUIyfOuHPYIK/1jq6j0SGFj4WBg0GaHiCjtNF/ADxfMLGFggmjhnWco4b33wHqS+tpXzAQMLLxODJjNU/MAEs4QPUHFORgZVZoZ9by0Phm09sg2i3uADP9heFqj4ky8g80HiAky8DAwsrAzpic4/hNhMlpo6vACKRwDFGJkZdNiAmpiBTmBlYAOGESPY8QzCDAxSDAyqDAy6DAxWDAxuYG8J+SXmpirk5+VUKhSlFqQmlqQWsQXkJGbmFXNBKAWf/HJ2j8ycnJL8Ap6gzJT0VB2FvPyikgxuMAfCFo/6U5SZnKHgX1yiEFySWJKZn6cAMpiBAQB+8GT6",
++   "calls": [
++    "",
++    "Q2BA",
++    "Q2BB",
++    "Q1AA",
++    "Q1AA",
++    "Q1AB   B",
++    "Q1AB   C",
++    "Q1AC"
++   ]
++  },
++  "bands": {
++   "files": [
++    "common-a.csv",
++    "common-b.csv"
++   ],
++   "options": {
++    "bands": "144-148,420-450"
++   },
++   "source": "",
++   "counts": {
++    "duplicate merged": 3,
++    "frequency out of range": 1,
++    "frequency rounded": 1,
++    "input not stored (too far)": 1,
++    "input rounded": 1,
++    "no frequency": 1,
++    "no mode": 1,
++    "no position": 2,
++    "tone not standard": 1
++   },
++   "left": 3,
++   "count": 15,
++   "size": 1024,
++   "file": "eNrFks1rE0EYxp9NdpNuks1HEaRVYQRFIzkETIv1ICtRqRg1tGKLBMwQ12bpdjfsLohITA+mXgW10ILQi568RiiIjR8IglpB/4AcJNRA2wgVPBR1NhsRDyL24j4MO/Obd99353lnJGPZnAxEAMjPD6psioccsM0LpNjIsxFmDDygn5q7iP/+eP4ifosStiw/gr8p1JX0R4X/WU5/Cq+WW+Zk7trAvSZfrj4giHbswNKH5Xczk/XPsQbHeCWKHiTjHIeF981+cVpuxcg3vjyzIwuuP3pA8GDpbfP1aiW/0uHVDRlcEdjlxfpa+NPtcKOV+mk16z04HvM3DvWN1dqPnfjrleE8hDCPuNDlZHFgIcK4UXLuCOCDOD+0M11rrLv5xQYEyYO4v8vrtwbz7S4XOez148nq0NPztReP3PhkO+Jx6vZ0+ccNJ7/Do16J3UMREzT9tdeXuj8grzA+DuzhvEgEcOfIyf2t73jp/ufsNJgHEINYHMxJX2axFmNfl6tvkpBZy3aHkNussEKNZx1+M1EH59SV2DH8zEIRAdZLB0nMCA/rgcDOFnKd8YHtoQ/YBxwGjgIZ4BxAgSmgCtwF5pxAIW1Qy+ZPKxaVjlFb0VRdIWOKZf9aHWcBvWfolEIMXbtKTKWksC3Tl9WoqlsB90UyxhX/sKpptlEKjaiXJpQE0Q3TLgY7C3e+/cKmqRaK5Kxlk1Gb2qqhEydxZLSkFFSqkcsq0dnae4KaQtbQqIkfgb+0IA==",
++   "calls": [
++    "Q1AE",
++    "Q1AD",
++    "Q1AH",
++    "Q1AG",
++    "",
++    "Q2BA",
++    "Q2BB",
++    "Q1AA",
++    "Q1AA",
++    "Q1AB   B",
++    "Q1AB   C",
++    "Q1AC",
++    "Q2BC",
++    "Q1AF",
++    "Q1AO"
++   ]
++  },
++  "near": {
++   "files": [
++    "common-a.csv",
++    "common-b.csv"
++   ],
++   "options": {
++    "near": "40.5,-105.0",
++    "km": 60
++   },
++   "source": "near",
++   "counts": {
++    "duplicate merged": 3,
++    "frequency out of range": 1,
++    "frequency rounded": 1,
++    "input not stored (too far)": 1,
++    "input rounded": 1,
++    "no frequency": 1,
++    "no mode": 1,
++    "no position": 2,
++    "tone not standard": 1
++   },
++   "left": 14,
++   "count": 4,
++   "size": 580,
++   "file": "eNoL8ikuYXRgYGBhYGBwOGycCWQyrGFkYOBhYmAQAWIFIGYGirkA6W7Nw/fyUhOLGEYBGmChA2Rg4JxlKeO89cF7QYV/LLWtnA8YWHmZGDRh4gcmmCV8gIpzMjKoMjDse2t5MGzrkW0Q9QYf+IFxyMDICBV/8sV0AT9YXICZF+gFsCQDEzi2GTgYGETBPmP3yMzJKckv4AnKTElP1VHIyy8qyeAGcyBsBgYGAJsKNKs=",
++   "calls": [
++    "Q1AA",
++    "Q1AA",
++    "Q1AB   B",
++    "Q1AB   C"
++   ]
++  },
++  "all": {
++   "files": [
++    "common-a.csv",
++    "common-b.csv"
++   ],
++   "options": {
++    "near": "-30,150",
++    "km": 1000,
++    "modes": "fm,p25,nxdn",
++    "bands": "430-450,147"
++   },
++   "source": "Sydney ünicode label long",
++   "counts": {
++    "duplicate merged": 3,
++    "frequency out of range": 1,
++    "frequency rounded": 1,
++    "input not stored (too far)": 1,
++    "input rounded": 1,
++    "no frequency": 1,
++    "no mode": 1,
++    "no position": 2,
++    "tone not standard": 1
++   },
++   "left": 16,
++   "count": 2,
++   "size": 500,
++   "file": "eNoL8ikuYXRgYGBiYGBwOGycCWQyrGFkYLgDxA+A+AUjRO4LkD7dZTs3uDIlL7VSwT4vMzk/JVUhh4HugGmEQgaG5JPnXxVlx1Sbzn3GUtu6TIFBABwcDPuvnL/Qln3go+ADRqB4vQADB4OBJiMjAyMkwNhABKtzfmJxCYtvanEiAwBOSCVw",
++   "calls": [
++    "Q1AE",
++    "Q1AD"
++   ]
++  },
++  "icom": {
++   "files": [
++    "@icom.csv"
++   ],
++   "options": {},
++   "source": "icom",
++   "counts": {},
++   "left": 0,
++   "count": 8,
++   "size": 736,
++   "file": "eNoL8ikuYXRgYOBgYGBwOGycCWQyrGFkYMhhYmCoAeIpQMwOFHsApL+7Ft7OTM7PZRhAwMTAMgghOxrkoAFkYPi15Py2hOwDHwUfMLLU1ecXMDAKMzBwMjBMajj/qii74RJEfFoDAyMwAnkZGZJPgsQdrs1tOAgU90jgY4KEIERcod3U4QVYnB8szszAOctSxnnrjW2CCv9Yals5H4DFGVmg4k++mC7gB4sLQMW/s1t2pW8V2A1UD4kcRl4GBhZWhn2VrudWMz6YCTK/vrINag4bAxswpFiB9jODuOBUBeQycDEwSDAwaDMwWDEwuICNYQkpLsxhcSlJLub1SCxKyi/SUQgsyC8qEYLxglLTM/PzFELK8/k8MnNySvILgCpyEvNSOMMSc3JSKxXcfFmcM0teMjAwAAAINWKe",
++   "calls": [
++    "Q2BB",
++    "Q2BC",
++    "Q2BA   A",
++    "Q2BA   B",
++    "Q1AA   B",
++    "Q1AA   C",
++    "",
++    "Q3CA   B"
++   ]
++  },
++  "icom+common": {
++   "files": [
++    "@icom.csv",
++    "common-a.csv"
++   ],
++   "options": {
++    "bands": "144-148,420-450"
++   },
++   "source": "",
++   "counts": {
++    "frequency out of range": 1,
++    "frequency rounded": 1,
++    "input not stored (too far)": 1,
++    "input rounded": 1,
++    "no frequency": 1,
++    "no mode": 1,
++    "no position": 2,
++    "tone not standard": 1
++   },
++   "left": 4,
++   "count": 19,
++   "size": 1160,
++   "file": "eNrFk01IFGEYx/+vO+M66u7ObofACt6ooGKhhVTwtrAqHrLMRCOEdtJhHZx2bGYgFtl2L6vRqQyEosBDBVF0CBQiUPu4RB9KdegUewhRwY/AKEKiZ2ZniS5FdWgeZuZ9f/N/X/7v8zzTeciyWRzYAiD+5KBGQ9xlgO0DrtE9T3eY2HkBeD524D3+81UB8Tfh/8uo+ocI/RQyZezXEfnjcOrz9cbcVHJw9mO4yIRzOWMIjKgEjOXnls3B/OsSH8+DUQEDDH3PHN473HB9QcgWbnEyRgms8DgfbYgvkr4tGapwMuvDzNu5+RFv/2whJ9PBYvuYgIk3C3VSPr4c5t+E7Mi2DrA6eb8oYubVwouVXHLR5YWNONgAsKMSa6vBpcvB4nJ9uWjMefghXW3anpgsrpX0UhEsQP6rPD57sTG5XuKixLCnzN9NlfWuTyZ5/MNGw0TI5bLHp1eaHnVPPvX0sfWSvtrjZX1s3dWjBp/9TRdSk/JD0ns+yY9Qi5SS+BKprL/p5CdbOA7sZj5EA5jOtLy6w4pXHJ7LjHh+gnjQ2Bv4NI5V+k9I/zKGOB12Zwi9mzkSFB+7fDQ66+aByQi63SahmjzUIkAdI1Bfh1FJ3RuhOjgJk0uORJDKmewC9gKNQDPQA5wE0sAwMApcAm4D94D7tEDoss7oQrPdZ4kJQ7HsSJtinjLMKO9UU5qR5l1nDaFdtZRAs2KrupZWeY9q2T9mLc6aw8pplRtpPcNNdUilT6a/TdN12xgKeu8oP6or6f7aTq0/pUZ52jDtgRp3UhpL3Yquqxne2r71xKap9Q3wI5bNj9mK7Zhw9hcSmr3ka1VMscPQFfM7EqvgpQ==",
++   "calls": [
++    "Q2BB",
++    "Q2BC",
++    "Q1AE",
++    "Q2BA   B",
++    "Q1AD",
++    "Q1AH",
++    "Q1AG",
++    "",
++    "Q1AA",
++    "Q1AA",
++    "Q1AA   B",
++    "Q1AA   C",
++    "Q1AB   B",
++    "Q1AB   C",
++    "",
++    "Q1AC",
++    "Q3CA   B",
++    "Q1AF",
++    "Q1AO"
++   ]
++  }
++ },
++ "icom": {
++  "all": {
++   "options": {},
++   "rows": [
++    {
++     "call": "Q1AA   B",
++     "name": "Hilltop, Qland",
++     "lat": "40.501200",
++     "lon": "-105.100100",
++     "exact": "1",
++     "freq_mhz": "145.115",
++     "input_mhz": "144.515",
++     "modes": "dstar",
++     "tone_mode": "",
++     "tone": "",
++     "source": "icom:1"
++    },
++    {
++     "call": "Q1AA   C",
++     "name": "Hilltop, Qland",
++     "lat": "40.501200",
++     "lon": "-105.100100",
++     "exact": "1",
++     "freq_mhz": "442.0125",
++     "input_mhz": "447.0125",
++     "modes": "dstar",
++     "tone_mode": "",
++     "tone": "",
++     "source": "icom:1"
++    },
++    {
++     "call": "",
++     "name": "Valley FM",
++     "lat": "40.100000",
++     "lon": "-104.900000",
++     "exact": "0",
++     "freq_mhz": "145.25",
++     "input_mhz": "144.65",
++     "modes": "fm",
++     "tone_mode": "tone",
++     "tone": "100.0",
++     "source": "icom:1"
++    },
++    {
++     "call": "Q2BA   A",
++     "name": "Harbor, Qport",
++     "lat": "-33.900000",
++     "lon": "151.100000",
++     "exact": "0",
++     "freq_mhz": "1293",
++     "input_mhz": "1273",
++     "modes": "dstar",
++     "tone_mode": "",
++     "tone": "",
++     "source": "icom:2"
++    },
++    {
++     "call": "Q2BA   B",
++     "name": "Harbor, Region Two",
++     "lat": "-33.900000",
++     "lon": "151.100000",
++     "exact": "0",
++     "freq_mhz": "438.5",
++     "input_mhz": "430.9",
++     "modes": "dstar",
++     "tone_mode": "",
++     "tone": "",
++     "source": "icom:2"
++    },
++    {
++     "call": "Q2BB",
++     "name": "Tsql",
++     "lat": "-34.000000",
++     "lon": "151.000000",
++     "exact": "1",
++     "freq_mhz": "147",
++     "input_mhz": "147.6",
++     "modes": "fm",
++     "tone_mode": "tsql",
++     "tone": "123.0",
++     "source": "icom:2"
++    },
++    {
++     "call": "Q2BC",
++     "name": "Dtcs",
++     "lat": "-34.100000",
++     "lon": "151.100000",
++     "exact": "1",
++     "freq_mhz": "146",
++     "input_mhz": "146.6",
++     "modes": "fm",
++     "tone_mode": "dcs",
++     "tone": "023",
++     "source": "icom:2"
++    },
++    {
++     "call": "Q3CA   B",
++     "name": "Cité",
++     "lat": "48.850000",
++     "lon": "2.350000",
++     "exact": "1",
++     "freq_mhz": "439.1",
++     "input_mhz": "431.5",
++     "modes": "dstar",
++     "tone_mode": "",
++     "tone": "",
++     "source": "icom:3"
++    }
++   ],
++   "report": {
++    "simplex left out": 1,
++    "no position": 2,
++    "no frequency": 1
++   }
++  },
++  "group": {
++   "options": {
++    "groups": [
++     "region two"
++    ]
++   },
++   "rows": [
++    {
++     "call": "Q2BA   A",
++     "name": "Harbor, Qport",
++     "lat": "-33.900000",
++     "lon": "151.100000",
++     "exact": "0",
++     "freq_mhz": "1293",
++     "input_mhz": "1273",
++     "modes": "dstar",
++     "tone_mode": "",
++     "tone": "",
++     "source": "icom:2"
++    },
++    {
++     "call": "Q2BA   B",
++     "name": "Harbor, Region Two",
++     "lat": "-33.900000",
++     "lon": "151.100000",
++     "exact": "0",
++     "freq_mhz": "438.5",
++     "input_mhz": "430.9",
++     "modes": "dstar",
++     "tone_mode": "",
++     "tone": "",
++     "source": "icom:2"
++    },
++    {
++     "call": "Q2BB",
++     "name": "Tsql",
++     "lat": "-34.000000",
++     "lon": "151.000000",
++     "exact": "1",
++     "freq_mhz": "147",
++     "input_mhz": "147.6",
++     "modes": "fm",
++     "tone_mode": "tsql",
++     "tone": "123.0",
++     "source": "icom:2"
++    },
++    {
++     "call": "Q2BC",
++     "name": "Dtcs",
++     "lat": "-34.100000",
++     "lon": "151.100000",
++     "exact": "1",
++     "freq_mhz": "146",
++     "input_mhz": "146.6",
++     "modes": "fm",
++     "tone_mode": "dcs",
++     "tone": "023",
++     "source": "icom:2"
++    }
++   ],
++   "report": {
++    "no frequency": 1
++   }
++  },
++  "simplex": {
++   "options": {
++    "simplex": true
++   },
++   "rows": [
++    {
++     "call": "Q1AA   B",
++     "name": "Hilltop, Qland",
++     "lat": "40.501200",
++     "lon": "-105.100100",
++     "exact": "1",
++     "freq_mhz": "145.115",
++     "input_mhz": "144.515",
++     "modes": "dstar",
++     "tone_mode": "",
++     "tone": "",
++     "source": "icom:1"
++    },
++    {
++     "call": "Q1AA   C",
++     "name": "Hilltop, Qland",
++     "lat": "40.501200",
++     "lon": "-105.100100",
++     "exact": "1",
++     "freq_mhz": "442.0125",
++     "input_mhz": "447.0125",
++     "modes": "dstar",
++     "tone_mode": "",
++     "tone": "",
++     "source": "icom:1"
++    },
++    {
++     "call": "",
++     "name": "Valley FM",
++     "lat": "40.100000",
++     "lon": "-104.900000",
++     "exact": "0",
++     "freq_mhz": "145.25",
++     "input_mhz": "144.65",
++     "modes": "fm",
++     "tone_mode": "tone",
++     "tone": "100.0",
++     "source": "icom:1"
++    },
++    {
++     "call": "",
++     "name": "Simplex Spot",
++     "lat": "40.200000",
++     "lon": "-104.800000",
++     "exact": "1",
++     "freq_mhz": "145.5",
++     "input_mhz": "145.5",
++     "modes": "fm",
++     "tone_mode": "",
++     "tone": "",
++     "source": "icom:1"
++    },
++    {
++     "call": "Q2BA   A",
++     "name": "Harbor, Qport",
++     "lat": "-33.900000",
++     "lon": "151.100000",
++     "exact": "0",
++     "freq_mhz": "1293",
++     "input_mhz": "1273",
++     "modes": "dstar",
++     "tone_mode": "",
++     "tone": "",
++     "source": "icom:2"
++    },
++    {
++     "call": "Q2BA   B",
++     "name": "Harbor, Region Two",
++     "lat": "-33.900000",
++     "lon": "151.100000",
++     "exact": "0",
++     "freq_mhz": "438.5",
++     "input_mhz": "430.9",
++     "modes": "dstar",
++     "tone_mode": "",
++     "tone": "",
++     "source": "icom:2"
++    },
++    {
++     "call": "Q2BB",
++     "name": "Tsql",
++     "lat": "-34.000000",
++     "lon": "151.000000",
++     "exact": "1",
++     "freq_mhz": "147",
++     "input_mhz": "147.6",
++     "modes": "fm",
++     "tone_mode": "tsql",
++     "tone": "123.0",
++     "source": "icom:2"
++    },
++    {
++     "call": "Q2BC",
++     "name": "Dtcs",
++     "lat": "-34.100000",
++     "lon": "151.100000",
++     "exact": "1",
++     "freq_mhz": "146",
++     "input_mhz": "146.6",
++     "modes": "fm",
++     "tone_mode": "dcs",
++     "tone": "023",
++     "source": "icom:2"
++    },
++    {
++     "call": "Q3CA   B",
++     "name": "Cité",
++     "lat": "48.850000",
++     "lon": "2.350000",
++     "exact": "1",
++     "freq_mhz": "439.1",
++     "input_mhz": "431.5",
++     "modes": "dstar",
++     "tone_mode": "",
++     "tone": "",
++     "source": "icom:3"
++    }
++   ],
++   "report": {
++    "no position": 2,
++    "no frequency": 1
++   }
++  },
++  "groups-simplex": {
++   "options": {
++    "groups": [
++     "One",
++     "trois"
++    ],
++    "simplex": true
++   },
++   "rows": [
++    {
++     "call": "Q1AA   B",
++     "name": "Hilltop, Qland",
++     "lat": "40.501200",
++     "lon": "-105.100100",
++     "exact": "1",
++     "freq_mhz": "145.115",
++     "input_mhz": "144.515",
++     "modes": "dstar",
++     "tone_mode": "",
++     "tone": "",
++     "source": "icom:1"
++    },
++    {
++     "call": "Q1AA   C",
++     "name": "Hilltop, Qland",
++     "lat": "40.501200",
++     "lon": "-105.100100",
++     "exact": "1",
++     "freq_mhz": "442.0125",
++     "input_mhz": "447.0125",
++     "modes": "dstar",
++     "tone_mode": "",
++     "tone": "",
++     "source": "icom:1"
++    },
++    {
++     "call": "",
++     "name": "Valley FM",
++     "lat": "40.100000",
++     "lon": "-104.900000",
++     "exact": "0",
++     "freq_mhz": "145.25",
++     "input_mhz": "144.65",
++     "modes": "fm",
++     "tone_mode": "tone",
++     "tone": "100.0",
++     "source": "icom:1"
++    },
++    {
++     "call": "",
++     "name": "Simplex Spot",
++     "lat": "40.200000",
++     "lon": "-104.800000",
++     "exact": "1",
++     "freq_mhz": "145.5",
++     "input_mhz": "145.5",
++     "modes": "fm",
++     "tone_mode": "",
++     "tone": "",
++     "source": "icom:1"
++    },
++    {
++     "call": "Q3CA   B",
++     "name": "Cité",
++     "lat": "48.850000",
++     "lon": "2.350000",
++     "exact": "1",
++     "freq_mhz": "439.1",
++     "input_mhz": "431.5",
++     "modes": "dstar",
++     "tone_mode": "",
++     "tone": "",
++     "source": "icom:3"
++    }
++   ],
++   "report": {
++    "no position": 2
++   }
++  }
++ }
++}
+diff --git a/tests/fixtures/rptlist/icom.csv b/tests/fixtures/rptlist/icom.csv
+new file mode 100644
+index 0000000..5a6e1e2
+--- /dev/null
++++ b/tests/fixtures/rptlist/icom.csv
+@@ -0,0 +1,14 @@
++Group No,Group Name,Name,Sub Name,Repeater Call Sign,Gateway Call Sign,Frequency,Dup,Offset,Mode,TONE,Repeater Tone,RPT1USE,Position,Latitude,Longitude,UTC Offset
++1,Region One,Hilltop,Qland,Q1AA   B,Q1AA   G,145.115000,DUP-,0.600000,DV,OFF,88.5Hz,YES,Exact,40.501200,-105.100100,-7:00
++1,Region One,Hilltop,Qland,Q1AA   C,Q1AA   G,442.012500,DUP+,5.000000,DV,OFF,88.5Hz,YES,Exact,40.501200,-105.100100,-7:00
++1,Region One,Valley FM,145.250000,,,145.250000,DUP-,0.600000,FM,TONE,100.0Hz,YES,Approximate,40.100000,-104.900000,-7:00
++1,Region One,Simplex Spot,,,,145.500000,OFF,0.000000,FM,OFF,88.5Hz,YES,Exact,40.200000,-104.800000,-7:00
++1,Region One,No Place,Qland,Q1AB   B,Q1AB   G,145.330000,DUP-,0.600000,DV,OFF,88.5Hz,YES,None,0.000000,0.000000,-7:00
++2,Region Two,Harbor,Qport,Q2BA   A,Q2BA   G,1293.000000,DUP-,20.000000,DV,OFF,88.5Hz,YES,Approximate,-33.900000,151.100000,+10:00
++2,Region Two,Harbor,Region Two,Q2BA   B,Q2BA   G,438.500000,DUP-,7.600000,DV,OFF,88.5Hz,YES,Approximate,-33.900000,151.100000,+10:00
++2,Region Two,Tsql,,Q2BB,,147.000000,DUP+,0.600000,FM,TSQL,123.0Hz,YES,Exact,-34.000000,151.000000,+10:00
++2,Region Two,Dtcs,,Q2BC,,146.000000,DUP+,0.600000,FM,DTCS,023,YES,Exact,-34.100000,151.100000,+10:00
++2,Region Two,Bad,,Q2BD,,x146,DUP+,0.600000,FM,OFF,88.5Hz,YES,Exact,-34.100000,151.100000,+10:00
++3,Région Trois,Cité,,Q3CA   B,Q3CA   G,439.100000,DUP-,7.600000,DV,OFF,88.5Hz,YES,Exact,48.850000,2.350000,+1:00
++
++3,Région Trois,Blank lat,,Q3CB   B,Q3CB   G,439.200000,DUP-,7.600000,DV,OFF,88.5Hz,YES,Exact,,2.350000,+1:00
+diff --git a/tests/fixtures/rptlist/regen.py b/tests/fixtures/rptlist/regen.py
+new file mode 100644
+index 0000000..5c3c098
+--- /dev/null
++++ b/tests/fixtures/rptlist/regen.py
+@@ -0,0 +1,89 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: MIT
++# Copyright (c) 2026 The RadioFoundry Authors
++"""Expected results for tests/rptlist.test.mjs, made by the firmware repository's own tools: rptlist.py build (the
++file's bytes and its counts) and icom.py parse (Icom's list as common rows). Run it again when they change:
++
++  python3 tests/fixtures/rptlist/regen.py PATH/TO/DM32-nxdn-p25/tools/repeaters
++"""
++import base64
++import contextlib
++import io
++import json
++import os
++import sys
++import tempfile
++import zlib
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, sys.argv[1])
++import rptlist  # noqa: E402
++import icom  # noqa: E402
++
++BUILT = 1765000000
++# name, the CSV files, rptlist.py build's options (as the test passes them to fileFor), the label
++BUILDS = [
++    ("one", ["common-a.csv"], {}, "sample"),
++    ("merged", ["common-a.csv", "common-b.csv"], {}, "two lists"),
++    ("modes", ["common-a.csv", "common-b.csv"], {"modes": "dmr,d-star"}, ""),
++    ("bands", ["common-a.csv", "common-b.csv"], {"bands": "144-148,420-450"}, ""),
++    ("near", ["common-a.csv", "common-b.csv"], {"near": "40.5,-105.0", "km": 60}, "near"),
++    ("all", ["common-a.csv", "common-b.csv"], {"near": "-30,150", "km": 1000, "modes": "fm,p25,nxdn", "bands": "430-450,147"},
++     "Sydney ünicode label long"),
++    ("icom", ["@icom.csv"], {}, "icom"),
++    ("icom+common", ["@icom.csv", "common-a.csv"], {"bands": "144-148,420-450"}, ""),
++]
++ICOM = [  # name, parse options
++    ("all", {}),
++    ("group", {"groups": ["region two"]}),
++    ("simplex", {"simplex": True}),
++    ("groups-simplex", {"groups": ["One", "trois"], "simplex": True}),
++]
++
++
++def packed(data):
++    return base64.b64encode(zlib.compress(data, 9)).decode()
++
++
++def icom_text():
++    with open(os.path.join(HERE, "icom.csv"), "rb") as f:
++        return icom.decode(f.read())
++
++
++out = {"built": BUILT, "builds": {}, "icom": {}}
++for name, opts in ICOM:
++    report = {}
++    rows = icom.parse(icom_text(), opts.get("groups", ()), opts.get("simplex", False), report)
++    out["icom"][name] = {"options": opts, "rows": rows, "report": report}
++
++with tempfile.TemporaryDirectory() as tmp:
++    common = os.path.join(tmp, "icom-common.csv")
++    with open(common, "w", encoding="utf-8", newline="") as f:
++        rptlist.write_rows(icom.parse(icom_text()), f, "From Icom's repeater list")
++    for name, files, opts, source in BUILDS:
++        paths = [common if p == "@icom.csv" else os.path.join(HERE, p) for p in files]
++        argv = ["build", *paths, "--out", os.path.join(tmp, "out.rlst"), "--built", str(BUILT), "--source", source]
++        for k in ("near", "km", "modes", "bands"):
++            if k in opts:
++                argv += [f"--{k}", str(opts[k])]
++        printed = io.StringIO()
++        with contextlib.redirect_stdout(printed):
++            assert rptlist.main(argv) == 0
++        with open(os.path.join(tmp, "out.rlst"), "rb") as f:
++            data = f.read()
++        # the counts as main() prints them ("  3 no position"), and how many the filters left out
++        counts = {}
++        lines = printed.getvalue().splitlines()
++        for line in lines[1:]:
++            n, why = line.strip().split(" ", 1)
++            counts[why] = int(n)
++        left = int(lines[0].split("(")[1].split(" ")[0])
++        lf = rptlist.ListFile(data)
++        out["builds"][name] = {"files": files, "options": opts, "source": source, "counts": counts, "left": left,
++                               "count": lf.count, "size": len(data), "file": packed(data),
++                               "calls": [lf.rec(i)["call"] for i in range(lf.count)]}
++
++with open(os.path.join(HERE, "expected.json"), "w", encoding="utf-8") as f:
++    json.dump(out, f, indent=1, ensure_ascii=False)
++    f.write("\n")
++print(f"expected.json: {len(BUILDS)} builds, {len(ICOM)} Icom parses")
+diff --git a/tests/rptlist.test.mjs b/tests/rptlist.test.mjs
+new file mode 100644
+index 0000000..30d1a27
+--- /dev/null
++++ b/tests/rptlist.test.mjs
+@@ -0,0 +1,309 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The repeater list in the codeplug editor (DM32-nxdn-p25 docs/spec/repeater-list.md): the same file, byte for byte, and
++// the same counts as tools/repeaters/rptlist.py build for the same CSV files, filters and build time; Icom's list read
++// as tools/repeaters/icom.py parse reads it (fixtures/rptlist/expected.json, made by regen.py from those tools); the
++// import log; the 128 KB area; and the list read from and written to a simulated radio in the radio's safe order,
++// over the fast protocol and over the CPS, never touching the directory file below it.
++import assert from "node:assert/strict";
++import { test } from "node:test";
++import { readFileSync } from "node:fs";
++import { inflateSync } from "node:zlib";
++import {
++	RPT_SIZE, REC_MAX, newReport, readCsv, merge, fileFor, encode, checkFile, readHeader, decodeFile, parseModes, parseBands,
++	parsePoint, applyFilters, callClean, callPack, callUnpack, pyRound, pyFloat, pyInt, RptError, modeCounts, MODE_BIT,
++} from "../static/js/codeplug/rptlist.js";
++import { parseIcom, readTable, tablesOf, decodeText, isIcom, groupsOf, columns, mhz } from "../static/js/codeplug/rpticom.js";
++import { DIR_FILE_MAX, PAGE, encodeDirs } from "../static/js/codeplug/netdir.js";
++import { zip } from "../static/js/flasher/zip.js";
++import { FakeCpsRadio } from "../static/js/codeplug/fakecps.js";
++import { CpsSerial } from "../static/js/codeplug/transport.js";
++
++const DIR = new URL("./fixtures/rptlist/", import.meta.url);
++const X = JSON.parse(readFileSync(new URL("expected.json", DIR), "utf8"));
++const text = (f) => readFileSync(new URL(f, DIR), "utf8");
++const unpack = (b64) => new Uint8Array(inflateSync(Buffer.from(b64, "base64")));
++const same = (a, b) => Buffer.from(a).equals(Buffer.from(b));
++
++// The filters as the editor's fields give them, from the tool's options
++const filtersOf = (o) => ({
++	modes: o.modes ? parseModes(o.modes) : 0,
++	bands: o.bands ? parseBands(o.bands) : [],
++	near: o.near ? parsePoint(o.near) : null,
++	km: o.km ?? 300,
++});
++
++// --- rptlist.py build: the same bytes and counts ---
++
++for (const [name, c] of Object.entries(X.builds)) {
++	test(`build ${name}: rptlist.py's bytes, counts and filters`, () => {
++		const report = newReport();
++		const lists = c.files.map((f) => readTable(f === "@icom.csv" ? { name: "icom.csv", text: text("icom.csv") } : { name: f, text: text(f) }, {}, report).recs);
++		const merged = merge(lists, report);
++		const got = fileFor(merged, filtersOf(c.options), c.source, X.built);
++		const want = unpack(c.file);
++		assert.equal(got.file.length, c.size);
++		assert.ok(same(got.file, want), "bytes differ from rptlist.py's");
++		assert.deepEqual(report.counts, c.counts);
++		assert.equal(got.left, c.left);
++		assert.equal(got.kept, c.count);
++		assert.deepEqual(decodeFile(got.file).map((r) => r.call), c.calls);
++	});
++}
++
++test("merging keeps the first row's fields and joins the modes, without changing the rows given", () => {
++	const report = newReport();
++	const a = readCsv(text("common-a.csv"), report, "a.csv"), b = readCsv(text("common-b.csv"), report, "b.csv");
++	const before = JSON.stringify([a, b]);
++	const m = merge([a, b], report);
++	assert.equal(JSON.stringify([a, b]), before);
++	const hill = m.filter((r) => r.call === "Q1AA");
++	assert.equal(hill.length, 2);
++	assert.equal(hill[0].modes, MODE_BIT.fm | MODE_BIT.dmr);		// 146.94: FM here, DMR in the second list
++	assert.equal(Buffer.from(hill[0].name).toString("latin1"), "Hilltop");
++	assert.equal(hill[0].file, "a.csv");
++	// the name-only repeater: matched by name, and the second list's exact position taken
++	const named = m.find((r) => !r.call);
++	assert.equal(named.modes, MODE_BIT.fm | MODE_BIT.dstar);
++	assert.equal(named.flags & 1, 1);
++	// a list kept for some of its modes keeps only those, and the merged rows stay whole
++	const dmr = applyFilters(m, { modes: MODE_BIT.dmr });
++	assert.ok(dmr.every((r) => r.modes === MODE_BIT.dmr));
++	assert.equal(hill[0].modes, MODE_BIT.fm | MODE_BIT.dmr);
++});
++
++// --- icom.py parse ---
++
++for (const [name, c] of Object.entries(X.icom)) {
++	test(`Icom's list (${name}): icom.py's rows and counts`, () => {
++		const report = newReport();
++		const rows = parseIcom(text("icom.csv"), { ...c.options, report, file: "icom.csv" });
++		assert.equal(rows.length, c.rows.length);
++		rows.forEach((r, i) => {
++			const want = c.rows[i];
++			for (const k of Object.keys(r)) assert.equal(r[k], want[k] ?? "", `row ${i} ${k}`);
++		});
++		assert.deepEqual(report.icom ?? {}, c.report);
++	});
++}
++
++test("Icom's list found by its header, in a zip, in Windows-1252 and with a byte order mark", async () => {
++	const icom = text("icom.csv"), common = text("common-a.csv");
++	assert.ok(isIcom(icom));
++	assert.ok(!isIcom(common));
++	assert.ok(!isIcom("freq_mhz,lat,lon\n"));
++	// columns by name, in any order and case
++	assert.deepEqual(columns(["LATITUDE", "x", "Longitude", "frequency"]), { freq: 3, lat: 0, lon: 2 });
++	assert.equal(columns(["Frequency", "Latitude"]), null);
++	// the file's encodings
++	const cp1252 = Uint8Array.from([...icom].map((c) => c.charCodeAt(0)));
++	assert.ok(cp1252.some((x) => x === 0xE9));
++	assert.equal(decodeText(cp1252), icom);
++	assert.equal(decodeText(Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(icom)])), icom);
++	// a zip: the CSV files in it; the one whose header matches is the list
++	const z = await zip([{ name: "Readme.txt", data: "not a list" }, { name: "Setting.csv", data: "a,b\n1,2\n" }, { name: "RptList.csv", data: cp1252 }]);
++	const tables = await tablesOf("ID-RptList.zip", z);
++	assert.deepEqual(tables.map((t) => t.name), ["ID-RptList.zip/Setting.csv", "ID-RptList.zip/RptList.csv"]);
++	assert.deepEqual(tables.filter((t) => isIcom(t.text)).map((t) => t.text), [icom]);
++	// the groups, for the user to pick
++	assert.deepEqual(groupsOf(icom).map((g) => [g.no, g.name, g.rows]), [["1", "Region One", 5], ["2", "Region Two", 5], ["3", "Région Trois", 2]]);
++	// a test of the group's name instead of the tool's "holds this text"
++	const r = parseIcom(icom, { match: (g) => g === "Région Trois" });
++	assert.deepEqual(r.map((x) => x.call), ["Q3CA   B"]);
++});
++
++// --- The import log ---
++
++test("the import log: each row left out, merged or changed, by file and line", () => {
++	const report = newReport();
++	merge([readTable({ name: "a.csv", text: text("common-a.csv") }, {}, report).recs,
++		readTable({ name: "b.csv", text: text("common-b.csv") }, {}, report).recs,
++		readTable({ name: "icom.csv", text: text("icom.csv") }, {}, report).recs], report);
++	const at = (file, line) => report.log.filter((e) => e.file === file && e.line === line).map((e) => e.code);
++	assert.deepEqual(at("a.csv", 14), ["no_position"]);		// no latitude or longitude
++	assert.deepEqual(at("a.csv", 15), ["no_position"]);		// 0, 0
++	assert.deepEqual(at("a.csv", 16), ["no_mode"]);
++	assert.deepEqual(at("a.csv", 17), ["no_frequency"]);
++	assert.deepEqual(at("a.csv", 20), ["input_far"]);		// after a blank line: the file's own numbering
++	assert.deepEqual(at("a.csv", 23), ["freq_range"]);
++	assert.deepEqual(at("a.csv", 9), ["freq_rounded", "input_rounded", "tone"]);
++	assert.deepEqual(at("a.csv", 7), ["name"]);			// cut to 24
++	const merged = report.log.find((e) => e.file === "b.csv" && e.line === 2);
++	assert.deepEqual([merged.code, merged.params.first_file, merged.params.first_line], ["merged", "a.csv", 3]);
++	assert.deepEqual(at("icom.csv", 5), ["icom_simplex"]);
++	assert.deepEqual(at("icom.csv", 6), ["icom_no_position"]);
++	assert.deepEqual(at("icom.csv", 11), ["icom_no_frequency"]);
++	assert.deepEqual(at("icom.csv", 14), ["icom_no_position"]);
++	// the tool's counts by their own keys, Icom's apart
++	assert.equal(report.counts["duplicate merged"], 3);
++	assert.deepEqual(report.icom, { "simplex left out": 1, "no position": 2, "no frequency": 1 });
++	// a file that isn't in the common form says so on its first line
++	const r2 = newReport();
++	assert.deepEqual(readCsv("callsign;frequency\nQ1AA;146.94\n", r2, "x.csv"), []);
++	assert.equal(r2.log[r2.log.length - 1].code, "header");
++});
++
++// --- Fields and numbers as Python has them ---
++
++test("call signs, Python's rounding and number parsing", () => {
++	assert.equal(callClean("q1ab b"), "Q1AB   B");
++	assert.equal(callClean(" Q1AB/P "), "Q1AB/P");
++	assert.equal(callClean("Q1ABCDEFGH"), "Q1ABCDEF");
++	assert.equal(callClean("Q1*AB"), "Q1 AB");
++	assert.equal(callUnpack(callPack("Q1AB   B")), "Q1AB   B");
++	assert.ok(Buffer.compare(Buffer.from(callPack("Q1AA")), Buffer.from(callPack("Q1AB"))) < 0);
++	assert.deepEqual([pyRound(0.5), pyRound(1.5), pyRound(2.5), pyRound(-0.5), pyRound(-1.5), pyRound(2.4999)], [0, 2, 2, 0, -2, 2]);
++	assert.deepEqual([pyFloat(" 1_0.5 "), pyFloat("1e3"), pyFloat(".5"), pyFloat("5."), pyFloat("0x10"), pyFloat(""), pyFloat("1__0")], [10.5, 1000, 0.5, 5, null, null, null]);
++	assert.ok(Number.isNaN(pyFloat("NaN")));
++	assert.equal(pyFloat("-Infinity"), -Infinity);
++	assert.deepEqual([pyInt("0x2A1", 16), pyInt("2a1", 16), pyInt("+7"), pyInt("7.0"), pyInt("0x7")], [0x2A1, 0x2A1, 7, null, null]);
++	assert.deepEqual([mhz(145.115), mhz(1293), mhz(438.5 - 7.6), mhz(NaN)], ["145.115", "1293", "430.9", "nan"]);
++});
++
++test("the filters' fields: modes by name, bands in MHz, a point", () => {
++	assert.equal(parseModes("dmr, D-STAR"), MODE_BIT.dmr | MODE_BIT.dstar);
++	assert.equal(parseModes(["fm"]), MODE_BIT.fm);
++	assert.throws(() => parseModes("dmr,tetra"), (e) => e instanceof RptError && e.code === "rpt_mode");
++	assert.deepEqual(parseBands("144-148, 420-450,52"), [[144, 148], [420, 450], [52, 52]]);
++	assert.throws(() => parseBands("144-x"), (e) => e.code === "rpt_bands");
++	assert.deepEqual(parsePoint("40.5,-105"), [40.5, -105]);
++	assert.throws(() => parsePoint("40.5"), (e) => e.code === "rpt_point");
++});
++
++// --- The area ---
++
++// n repeaters spread over the map, each with a name of its own
++function many(n) {
++	const rows = ["call,name,lat,lon,exact,freq_mhz,input_mhz,modes"];
++	for (let i = 0; i < n; i++) rows.push(`Q${i % 10}${String.fromCharCode(65 + (i % 26))}${i},Site number ${i} long name,${((i * 37) % 170) - 85}.${i % 97},${((i * 53) % 350) - 175}.${i % 89},1,${(144 + (i % 4000) / 1000).toFixed(4)},,fm+dmr`);
++	return readCsv(rows.join("\n"), newReport());
++}
++
++test("the file must fit the 128 KB area and the counts; a damaged file is no list", () => {
++	const recs = many(5000);
++	assert.throws(() => fileFor(recs, {}, "", 1), (e) => e instanceof RptError && e.code === "rpt_too_big" && e.params.bytes > RPT_SIZE && e.params.max === RPT_SIZE);
++	// the filters can bring it under
++	const near = fileFor(recs, { near: [0, 0], km: 3000 }, "", 1);
++	assert.ok(near.file.length <= RPT_SIZE && near.kept > 0 && near.left > 0);
++	assert.throws(() => encode(new Array(REC_MAX + 1).fill(recs[0]), "", 1), (e) => e.code === "rpt_too_many");
++	const f = fileFor(recs.slice(0, 100), {}, "label", 7).file;
++	assert.equal(checkFile(f), f);
++	assert.deepEqual(modeCounts(decodeFile(f)), { fm: 100, dmr: 100 });
++	const h = readHeader(f);
++	assert.deepEqual([h.count, h.size, h.source, h.built, h.ok], [100, f.length, "label", 7, true]);
++	const bad = f.slice();
++	bad[200] ^= 1;
++	assert.throws(() => checkFile(bad), (e) => e.code === "rpt_damaged");
++	assert.throws(() => checkFile(f.slice(0, -4)), (e) => e.code === "rpt_damaged");
++	assert.throws(() => checkFile(new Uint8Array(PAGE).fill(0xFF)), (e) => e.code === "rpt_not_list");
++	assert.equal(readHeader(new Uint8Array(PAGE).fill(0xFF)), null);
++});
++
++// --- On a simulated radio ---
++
++const CODEPLUG = { names: ["DM-32UV"], base: 0x700000, end: 0xF00000 };
++const BASE = 0x780000;			// the directory file's image address on this radio
++const RPT = BASE + DIR_FILE_MAX;	// the repeater list's
++
++async function radio(fast) {
++	const fake = new FakeCpsRadio({ board: "DM-32UV", base: CODEPLUG.base, end: CODEPLUG.end, features: fast ? "FM,DMR,CPS_FAST" : "FM,DMR" });
++	const tr = new CpsSerial(fake.stream());
++	await tr.identify([{ codeplug: CODEPLUG }]);
++	return { fake, tr };
++}
++const onRadio = (fake, a, n = PAGE) => fake.spi.subarray(CODEPLUG.base + a, CODEPLUG.base + a + n);
++// the image pages a write touched, in order
++const touched = (fake, fast, since) => (fast ? fake.blocks.slice(since.blocks)
++	: fake.writes.slice(since.writes).map(([a]) => Math.floor((a - CODEPLUG.base) / PAGE) * PAGE).filter((a, i, all) => a !== all[i - 1]));
++const mark = (fake) => ({ blocks: fake.blocks.length, writes: fake.writes.length });
++
++for (const fast of [true, false]) {
++	const how = fast ? "the fast protocol" : "the CPS";
++
++	test(`over ${how}: the list written, read back, changed and erased, only its own pages`, async () => {
++		const { fake, tr } = await radio(fast);
++		// the directory file below holds something of its own
++		const dirs = encodeDirs([{ tag: "TG", kind: 0, strings: 1, records: [[91, Uint8Array.of(0x57), new Uint8Array(0)]] }], 5);
++		await tr.writeDirs(await tr.planDirs(dirs, null));
++		const dirArea = onRadio(fake, BASE, DIR_FILE_MAX).slice();
++		assert.deepEqual(await tr.readRpt(), { file: null });
++
++		const recs = many(1500);
++		const first = fileFor(recs, {}, "one", 100).file;
++		assert.ok(first.length > 2 * PAGE && first.length % PAGE);
++		const p1 = await tr.planRpt(first, null);
++		assert.equal(p1.pages, Math.ceil(first.length / PAGE));
++		let since = mark(fake);
++		await tr.writeRpt(p1);
++		const order = touched(fake, fast, since);
++		assert.equal(order[0], RPT);
++		assert.equal(order[order.length - 1], RPT);
++		assert.ok(order.every((a) => a >= RPT && a < BASE + 0x80000));
++		assert.ok(same(onRadio(fake, RPT, first.length), first));
++		// the last page filled with 0xFF, as net_write.py writes it
++		assert.ok(onRadio(fake, RPT + first.length, PAGE - (first.length % PAGE)).every((x) => x === 0xFF));
++
++		const read = await tr.readRpt();
++		assert.ok(same(read.file, first));
++		assert.equal((await tr.planRpt(first, read.file)).pages, 0);
++
++		// one repeater's name changed near the end: the header and the pages that differ
++		const second = fileFor([...recs.slice(0, -1), { ...recs[recs.length - 1], name: Uint8Array.from(Buffer.from("Site renamed")) }], {}, "one", 100).file;
++		const p2 = await tr.planRpt(second, read.file);
++		assert.ok(p2.pages >= 2 && p2.pages < Math.ceil(second.length / PAGE), `pages ${p2.plan.map(([i]) => i)}`);
++		assert.equal(p2.plan[0][0], 0);
++		since = mark(fake);
++		await tr.writeRpt(p2);
++		assert.equal(touched(fake, fast, since).length, p2.pages + 1);	// the header twice: erased, then written
++		assert.ok(same((await tr.readRpt({ cache: read.file })).file, second));
++
++		// erased: the header page only
++		const p3 = await tr.planRpt(null, second);
++		assert.deepEqual(p3.plan.map(([i]) => i), [0]);
++		await tr.writeRpt(p3);
++		assert.deepEqual(await tr.readRpt(), { file: null });
++		assert.equal((await tr.planRpt(null, null)).pages, 0);
++
++		// the directory file never touched; and the directories' writes never touch the list
++		assert.ok(same(onRadio(fake, BASE, DIR_FILE_MAX), dirArea));
++		await tr.writeRpt(await tr.planRpt(first, null));
++		const list = onRadio(fake, RPT, 0x20000).slice();
++		await tr.writeDirs(await tr.planDirs(null, dirs));
++		assert.ok(same(onRadio(fake, RPT, 0x20000), list));
++		assert.ok(same((await tr.readRpt()).file, first));
++	});
++
++	test(`over ${how}: a write cut short leaves no list; a list the radio can't read is not taken for one`, async () => {
++		const { fake, tr } = await radio(fast);
++		const old = fileFor(many(200), {}, "", 1).file;
++		await tr.writeRpt(await tr.planRpt(old, null));
++		const want = fileFor(many(1200), {}, "", 2).file;
++		fake.failAfter = 3;
++		await assert.rejects(tr.writeRpt(await tr.planRpt(want, old)), (e) => e.code === "write_refused");
++		assert.deepEqual(await tr.readRpt(), { file: null });
++		fake.failAfter = Infinity;
++		await tr.writeRpt(await tr.planRpt(want, old));
++		assert.ok(same((await tr.readRpt()).file, want));
++		// a damaged byte in a record page: the radio refuses the list, and so does the editor
++		fake.spi[CODEPLUG.base + RPT + PAGE + 10] ^= 0xFF;
++		const r = await tr.readRpt();
++		assert.equal(r.file, null);
++		assert.equal(r.other.count, 1200);
++	});
++}
++
++test("the list's pages are checked against its area before anything is read or written", async () => {
++	const { tr } = await radio(true);
++	assert.equal(tr.rptPage(0), RPT);
++	assert.equal(tr.rptPage(31), RPT + 31 * PAGE);
++	assert.throws(() => tr.rptPage(32), (e) => e.code === "rpt_range");
++	assert.throws(() => tr.rptPage(-1), (e) => e.code === "rpt_range");
++	await assert.rejects(tr.planRpt(new Uint8Array(RPT_SIZE + 1)), (e) => e.code === "rpt_range");
++	// the directories' last page is below the list's first
++	assert.equal(tr.dirPage(DIR_FILE_MAX / PAGE - 1) + PAGE, tr.rptPage(0));
++	const small = new FakeCpsRadio({ board: "DM-32UV", base: 0x700000, end: 0x700000 + 0x20000 + 0x80000, features: "FM,DMR,CPS_FAST" });
++	const t2 = new CpsSerial(small.stream());
++	await t2.identify([{ codeplug: CODEPLUG }]);
++	assert.equal(await t2.readRpt(), null);
++	await assert.rejects(t2.planRpt(null), (e) => e.code === "rpt_no_room");
++});
