@@ -672,6 +672,9 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'squelch-level-one.patch', cwd=tree)
 	# The start-up task's deepest path without the settings copy on it: more of its stack free
 	run('git', 'apply', '--binary', PATCH_DIR / 'start-identity-stack.patch', cwd=tree)
+	# UTM / MGRS in integers (and the iMet coordinates, experimental/sonde/imet.h): nothing else links double and its
+	# libm, about 8 KB of flash
+	run('git', 'apply', '--binary', PATCH_DIR / 'gps-integer-math.patch', cwd=tree)
 	if args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
