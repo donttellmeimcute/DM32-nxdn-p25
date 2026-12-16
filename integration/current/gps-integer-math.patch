@@ -169,7 +169,7 @@ diff --git a/tests/host/Makefile b/tests/host/Makefile
 index 3abe656..daf5279 100644
 --- a/tests/host/Makefile
 +++ b/tests/host/Makefile
-@@ -895,6 +895,11 @@ UIDEPS  := $(UIAPP) $(ABOUT_H) $(LANG_H) $(wildcard $(CORE)/ui/*.h $(CORE)/ui/fo
+@@ -895,6 +895,15 @@ UIDEPS  := $(UIAPP) $(ABOUT_H) $(LANG_H) $(wildcard $(CORE)/ui/*.h $(CORE)/ui/fo
  uiFlowTest: UIFLAGS += -DCONFIG_M17=1
  TESTS   += uiFlowTest uiFlowTestNoColor uiFlowTestNxdnScrambler uiSim
  
@@ -177,6 +177,10 @@ index 3abe656..daf5279 100644
 +TESTS   += utmTest
 +utmTest: utmTest.c $(CORE)/ui/utm.h $(CORE)/aprs/imet.h
 +	$(CC) $(CFLAGS) -I$(CORE) -o $@ utmTest.c -lm
++run: run-utm
++run-utm: utmTest
++	./utmTest
++.PHONY: run-utm
 +
  # Explicit target: built after the optional radio API patches are loaded, without RF hardware.
  uiSignalToolsTest: UIFLAGS += -DCONFIG_DTMF_MEMORY=1
