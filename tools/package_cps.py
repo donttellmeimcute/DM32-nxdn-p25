@@ -3,6 +3,7 @@
 """Bundle the matching DM-32UV codeplug editor, retaining the companion site's CHIRP and PIN support."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -77,6 +78,13 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
         # The Channels tab's mode tabs: All, and a tab per mode with its own fields
         git("apply", str(ASSETS / "channel-tabs.patch"))
         subprocess.run(["node", "--test", str(tree / "tests/channel-tabs.test.mjs")], check=True)
+        # The NXDN ID list (caller names for NXDN), in the directory file the networks firmware reads; checked against
+        # the networks overlay's net_write.py when the tree was built with --extension networks
+        git("apply", str(ASSETS / "nxdn-ids.patch"))
+        shutil.copyfile(ASSETS / "nxdn-ids.test.mjs", tree / "tests/nxdn-ids.test.mjs")
+        net_write = ROOT / "build/current/tools/net_write.py"
+        subprocess.run(["node", "--test", str(tree / "tests/nxdn-ids.test.mjs")], check=True,
+                       env={**os.environ, **({"NET_WRITE": str(net_write)} if net_write.exists() else {})})
         # The matching package uses the same default signal tools as this firmware.
         shutil.copyfile(ASSETS / "signal-tools-custommodes.js", tree / "static/js/flasher/custommodes.js")
         # The pinned editor predates the DM-36. Its offline catalog drives serial identification.
