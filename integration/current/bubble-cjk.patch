@@ -1,0 +1,225 @@
+diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -200,11 +200,41 @@
+ 		cu_bubble(x, y, w, h, r, bg);
+ }
+ 
++// One character of s: a three-byte UTF-8 sequence when CONFIG_LANG_ZH (a CJK catalog), else one byte, as gfx.c
++static uint32_t cu_cp(const char *s, int *seq)
++{
++#if CONFIG_LANG_ZH
++	const uint8_t *b = (const uint8_t *)s;
++	if ((b[0] & 0xF0) == 0xE0 && (b[1] & 0xC0) == 0x80 && (b[2] & 0xC0) == 0x80) {
++		uint32_t cp = ((uint32_t)(b[0] & 0x0Fu) << 12) | ((uint32_t)(b[1] & 0x3Fu) << 6) | (b[2] & 0x3Fu);
++		if (cp >= 0x800) {
++			*seq = 3;
++			return cp;
++		}
++	}
++#else
++	(void)s;
++#endif
++	*seq = 1;
++	return ((const uint8_t *)s)[0];
++}
++
+ static void cu_upper(char *out, size_t cap, const char *s)
+ {
++	if (cap == 0)
++		return;
+ 	size_t i = 0;
+-	for (; s[i] && i + 1 < cap; i++)
+-		out[i] = (s[i] >= 'a' && s[i] <= 'z') ? (char)(s[i] - 32) : s[i];
++	while (s[i]) {
++		int seq;
++		cu_cp(s + i, &seq);
++		if (i + (size_t)seq >= cap)	// no room for the whole character and its terminator
++			break;
++		for (int k = 0; k < seq; k++) {
++			char c = s[i + k];
++			out[i + k] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
++		}
++		i += (size_t)seq;
++	}
+ 	out[i] = 0;
+ }
+ 
+@@ -271,13 +301,77 @@
+ 	return &fc->g[c - 0x20];
+ }
+ 
++// Largest prefix of s in at most max bytes, never cutting a character in half
++static size_t cu_prefix(const char *s, size_t max)
++{
++	size_t i = 0;
++	while (s[i]) {
++		int seq;
++		cu_cp(s + i, &seq);
++		if (i + (size_t)seq > max)
++			break;
++		i += (size_t)seq;
++	}
++	return i;
++}
++
++// Start of the last whole character before n (n is a boundary of s)
++static size_t cu_prev(const char *s, size_t n)
++{
++	size_t i = 0, prev = 0;
++	while (i < n) {
++		int seq;
++		cu_cp(s + i, &seq);
++		if (i + (size_t)seq > n)
++			break;
++		prev = i;
++		i += (size_t)seq;
++	}
++	return prev;
++}
++
++#if CONFIG_LANG_ZH
++// A CJK character: the 16x16 glyph of the CJK face, or a box when the face has none (as gfx.c)
++static void cu_cjk_draw(int x, int y, uint32_t cp, color_t c)
++{
++	const uint8_t *g = cjk_font_glyph(cp);
++	if (g == NULL) {
++		gfx_rect(x + 1, y + 1, CJK_FONT_W - 2, CJK_FONT_H - 2, c);
++		return;
++	}
++	for (int r = 0; r < CJK_FONT_H; r++) {
++		const uint8_t *row = g + r * CJK_FONT_ROW_BYTES;
++		int run = -1;
++		for (int col = 0; col <= CJK_FONT_W; col++) {
++			bool on = col < CJK_FONT_W && (row[col >> 3] & (0x80u >> (col & 7))) != 0;
++			if (on && run < 0)
++				run = col;
++			else if (!on && run >= 0) {
++				gfx_hline(x + run, y + r, col - run, c);
++				run = -1;
++			}
++		}
++	}
++}
++#endif
++
+ static int cu_sw(const cu_sface_t *fc, const char *s)
+ {
+ 	int w = 0;
+-	for (; *s; s++) {
+-		const cu_sglyph_t *g = cu_glyph(fc, (uint8_t)*s);
++	while (*s) {
++		int seq;
++		uint32_t cp = cu_cp(s, &seq);
++#if CONFIG_LANG_ZH
++		if (cp > 0xFF) {	// a CJK glyph is 16 px wide in every face
++			w += CJK_FONT_W;
++			s += seq;
++			continue;
++		}
++#endif
++		const cu_sglyph_t *g = cu_glyph(fc, (uint8_t)cp);
+ 		if (g != NULL)
+ 			w += g->adv;
++		s += seq;
+ 	}
+ 	return w;
+ }
+@@ -296,10 +390,23 @@
+ // Draw s with its left edge at x on baseline y. Edges are mixed with what is already there
+ static int cu_draw(const cu_sface_t *fc, int x, int base, const char *s, color_t c)
+ {
+-	for (; *s; s++) {
+-		const cu_sglyph_t *g = cu_glyph(fc, (uint8_t)*s);
+-		if (g == NULL)
++	while (*s) {
++		int seq;
++		uint32_t cp = cu_cp(s, &seq);
++#if CONFIG_LANG_ZH
++		if (cp > 0xFF) {	// a CJK glyph, centered on the face's capital height
++			int top = base - (int)(fc->cap / 2) - (CJK_FONT_H / 2);
++			cu_cjk_draw(x, top, cp, c);
++			x += CJK_FONT_W;
++			s += seq;
+ 			continue;
++		}
++#endif
++		const cu_sglyph_t *g = cu_glyph(fc, (uint8_t)cp);
++		if (g == NULL) {
++			s += seq;
++			continue;
++		}
+ 		int bpr = (g->w * 2 + 7) / 8;
+ 		const uint8_t *row = fc->bits + g->off;
+ 		for (int r = 0; r < g->h; r++, row += bpr) {
+@@ -323,6 +430,7 @@
+ 			}
+ 		}
+ 		x += g->adv;
++		s += seq;
+ 	}
+ 	return x;
+ }
+@@ -349,13 +457,11 @@
+ 			}
+ 		}
+ 	}
+-	size_t n = strlen(shown);
+-	if (n > sizeof cu_buf.fit - 4)
+-		n = sizeof cu_buf.fit - 4;
++	size_t n = cu_prefix(shown, sizeof cu_buf.fit - 4);
+ 	memcpy(cu_buf.fit, shown, n);
+ 	cu_buf.fit[n] = 0;
+-	while (n > 1 && cu_sw(fc, cu_buf.fit) > max_w) {	// still too wide at the smallest face: cut, ending in dots
+-		n--;
++	while (n > 0 && cu_sw(fc, cu_buf.fit) > max_w) {	// still too wide at the smallest face: cut whole characters, ending in dots
++		n = cu_prev(shown, n);
+ 		memcpy(cu_buf.fit, shown, n);
+ 		memcpy(cu_buf.fit + n, "..", 3);
+ 	}
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -910,10 +910,12 @@
+ CLASSIC_DSTAR := $(wildcard $(CORE)/dstar/dstar_codeplug.c)
+ CLASSIC_DSTAR_FLAGS := $(if $(CLASSIC_DSTAR),-DCONFIG_DSTAR=1,)
+ uiFlowTestBubble uiFlowTestBubbleCompact: UIFLAGS += -DCONFIG_UI_BUBBLES=1 -DCONFIG_SPLASH_IMAGE=1 -DCONFIG_MDC1200=1
++# The Bubble text path draws the CJK face with CONFIG_LANG_ZH (custom_ui.inc); the test switches to Chinese itself.
++uiFlowTestBubble: UIFLAGS += -DCONFIG_LANG_ZH=1
+ uiFlowTestBubbleCompact: UIFLAGS += -DCONFIG_UI_BUBBLE_FONT=0
+ uiFlowTestBubble uiFlowTestBubbleCompact: $(CORE)/ui/custom_ui.inc
+-uiFlowTestClassic uiFlowTestBubble uiFlowTestBubbleCompact: uiFlowTest.c $(UIDEPS) $(CORE)/ui/factory_hub_art.inc
+-	$(CC) $(UIFLAGS) -DCONFIG_UI_KAWAII=1 -DCONFIG_FONT_AA=1 -DCONFIG_FONT_BIG=1 -DCONFIG_RSSI_GRAPH=1 -DCONFIG_M17=1 -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 $(CLASSIC_DSTAR_FLAGS) -o $@ uiFlowTest.c $(UIAPP) $(CLASSIC_DSTAR) $(if $(CLASSIC_DSTAR),$(CORE)/aprs/aprs_fmt.c,) -lz -lm
++uiFlowTestClassic uiFlowTestBubble uiFlowTestBubbleCompact: uiFlowTest.c $(UIDEPS) $(CJK) $(CORE)/ui/factory_hub_art.inc
++	$(CC) $(UIFLAGS) -DCONFIG_UI_KAWAII=1 -DCONFIG_FONT_AA=1 -DCONFIG_FONT_BIG=1 -DCONFIG_RSSI_GRAPH=1 -DCONFIG_M17=1 -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 $(CLASSIC_DSTAR_FLAGS) -o $@ uiFlowTest.c $(UIAPP) $(CJK) $(CLASSIC_DSTAR) $(if $(CLASSIC_DSTAR),$(CORE)/aprs/aprs_fmt.c,) -lz -lm
+ # Use the real splash-enabled scratch configuration in the simulator, too.
+ uiFlowTestClassicRam: uiFlowTest.c $(UIDEPS) $(CORE)/ui/factory_hub_art.inc
+ 	$(CC) $(UIFLAGS) -DCONFIG_SPLASH_IMAGE=1 -DCONFIG_UI_KAWAII=1 -DCONFIG_FONT_AA=1 -DCONFIG_FONT_BIG=1 -DCONFIG_RSSI_GRAPH=1 -DCONFIG_M17=1 -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 $(CLASSIC_DSTAR_FLAGS) -o $@ uiFlowTest.c $(UIAPP) $(CLASSIC_DSTAR) $(if $(CLASSIC_DSTAR),$(CORE)/aprs/aprs_fmt.c,) -lz -lm
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -3441,6 +3441,24 @@
+ 			}
+ 		}
+ 	}
++#if CONFIG_LANG_ZH
++	{
++		// A Chinese catalog in the Bubble style: the Saira text path draws the 16 px CJK face for a character, not its
++		// three UTF-8 bytes folded to Latin. The settings title (240x320) has ink at these points only through the CJK
++		// face; the byte-wise path left them background.
++		const int32_t zh = ('z' << 8) | 'h';
++		sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
++		ui_svc_setting_set(UI_SET_LANGUAGE, zh);
++		ui_apply_setting(UI_SET_LANGUAGE, zh);
++		if (!sim_run("ok 7 wait:300 expect:screen=settings", err, sizeof err) ||
++		    gfx_get_pixel(106, 36) != RGB565(255, 210, 231) ||
++		    gfx_get_pixel(130, 44) != RGB565(255, 210, 231)) {
++			printf("FAIL Bubble Chinese settings title: %s\n", err);
++			fails++;
++		}
++		sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
++	}
++#endif
+ 	if (!fails)
+ 		puts("Startup and loader photos, owner text and loader instructions passed in Bubble and Classic styles");
+ 	if (!fails)
