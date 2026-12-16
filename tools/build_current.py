@@ -670,6 +670,9 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'aprs-symbol-comment.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'my-radio-digital-identity.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'squelch-level-one.patch', cwd=tree)
+	# Spec: the codeplug keys 0x000A (zone scan), 0x000B (D-STAR suffix), 0x1E00 (zone priority) and 0x1F00 (P25 list
+	# members 33-64), so tools/check_keys.py agrees
+	run('git', 'apply', '--binary', PATCH_DIR / 'codeplug-key-docs.patch', cwd=tree)
 	if args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
