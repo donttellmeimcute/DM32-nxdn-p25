@@ -670,6 +670,9 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'aprs-symbol-comment.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'my-radio-digital-identity.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'squelch-level-one.patch', cwd=tree)
+	# Host UI simulator: uiSim --live (a script a line, the screen after each) and uiSimAll, every mode in the Bubble UI,
+	# for tools/ui_live.py
+	run('git', 'apply', '--binary', PATCH_DIR / 'sim-live.patch', cwd=tree)
 	if args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)

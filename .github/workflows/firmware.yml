@@ -133,6 +133,9 @@ jobs:
       - name: Check Factory Classic color layout
         run: make -C build/current/tests/host check-classic-ui
 
+      - name: Check the live UI simulator
+        run: python3 tools/ui_live.py --self-test
+
       - name: Check graphics, translations and split-duplex scheduling
         working-directory: build/current
         run: |
