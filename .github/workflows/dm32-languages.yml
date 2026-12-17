@@ -36,10 +36,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: donttellmeimcute/dm32-web-cps-flasher
-          ref: 246459bb6e63a2f0a791f6e5a3867ec8ee254936
+          ref: 647370fd6b90fd5b88326b8fbf0be564c6937b1d
           path: builder
           sparse-checkout: tools/languages
           persist-credentials: false
+      - name: Add DM32 labels introduced after the pinned language builder
+        run: git -C builder apply "$GITHUB_WORKSPACE/integration/dm32-language-labels.patch"
       - name: Pin the release and all its variants
         id: catalog
         env:
@@ -51,6 +53,8 @@ jobs:
           presets=$(python3 builder/tools/languages/prepare_release.py manifests builder "$tag")
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "presets=$presets" >> "$GITHUB_OUTPUT"
+      - name: Generate all language tables before starting the preset builds
+        run: python3 tools/check_language_packs.py builder
       - uses: actions/upload-artifact@v4
         with:
           name: dm32-language-sources
