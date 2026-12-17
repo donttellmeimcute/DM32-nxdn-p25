@@ -282,6 +282,8 @@ def prepare(tree, dstar=False, data_rx=False):
 	shutil.copyfile(ROOT / 'experimental/sonde/imet.h', tree / 'core/aprs/imet.h')
 	if data_rx:
 		shutil.copyfile(ROOT / 'experimental/data-rx/data_rx.h', tree / 'core/radio/data_rx.h')
+	else:
+		shutil.copyfile(ROOT / 'experimental/ais/ais_rx.h', tree / 'core/radio/ais_rx.h')
 	run('git', 'apply', '--binary', PATCH_DIR / 'imet-sonde-rx.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'issue127-131-139-dmr.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'issue125-pin-migration.patch', cwd=tree)
@@ -692,7 +694,6 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
 	else:
 		# AIS: the ships heard on the two marine data channels, from the discriminator at 32 kHz
-		shutil.copyfile(ROOT / 'experimental/ais/ais_rx.h', tree / 'core/radio/ais_rx.h')
 		run('git', 'apply', '--binary', PATCH_DIR / 'ais-rx.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Pack the final generated UI assets, without dropping languages or visual styles.
