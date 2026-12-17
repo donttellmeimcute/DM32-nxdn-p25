@@ -684,6 +684,8 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-reply-diagnostics.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'nxdn-scrambler-refresh.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'rename-contact.patch', cwd=tree)
+	# DMR position request: the answer in Settings > Location > Position format (UTM, MGRS, ...), not only degrees
+	run('git', 'apply', '--binary', PATCH_DIR / 'lrrp-position-format.patch', cwd=tree)
 	if not args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'dm32-ysf-budget.patch', cwd=tree)
 	if args.extended_fm or args.extended_tx:
