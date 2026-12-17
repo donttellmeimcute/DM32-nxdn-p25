@@ -45,7 +45,8 @@ They do not follow a trunked system in the background.
 ## Validation
 
 Run `python3 tools/build_current.py --monitor-cw-tests-only` for the native
-decoder tests. The Phase 2 build also runs them. The fixtures exercise
+decoder tests. The Phase 2 build also runs them. ACARS is also decoded from
+audio captured on a DM-32UV (`acars_dm32_audio.h`). The fixtures exercise
 timing offsets, polarity, bad checksums, audio loss, BCH correction and
 both rectangular and raised-cosine D8PSK signals. The host tests in the
 prepared Phase 2 tree also exercise the radio state machine and menu.
