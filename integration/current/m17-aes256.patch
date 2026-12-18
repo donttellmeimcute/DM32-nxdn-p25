@@ -1,0 +1,1431 @@
+diff --git a/core/m17/m17_aes.c b/core/m17/m17_aes.c
+new file mode 100644
+index 0000000..6a3591a
+--- /dev/null
++++ b/core/m17/m17_aes.c
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Copyright (c) 2026 lyra XE1POC
++// M17 AES-256 counter-mode voice encryption (m17_aes.h)
++#include "config.h"
++#if CONFIG_AIR_AES	// the whole file
++#include "m17_aes.h"
++#include "crypto/air_nonce.h"
++
++#include <string.h>
++
++void m17_aes_crypt(const uint8_t key[M17_AES_KEY_BYTES], const uint8_t nonce[M17_AES_NONCE_BYTES], uint16_t fn,
++		   uint8_t data[AES_BLOCK_BYTES])
++{
++	uint8_t block[AES_BLOCK_BYTES];
++
++	// Table 3.14: timestamp and random data form bits 127-16 (the META field), FN bits 15-0. Bit 15 of the FN sent on
++	// air is the last-frame mark, not a counter bit (3.2.2: the effective frame counter is 15 bits).
++	memcpy(block, nonce, M17_AES_NONCE_BYTES);
++	block[14] = (uint8_t)((fn >> 8) & 0x7Fu);
++	block[15] = (uint8_t)fn;
++	aes256_encrypt_block(key, block, block);
++	for (unsigned i = 0; i < AES_BLOCK_BYTES; i++)
++		data[i] ^= block[i];
++	memset(block, 0, sizeof block);
++}
++
++void m17_aes_nonce(const uint8_t key[M17_AES_KEY_BYTES], uint32_t now_ms, uint32_t timestamp_s,
++		   uint8_t nonce[M17_AES_NONCE_BYTES])
++{
++	uint8_t r[AES_BLOCK_BYTES];
++
++	air_nonce(key, now_ms, r);
++	nonce[0] = (uint8_t)(timestamp_s >> 24);
++	nonce[1] = (uint8_t)(timestamp_s >> 16);
++	nonce[2] = (uint8_t)(timestamp_s >> 8);
++	nonce[3] = (uint8_t)timestamp_s;
++	memcpy(nonce + 4, r, M17_AES_NONCE_BYTES - 4);
++	memset(r, 0, sizeof r);
++}
++
++#endif
+diff --git a/core/m17/m17_aes.h b/core/m17/m17_aes.h
+new file mode 100644
+index 0000000..0c37007
+--- /dev/null
++++ b/core/m17/m17_aes.h
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Copyright (c) 2026 lyra XE1POC
++// M17 voice encryption with AES-256 (CONFIG_AIR_AES; docs/spec/m17.md 4, docs/spec/air-encryption.md 9), as the M17
++// Protocol Specification 2.2.0 defines it (3.2.2 AES): AES-256 in counter mode over each 16-octet stream frame, with
++// the 128-bit counter made of the 112-bit META nonce and the 15-bit frame number in its low 16 bits.
++#ifndef M17_AES_H
++#define M17_AES_H
++
++#include <stdint.h>
++#include "crypto/aes256.h"
++
++#define M17_AES_NONCE_BYTES	14u	// META: timestamp (4) and random data (10)
++#define M17_AES_KEY_BYTES	AES256_KEY_BYTES
++// The radio's own keyring has no on-air algorithm for M17; 0x4D ('M') tags its local traffic-key records
++#define M17_AES_ALG		0x4Du
++
++// Encrypt or decrypt one 16-octet stream frame. fn is the frame's 15-bit frame number (bit 15, the last-frame mark,
++// is ignored): the counter is nonce (14 octets) then fn, big endian, with the top bit clear
++void m17_aes_crypt(const uint8_t key[M17_AES_KEY_BYTES], const uint8_t nonce[M17_AES_NONCE_BYTES], uint16_t fn,
++		   uint8_t data[AES_BLOCK_BYTES]);
++
++// A nonce for a new transmission: timestamp_s seconds since 2020-01-01T00:00:00Z, big endian, then 80 random-looking
++// bits from air_nonce() (air_nonce.h), which never repeat under one key across boots while the epoch changes
++void m17_aes_nonce(const uint8_t key[M17_AES_KEY_BYTES], uint32_t now_ms, uint32_t timestamp_s,
++		   uint8_t nonce[M17_AES_NONCE_BYTES]);
++
++#endif
+diff --git a/core/m17/m17_codeplug.c b/core/m17/m17_codeplug.c
+index 9538c81..9f34f6e 100644
+--- a/core/m17/m17_codeplug.c
++++ b/core/m17/m17_codeplug.c
+@@ -51,12 +51,21 @@ void m17_conv_decode(const uint8_t *b, int len, m17_conv_t *out)
+ 	m17_callsign_unpack(dest, out->dest);
+ 	if (out->dest[0] == '\0')
+ 		strcpy(out->dest, M17_DEST_ALL);
++	out->aes = len >= (int)M17_CP_BASE_LEN + 1 && (b[M17_CP_BASE_LEN] & M17_CP_ENC_AES) != 0;
++	out->kid = out->aes && len >= (int)M17_CP_ENC_LEN ?
++		(uint16_t)(b[M17_CP_BASE_LEN + 1] | b[M17_CP_BASE_LEN + 2] << 8) : 0u;
+ }
+ 
+ void m17_conv_encode(const m17_conv_t *c, uint8_t out[M17_CP_CONV_LEN])
+ {
++	memset(out, 0, M17_CP_CONV_LEN);
+ 	out[0] = (uint8_t)(c->can & M17_CP_CAN_MASK);
+ 	m17_callsign_pack(c->dest[0] ? c->dest : M17_DEST_ALL, out + 1);
++	out[M17_CP_BASE_LEN] = c->aes ? M17_CP_ENC_AES : 0u;
++	if (c->aes) {
++		out[M17_CP_BASE_LEN + 1] = (uint8_t)c->kid;
++		out[M17_CP_BASE_LEN + 2] = (uint8_t)(c->kid >> 8);
++	}
+ }
+ 
+ void m17_source_load(char out[M17_CALLSIGN_LEN + 1])
+diff --git a/core/m17/m17_codeplug.h b/core/m17/m17_codeplug.h
+index 49f97f9..5004ce5 100644
+--- a/core/m17/m17_codeplug.h
++++ b/core/m17/m17_codeplug.h
+@@ -10,13 +10,18 @@
+ #include "codeplug/codeplug.h"
+ #include "m17/m17_frame.h"
+ 
+-#define M17_CP_CONV_LEN		10u	// byte 0 bits 0-3 CAN, bits 4-7 0; bytes 1-9 the destination
++#define M17_CP_BASE_LEN		10u	// byte 0 bits 0-3 CAN, bits 4-7 0; bytes 1-9 the destination
++#define M17_CP_ENC_LEN		13u	// plus byte 10 encryption flags, bytes 11-12 key ID (little endian)
++#define M17_CP_CONV_LEN		M17_CP_ENC_LEN
++#define M17_CP_ENC_AES		0x01u	// byte 10: AES-256 on (docs/spec/air-encryption.md 9); shorter blocks are clear
+ #define M17_CP_IDENTITY_LEN	9u	// the source call sign
+ #define M17_CP_CAN_MASK		0x0Fu
+ 
+ typedef struct {
+ 	uint8_t can;				// channel access number, 0-15: what is sent and what is played
+ 	char dest[M17_CALLSIGN_LEN + 1];	// NUL-terminated, M17_DEST_ALL (broadcast) when unset
++	bool aes;				// AES-256 on this channel (local keyring ID; M17 carries no key ID on air)
++	uint16_t kid;				// its key ID in the keyring (0-65535)
+ } m17_conv_t;
+ 
+ // 9 ASCII characters, space padded; a byte outside the printable range reads as a space, trailing spaces are trimmed
+diff --git a/core/m17/m17_engine.c b/core/m17/m17_engine.c
+index b111d00..72a2c51 100644
+--- a/core/m17/m17_engine.c
++++ b/core/m17/m17_engine.c
+@@ -62,12 +62,18 @@ static void view_call(m17_engine_t *e)
+ 	view_end(e);
+ }
+ 
+-// What is played: a stream of 3200 bit/s voice in the clear, of our CAN (or any, rx_can M17_CAN_ANY)
++// What is played: a stream of 3200 bit/s voice in the clear, or AES-256 when the channel asks for it and has the key,
++// of our CAN (or any, rx_can M17_CAN_ANY)
+ static bool wanted(const m17_engine_t *e)
+ {
+ 	uint16_t t = e->call.type;
++	bool crypto = M17_TYPE_ENC(t) == M17_ENC_NONE;
+ 
+-	return e->call.have_lsf && (t & M17_TYPE_STREAM) && M17_TYPE_DT(t) == M17_DT_VOICE && M17_TYPE_ENC(t) == 0 &&
++#if CONFIG_AIR_AES
++	if (M17_TYPE_ENC(t) == M17_ENC_AES && M17_TYPE_SUB(t) == M17_SUB_AES256 && e->cfg.aes && e->cfg.aes_key)
++		crypto = true;
++#endif
++	return e->call.have_lsf && (t & M17_TYPE_STREAM) && M17_TYPE_DT(t) == M17_DT_VOICE && crypto &&
+ 	       (e->cfg.rx_can == M17_CAN_ANY || M17_TYPE_CAN(t) == e->cfg.rx_can);
+ }
+ 
+@@ -219,8 +225,16 @@ static void rx_frame(const air_frame_t *f, void *ctx)
+ 		judge(e);
+ 	}
+ 	e->call.frames++;
+-	if (e->played && e->hooks.rx_voice)
+-		e->hooks.rx_voice(e->st.data, e->ctx);
++	if (e->played && e->hooks.rx_voice) {
++		uint8_t data[M17_STREAM_BYTES];
++
++		memcpy(data, e->st.data, sizeof data);
++#if CONFIG_AIR_AES
++		if (M17_TYPE_ENC(e->call.type) == M17_ENC_AES)
++			m17_aes_crypt(e->cfg.aes_key, e->lsf + 14, e->st.fn, data);
++#endif
++		e->hooks.rx_voice(data, e->ctx);
++	}
+ 	if (e->st.fn & 0x8000u)
+ 		call_end(e);	// the last frame of the stream
+ }
+@@ -278,6 +292,10 @@ static void tx_fill(void *ctx)
+ 				} else {
+ 					return;
+ 				}
++#if CONFIG_AIR_AES
++				if (e->cfg.aes && e->cfg.aes_key)
++					m17_aes_crypt(e->cfg.aes_key, e->tx_nonce, e->tx_fn, data);
++#endif
+ 				m17_stream_frame(e->tx_lsf, (uint8_t)(e->tx_fn % 6u), (uint16_t)(e->tx_fn | (last ? 0x8000u : 0)),
+ 						 data, e->tx_syms);
+ 				e->tx_fn = (uint16_t)((e->tx_fn + 1u) & 0x7FFFu);
+@@ -339,8 +357,19 @@ bool m17_engine_tx_prepare(m17_engine_t *e)
+ 	if (!air_session_is_open(&e->session) || !(e->session.fit & AIR_FIT_TX))
+ 		return false;
+ 	if (air_session_tx_state(&e->session) == AIR_TX_IDLE) {
+-		m17_lsf_t l = { .dst = e->cfg.dst, .src = e->cfg.src, .type = M17_TYPE_VOICE(e->cfg.tx_can) };
+-
++		m17_lsf_t l = { .dst = e->cfg.dst, .src = e->cfg.src };
++
++#if CONFIG_AIR_AES
++		if (e->cfg.aes) {
++			// Encryption asked for and not possible: nothing goes out, in the clear least of all
++			if (e->cfg.aes_key == NULL || !e->hooks.tx_nonce ||
++			    !e->hooks.tx_nonce(e->tx_nonce, e->ctx))
++				return false;
++			l.type = M17_TYPE_VOICE_AES256(e->cfg.tx_can);
++			memcpy(l.meta, e->tx_nonce, M17_AES_NONCE_BYTES);
++		} else
++#endif
++			l.type = M17_TYPE_VOICE(e->cfg.tx_can);
+ 		m17_lsf_pack(&l, e->tx_lsf);
+ 		__atomic_store_n(&e->tx_stop, STOP_NONE, __ATOMIC_RELAXED);
+ 		__atomic_store_n(&e->tx_empty, 0, __ATOMIC_RELAXED);
+diff --git a/core/m17/m17_engine.h b/core/m17/m17_engine.h
+index cb52b29..0b97416 100644
+--- a/core/m17/m17_engine.h
++++ b/core/m17/m17_engine.h
+@@ -11,8 +11,12 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
++#include "config.h"
+ #include "air/air_session.h"
+ #include "m17_frame.h"
++#if CONFIG_AIR_AES
++#include "m17_aes.h"
++#endif
+ 
+ #define M17_CAN_ANY		0xFFu	// rx_can: every channel access number
+ 
+@@ -39,6 +43,11 @@ typedef struct {
+ 	uint8_t rx_can;			// M17_CAN_ANY, or 0-15: calls with another CAN stay silent
+ 	uint8_t tx_can;
+ 	uint64_t src, dst;		// the addresses sent (m17_addr_encode, m17_dest_encode)
++#if CONFIG_AIR_AES
++	const uint8_t *aes_key;		// this channel's AES-256 key (32 octets, valid while the engine runs), or NULL
++	uint16_t aes_kid;		// its local keyring ID (M17 carries no key ID on air)
++	bool aes;			// the channel asks AES-256: TX encrypted, RX plays AES-256 calls with key
++#endif
+ } m17_engine_cfg_t;
+ 
+ typedef struct {
+@@ -49,6 +58,11 @@ typedef struct {
+ 	void (*rx_end)(void *ctx);
+ 	// Transmit, from the provider's task: the next 16 bytes, false when none are ready. NULL: every frame is silent
+ 	bool (*tx_voice)(uint8_t data[M17_STREAM_BYTES], void *ctx);
++#if CONFIG_AIR_AES
++	// An encrypted transmission is about to start (cfg.aes), from the task that starts it: a fresh META nonce. False
++	// when none can be made, PTT is refused (never clear instead)
++	bool (*tx_nonce)(uint8_t nonce[M17_AES_NONCE_BYTES], void *ctx);
++#endif
+ } m17_engine_hooks_t;
+ 
+ typedef struct {
+@@ -66,6 +80,10 @@ typedef struct {
+ 	air_session_t session;
+ 	m17_engine_cfg_t cfg;
+ 	m17_engine_hooks_t hooks;
++#if CONFIG_AIR_AES
++	uint8_t aes_key[M17_AES_KEY_BYTES];	// room for the channel's key, which the radio core loads (cfg.aes_key points here)
++	uint8_t tx_nonce[M17_AES_NONCE_BYTES];	// this transmission's META nonce
++#endif
+ 	void *ctx;
+ 	// Receive: what the head hook decoded of the frame in hand, for rx_frame
+ 	m17_work_t work;
+diff --git a/core/m17/m17_frame.h b/core/m17/m17_frame.h
+index 591fec1..0467d11 100644
+--- a/core/m17/m17_frame.h
++++ b/core/m17/m17_frame.h
+@@ -48,11 +48,17 @@
+ #define M17_DT_VOICE		2u	// 3200 bit/s Codec 2
+ #define M17_DT_VOICE_DATA	3u	// 1600 bit/s Codec 2 + data
+ #define M17_TYPE_ENC(t)		(((t) >> 3) & 3u)
++#define M17_TYPE_SUB(t)		(((t) >> 5) & 3u)
+ #define M17_TYPE_CAN(t)		(((t) >> 7) & 15u)
++#define M17_ENC_NONE		0u
++#define M17_ENC_AES		2u	// Table 3.5: 10 binary
++#define M17_SUB_AES256		2u	// Table 3.13: 10 binary; 0 AES-128, 1 AES-192
+ // Two 3200 bit/s Codec 2 frames of silence: what the encoder makes of silent blocks once settled (m17VoiceTest decodes
+ // it). All-zero bits are no silence: they decode at speech level
+ #define M17_C2_SILENCE		{ 0x01, 0x00, 0x09, 0x43, 0x9C, 0xE4, 0x21, 0x08, 0x01, 0x00, 0x09, 0x43, 0x9C, 0xE4, 0x21, 0x08 }
+ #define M17_TYPE_VOICE(can)	((uint16_t)(M17_TYPE_STREAM | (M17_DT_VOICE << 1) | (((can) & 15u) << 7)))
++#define M17_TYPE_VOICE_AES256(can) \
++	((uint16_t)(M17_TYPE_VOICE(can) | (M17_ENC_AES << 3) | (M17_SUB_AES256 << 5)))
+ #define M17_CAN_MAX		15u
+ 
+ typedef struct {
+diff --git a/core/m17/m17_voice.c b/core/m17/m17_voice.c
+index e761a01..0450c9f 100644
+--- a/core/m17/m17_voice.c
++++ b/core/m17/m17_voice.c
+@@ -129,7 +129,7 @@ static bool tx_voice(uint8_t data[M17_STREAM_BYTES], void *ctx)
+ 	return true;
+ }
+ 
+-static const m17_engine_hooks_t hooks = { rx_start, rx_voice, rx_end, tx_voice };
++static const m17_engine_hooks_t hooks = { .rx_start = rx_start, .rx_voice = rx_voice, .rx_end = rx_end, .tx_voice = tx_voice };
+ 
+ // Charge late blocks against one PCM period of slack and let faster blocks repay it. Limit a persistently slow
+ // codec so the higher-priority audio task cannot starve the radio and UI.
+diff --git a/core/radio/radio_m17.c b/core/radio/radio_m17.c
+index b90b409..4f0b57e 100644
+--- a/core/radio/radio_m17.c
++++ b/core/radio/radio_m17.c
+@@ -12,6 +12,13 @@
+ #include "m17/m17_codeplug.h"
+ #include "m17/m17_voice.h"
+ #include "codeplug/codeplug_modes.h"
++#if CONFIG_AIR_AES
++#include "m17/m17_aes.h"
++#include "codeplug/codeplug_records.h"
++#include "codeplug/codeplug_tag.h"
++#include "crypto/air_nonce.h"
++#include "hal_time.h"
++#endif
+ 
+ // M17's memory while it runs: the engine, then Codec 2's arena, then the codec's stack. Where the vocoder lends its
+ // code window (HAL_VOCODER_WINDOW: idle while no DMR voice runs, and M17 is no DMR voice) M17 keeps no RAM of its
+@@ -102,7 +109,7 @@ void radio_m17_monitor(bool on)
+ // The engine's configuration for channel ch at number (0: the VFO): a live stored M17 channel's tag, else the settings
+ static void params(const channel_t *ch, uint16_t number, m17_engine_cfg_t *c)
+ {
+-	m17_conv_t cv = { .can = set.can };
++	m17_conv_t cv = { .can = set.can, .aes = set.aes, .kid = set.kid };
+ 	char src[M17_CALLSIGN_LEN + 1];
+ 
+ 	strcpy(cv.dest, set.dest);
+@@ -113,8 +120,40 @@ static void params(const channel_t *ch, uint16_t number, m17_engine_cfg_t *c)
+ 	c->rx_can = monitor ? M17_CAN_ANY : cv.can;
+ 	c->src = m17_addr_encode(src);
+ 	c->dst = m17_dest_encode(cv.dest);
++#if CONFIG_AIR_AES
++	c->aes = cv.aes;
++	c->aes_kid = cv.kid;
++	c->aes_key = NULL;
++#endif
++}
++
++#if CONFIG_AIR_AES
++// The channel's AES-256 key from the keyring (system 0xFF, algorithm M17_AES_ALG, the channel's key ID) into the
++// engine's own room. Not in the keyring: the engine gets none, so encrypted calls stay silent and encrypted PTT is
++// refused. Radio task (it reads the codeplug)
++static void load_key(m17_engine_t *e, m17_engine_cfg_t *cfg)
++{
++	cfg->aes_key = NULL;
++	memset(e->aes_key, 0, sizeof e->aes_key);
++	if (!cfg->aes)
++		return;
++	if (codeplug_traffic_key(CODEPLUG_SYSTEM_NONE, M17_AES_ALG, cfg->aes_kid, e->aes_key, M17_AES_KEY_BYTES) ==
++	    (int)M17_AES_KEY_BYTES)
++		cfg->aes_key = e->aes_key;
+ }
+ 
++// A fresh META nonce for an encrypted transmission (air_nonce.h); no wall clock is available, so the timestamp field
++// is 0 and the 80 random bits from air_nonce carry uniqueness across boots
++static bool tx_nonce(uint8_t nonce[M17_AES_NONCE_BYTES], void *ctx)
++{
++	(void)ctx;
++	if (eng == NULL || eng->cfg.aes_key == NULL)
++		return false;
++	m17_aes_nonce(eng->cfg.aes_key, hal_millis(), 0, nonce);
++	return true;
++}
++#endif
++
+ bool radio_m17_begin(const channel_t *ch, uint16_t number)
+ {
+ 	m17_engine_cfg_t cfg;
+@@ -138,12 +177,21 @@ bool radio_m17_begin(const channel_t *ch, uint16_t number)
+ 	run = board.vocoder->call_on_stack;
+ #endif
+ 	m17VoiceBegin(mem + ENG_BYTES, M17_VOICE_ARENA, run, top, board.air->now_us);
+-	if (!m17_engine_begin(eng, board.air, &cfg, m17VoiceHooks(), NULL)) {
++	m17_engine_hooks_t hooks = *m17VoiceHooks();
++#if CONFIG_AIR_AES
++	hooks.tx_nonce = tx_nonce;
++#endif
++	if (!m17_engine_begin(eng, board.air, &cfg, &hooks, NULL)) {
+ 		m17VoiceEnd();
+ 		eng = NULL;
+ 		mem_put();
+ 		return false;
+ 	}
++#if CONFIG_AIR_AES
++	// (the engine's memory is cleared at its begin: the key goes in after, with the settings that point at it)
++	load_key(eng, &cfg);
++	m17_engine_set(eng, &cfg);
++#endif
+ 	return true;
+ }
+ 
+@@ -175,6 +223,9 @@ void radio_m17_apply(const channel_t *ch, uint16_t number)
+ 	if (eng == NULL || m17_engine_tx_state(eng) != AIR_TX_IDLE)
+ 		return;
+ 	params(ch, number, &cfg);
++#if CONFIG_AIR_AES
++	load_key(eng, &cfg);
++#endif
+ 	m17_engine_set(eng, &cfg);
+ }
+ 
+@@ -193,6 +244,7 @@ bool radio_m17_poll(radio_m17_view_t *v)
+ 		n = *v;		// the last call heard stays
+ 		n.flags = 0;
+ 		n.tx = AIR_TX_IDLE;
++		n.tx_aes_ready = false;
+ 		strcpy(n.talk, set.dest);
+ 		n.tx_can = set.can;
+ 	} else {
+@@ -204,9 +256,16 @@ bool radio_m17_poll(radio_m17_view_t *v)
+ 			n.flags |= RADIO_M17_RX;
+ 		if (ev.rx_active && ev.rx_played)
+ 			n.flags |= RADIO_M17_PLAYED;
++		if (ev.rx_active && M17_TYPE_ENC(ev.rx.type) == M17_ENC_AES)
++			n.flags |= RADIO_M17_ENC;
+ 		if (ev.rx.late)
+ 			n.flags |= RADIO_M17_LATE;
+ 		n.tx = ev.tx;
++#if CONFIG_AIR_AES
++		n.tx_aes_ready = eng->cfg.aes && eng->cfg.aes_key != NULL;
++#else
++		n.tx_aes_ready = false;
++#endif
+ 		n.can = (uint8_t)M17_TYPE_CAN(ev.rx.type);
+ 		n.tx_can = eng->cfg.tx_can;
+ 		strcpy(n.src, ev.rx.src);
+@@ -284,6 +343,11 @@ static uint8_t m17_tx_fault(void)
+ 		return TXDENY_CPU;
+ 	air_tx_state_t tx = m17_engine_tx_state(eng);
+ 	if (tx == AIR_TX_IDLE) {
++#if CONFIG_AIR_AES
++		// Encryption asked for without its key: refuse PTT, never send in the clear instead
++		if (eng->cfg.aes && eng->cfg.aes_key == NULL)
++			return TXDENY_REFUSED;
++#endif
+ 		char source[M17_CALLSIGN_LEN + 1];
+ 		m17_source_load(source);
+ 		eng->cfg.src = m17_addr_encode(source);
+diff --git a/core/radio/radio_m17.h b/core/radio/radio_m17.h
+index 4a0ca0a..f14bd00 100644
+--- a/core/radio/radio_m17.h
++++ b/core/radio/radio_m17.h
+@@ -21,6 +21,8 @@
+ typedef struct {
+ 	uint8_t can;				// 0-15
+ 	char dest[M17_CALLSIGN_LEN + 1];	// "ALL" when unset
++	bool aes;				// AES-256 on this channel (local keyring ID; M17 has no key ID on air)
++	uint16_t kid;				// its key ID in the keyring (0-65535)
+ } radio_m17_settings_t;
+ 
+ // view flags
+@@ -29,11 +31,13 @@ typedef struct {
+ #define RADIO_M17_PLAYED	0x04u	// ... and passes the squelch (its voice plays)
+ #define RADIO_M17_LATE		0x08u	// ... was entered without its LSF
+ #define RADIO_M17_SLOW		0x10u	// Codec 2 can't keep up on this core: voice off, PTT refused (m17VoiceSlow)
++#define RADIO_M17_ENC		0x20u	// ... is AES-256 encrypted
+ 
+ // The radio view's part (radio_view_t.m17): the call heard now, or the last one
+ typedef struct {
+ 	uint8_t flags;		// RADIO_M17_*
+ 	uint8_t tx;		// air_tx_state_t of the engine
++	bool tx_aes_ready;	// an active AES-256 voice configuration has its key
+ 	uint8_t can;		// the CAN of the call heard
+ 	uint8_t tx_can;		// the CAN in force for transmission
+ 	uint16_t fit;		// what the board's provider gives M17 (AIR_FIT_*), 0: nothing
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 7d215ff..8047bd3 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -38,6 +38,9 @@
+ #include "p25/p25_aes.h"
+ #include "nxdn/nxdn.h"
+ #include "nxdn/nxdn_codeplug.h"
++#if CONFIG_M17
++#include "m17/m17_aes.h"
++#endif
+ #endif
+ #if CONFIG_HOTSPOT || (CONFIG_USB_NETWORK && CONFIG_HOSTLINK)
+ #include "hostlink/hostlink.h"
+@@ -1697,6 +1700,12 @@ static bool vfo_key_ring(uint8_t t, uint8_t *alg, uint8_t *bytes, uint16_t *lo,
+ 			*alg = NXDN_CIPHER_AES;
+ 			*lo = 0;
+ 			*hi = NXDN_CP_KID_MAX;
++#if CONFIG_M17
++		} else if (view->ch.mode == RADIO_MODE_M17) {
++			*alg = M17_AES_ALG;
++			*lo = 0;
++			*hi = UINT16_MAX;
++#endif
+ 		} else {
+ 			*alg = DMR_AES_ALG;
+ 		}
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 052fe52..9c2bf95 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -31,6 +31,9 @@
+ #include "dmr/dmrAes.h"
+ #include "p25/p25_aes.h"
+ #include "nxdn/nxdn.h"
++#if CONFIG_M17
++#include "m17/m17_aes.h"
++#endif
+ #endif
+ #if CONFIG_NXDN_SCRAMBLER && !CONFIG_AIR_AES
+ #include "codeplug/codeplug_records.h"
+@@ -3048,6 +3051,10 @@ static int32_t ced_aes_id(void)
+ #if CONFIG_NXDN
+ 	if (ced_is_nxdn(&ced_ch))
+ 		return ced_air.nxdn.aes ? ced_air.nxdn.kid : -1;
++#endif
++#if CONFIG_M17
++	if (ced_is_m17(&ced_ch))
++		return ced_air.m17.aes ? ced_air.m17.kid : -1;
+ #endif
+ 	return -1;
+ }
+@@ -3060,6 +3067,10 @@ static int32_t ced_aes_step(int32_t id, int dir)
+ #if CONFIG_NXDN
+ 	if (ced_is_nxdn(&ced_ch))
+ 		return codeplug_aes_key_step(NXDN_CIPHER_AES, id, dir, 0, NXDN_CP_KID_MAX);
++#endif
++#if CONFIG_M17
++	if (ced_is_m17(&ced_ch))
++		return codeplug_aes_key_step(M17_AES_ALG, id, dir, 0, UINT16_MAX);
+ #endif
+ 	return -1;
+ }
+@@ -3083,6 +3094,13 @@ static void ced_aes_set(int32_t id)
+ 		return;
+ 	}
+ #endif
++#if CONFIG_M17
++	if (ced_is_m17(&ced_ch)) {
++		ced_air.m17.aes = id >= 0;
++		ced_air.m17.kid = id >= 0 ? (uint16_t)id : 0;
++		return;
++	}
++#endif
+ }
+ #endif
+ #endif
+@@ -3174,7 +3192,9 @@ static bool ced_air_changed(uint8_t r)
+ #endif
+ #if CONFIG_M17
+ 	if (ced_is_m17(&ced_ch))
+-		return r == CE_CODE ? a->m17.can != b->m17.can : r == CE_DEST && strcmp(a->m17.dest, b->m17.dest) != 0;
++		return r == CE_CODE ? a->m17.can != b->m17.can :
++		       r == CE_AES ? a->m17.aes != b->m17.aes || (a->m17.aes && a->m17.kid != b->m17.kid) :
++		       r == CE_DEST && strcmp(a->m17.dest, b->m17.dest) != 0;
+ #endif
+ 	(void)a;
+ 	(void)b;
+@@ -3199,7 +3219,7 @@ static bool ced_changed(uint8_t r)
+ #if CONFIG_P25 || CONFIG_NXDN || CONFIG_YSF || CONFIG_DSTAR
+ 	if (r == CE_CODE || r == CE_RATE || r == CE_LOW_DEV || r == CE_DEST || r == CE_TRUNK || r == CE_NXDN_SCRAMBLER ||
+ 	    (r >= CE_URCALL && r <= CE_RPT2) ||
+-	    (r == CE_AES && (ced_is_p25(&ced_ch) || ced_is_nxdn(&ced_ch))))
++	    (r == CE_AES && (ced_is_p25(&ced_ch) || ced_is_nxdn(&ced_ch) || ced_is_m17(&ced_ch))))
+ 		return ced_air_changed(r);
+ #endif
+ 	const uint8_t *a = (const uint8_t *)&ced_ch + ced_fields[r].off, *b = (const uint8_t *)&ced_orig + ced_fields[r].off;
+@@ -3340,9 +3360,13 @@ static void ced_air_read(uint16_t number, const channel_t *ch)
+ 			radio_m17_settings(&s);
+ 			c->can = s.can;
+ 			strcpy(c->dest, s.dest);
++			c->aes = s.aes;
++			c->kid = s.kid;
+ 		} else if (!m17_conv_load(number, ch, c)) {
+ 			c->can = 0;
+ 			strcpy(c->dest, M17_DEST_ALL);
++			c->aes = false;
++			c->kid = 0;
+ 		}
+ 	}
+ #endif
+@@ -3610,7 +3634,7 @@ static void ced_build(void)
+ 	bool nfm = board_nfm_rx_only(ced_ch.rx_hz);
+ 	ced_n = 0;
+ 	for (uint8_t r = 0; r < CE_COUNT; r++) {
+-		if (r == CE_AES && (!CONFIG_AIR_AES || into || !(p25 || nxdn)))
++		if (r == CE_AES && (!CONFIG_AIR_AES || into || !(p25 || nxdn || m17)))
+ 			continue;
+ #if CONFIG_P25
+ 		// DES-OFB is provisioned in the CPS and preserved during edits on the radio.
+@@ -4038,7 +4062,7 @@ static void chinfo_item(uint16_t i, ui_item_t *it)
+ 		if (editing)
+ 			id = ced_val_or(id);
+ 		if (id < 0)
+-			sb_str(&b, ced_is_p25(ch) || ced_is_nxdn(ch) ?
++			sb_str(&b, ced_is_p25(ch) || ced_is_nxdn(ch) || ced_is_m17(ch) ?
+ 				TR(VALUE_OFF, "Off") : TR(CHAN_VALUE_RADIO_DEFAULT, "Radio's"));
+ 		else if (ced_is_p25(ch))
+ 			sb_hex(&b, (uint32_t)id, 4);
+@@ -4820,6 +4844,14 @@ static bool ced_key_kind(void)
+ 			ced_key_hi = NXDN_CP_KID_MAX;
+ 			return true;
+ 		}
++#endif
++#if CONFIG_M17
++		if (ced_is_m17(&ced_ch)) {
++			ced_key_alg = M17_AES_ALG;
++			ced_key_lo = 0;
++			ced_key_hi = UINT16_MAX;
++			return true;
++		}
+ #endif
+ 		return false;
+ #if CONFIG_NXDN_SCRAMBLER
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 8ab273a..84fe96e 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -727,6 +727,11 @@ bool ui_voice_lock_for_tx(const radio_view_t *v)
+ 	case RADIO_MODE_NXDN:
+ 		return (v->nxdn.flags & RADIO_NXDN_ON) && v->nxdn.tx_aes_ready &&
+ 		       (v->state != RS_TX || v->nxdn.tx == AIR_TX_ON || v->nxdn.tx == AIR_TX_ENDING);
++#endif
++#if CONFIG_M17
++	case RADIO_MODE_M17:
++		return (v->m17.flags & RADIO_M17_ON) && v->m17.tx_aes_ready &&
++		       (v->state != RS_TX || v->m17.tx == AIR_TX_ON || v->m17.tx == AIR_TX_ENDING);
+ #endif
+ 	default:
+ 		return false;
+@@ -3473,6 +3478,8 @@ static bool m17_caller_visible(const radio_view_t *v)
+ 
+ static void sb_m17_caller(sbuf_t *b, const radio_view_t *v)
+ {
++	if ((v->m17.flags & (RADIO_M17_ENC | RADIO_M17_PLAYED)) == (RADIO_M17_ENC | RADIO_M17_PLAYED))
++		sb_str(b, "AES ");
+ 	sb_str(b, v->m17.src);
+ 	if (v->m17.dst[0]) {
+ 		sb_str(b, " " GLYPH_ARROW " ");
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 8a4d4e8..dfa2ff5 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -1514,6 +1514,8 @@ static bool m17_save_now(uint16_t number, const channel_t *ch, const m17_conv_t
+ 	radio_m17_settings(&s);
+ 	conv.can = s.can;
+ 	strcpy(conv.dest, s.dest);
++	conv.aes = s.aes;
++	conv.kid = s.kid;
+ 	if (given != NULL)
+ 		conv = *given;
+ 	if (ch != &job_ch)
+diff --git a/docs/spec/air-encryption.md b/docs/spec/air-encryption.md
+index 3f7851a..7c462d6 100644
+--- a/docs/spec/air-encryption.md
++++ b/docs/spec/air-encryption.md
+@@ -3,14 +3,15 @@
+ 
+ # Voice encryption of the air modes (`CONFIG_AIR_AES`)
+ 
+-P25 and NXDN conventional channels can send their voice encrypted with AES-256 and play calls encrypted with the same
+-key. DMR supports AES-128, AES-256 and ARC4-40 as privacy key types (8), but only in a build with an air-framed mode
++P25, NXDN and M17 conventional channels can send their voice encrypted with AES-256 and play calls encrypted with the
++same key. DMR supports AES-128, AES-256 and ARC4-40 as privacy key types (8), but only in a build with an air-framed mode
+ (P25, NXDN or YSF): `CONFIG_AIR_AES` follows `CONFIG_AIR`, so the DMR + FM variant has no AES engine. There a DMR channel
+ that names AES-256, AES-128 or ARC4-40 can't play encrypted calls (shown as encrypted, not played) and is refused PTT
+ with "Mode: not in this build" (`tx_check`, #338). Basic Privacy works in every build. The AES cipher is in `core/crypto`
+ (FIPS 197, checked against its vectors), the P25 part in `core/p25/p25_aes.c`
+-and `p25_call.c`, the NXDN part in `core/nxdn/nxdn_aes.c` and `nxdn_call.c`. Where the law forbids encryption (amateur
+-frequencies in most countries) the owner leaves a channel's key off: nothing here is on until a channel says so.
++and `p25_call.c`, the NXDN part in `core/nxdn/nxdn_aes.c` and `nxdn_call.c`, and the M17 part in `core/m17/m17_aes.c`
++and `m17_engine.c` (9). Where the law forbids encryption (amateur frequencies in most countries) the owner leaves a
++channel's key off: nothing here is on until a channel says so.
+ 
+ **Status.** Both keystreams follow the standards' layout. NXDN matches the 32 encrypted voice channels of the
+ standard's own test vector (TS 1-D 7.2.1.3); P25 matches the masks OP25 computes for one key and indicator
+@@ -164,7 +165,7 @@ Traffic key records ([channel-modes.md](channel-modes.md) 5.4) with **system 0xF
+ | Offset | Size | Field |
+ |---|---|---|
+ | 0 | 1 | System: 0xFF |
+-| 1 | 1 | Algorithm: 0x84 for P25, 3 for NXDN, 0x24 for DMR AES-128, 0x25 for DMR AES-256, 0x21 for DMR Enhanced Privacy |
++| 1 | 1 | Algorithm: 0x84 for P25, 3 for NXDN, 0x4D for M17 (local keyring only; M17 carries no key ID on air), 0x24 for DMR AES-128, 0x25 for DMR AES-256, 0x21 for DMR Enhanced Privacy |
+ | 2 | 2 | Key ID, little endian |
+ | 4 | 1 | Flags (0) |
+ | 5 | 16, 32 or 5 | AES-128, AES-256 or ARC4-40 key |
+@@ -199,12 +200,13 @@ matching algorithm, ID and key length when the channel is tuned.
+ | Test | What |
+ |---|---|
+ | `aesTest` | AES-128 and AES-256 against FIPS 197 C.1/C.3, and OFB-AES256 against SP 800-38A F.4.5 |
++| `m17Test` | M17 AES-256 CTR known answers (OpenSSL), nonce layout, encrypted engine TX/RX, wrong/missing key, late entry, clear call on an AES channel, refused TX without a key or nonce |
+ | `voiceCipherTest` | P25: the MI LFSR and the 18 frame masks of a superframe against OP25's. NXDN: the 32 VCH of TS 1-D 7.2.1.3 from the TS 1-A tone pattern, the IV LFSR, a corrected channel error, the VCALL_IV layout |
+ | `p25EngineTestAes` | An encrypted call over many superframes in order; a wrong key; another key id; no key; PTT refused without a key; a late entry |
+ | `dmrAesTest` | DMR: the AES-128 PI parameters from a stock DM-32UV report and its OpenSSL OFB keystream, three superframes of a public AES-256 recording, a superframe lost and told by the slot counter, TX to RX, late entry (the next MI in the AMBE bits, Golay-corrected) |
+ | `dmrCallTestAes` | DMR through the call stack: the PI header after the voice LC headers, encrypted bursts the key decrypts, a receiver with the key ID plays them, another key ID or no key never does, the key ID without its key refuses PTT, late entry (burst F's single block and the superframe's MI fragments start a receiver that never heard the PI header; another key ID or no single block stays silent) |
+ | `nxdnEngineTestAes` | The same at 4800 and 9600 bit/s; the late entry decrypts from the next session, every frame right |
+-| `radioCoreTestP25`, `radioCoreTestNxdn` | A stored channel with AES and a keyring: plays, another key id is silent, PTT sends encrypted (a far radio with the key hears it, one without does not), a key missing from the keyring refuses PTT |
++| `radioCoreTestP25`, `radioCoreTestNxdn`, `radioCoreTestM17` | A stored channel with AES and a keyring: plays, another key id is silent, PTT sends encrypted (a far radio with the key hears it, one without does not), a key missing from the keyring refuses PTT |
+ | `p25CodeplugTest`, `nxdnCodeplugTest`, `site/tests/modes.test.mjs` | The channel block bytes (shared vectors) and the keyring records |
+ 
+ ## 8. DMR privacy
+@@ -258,3 +260,22 @@ algorithms share the burst-position and late-entry checks and use separate keyri
+ AES-256 was checked against a public recording over 10 superframes. For AES-128, a stock radio report supplied
+ ALG 0x24, key ID 98 and the PI and late-entry parameters. The host tests compare the derived keystream with OpenSSL
+ and simulate both receive paths. Over-the-air interoperability of this build remains unverified. [Stock capture report](https://github.com/donttellmeimcute/DM32-nxdn-p25/issues/47#issuecomment-7050380617)
++
++## 9. M17 (`CODEPLUG_KIND_M17`)
++
++M17 stream-mode voice follows the M17 Protocol Specification 2.2.0, 3.2.2: AES-CTR with a 256-bit key.
++
++| Item | Rule |
++|---|---|
++| TYPE | bits 3-4 encryption type `10₂` (AES), bits 5-6 subtype `10₂` (256-bit) |
++| Counter | 128 bits: the 14-octet META field (112-bit nonce) then the 15-bit frame number, big endian, with the last-frame mark bit 15 clear |
++| Nonce | META = 32-bit timestamp (seconds since 2020-01-01 UTC) then 80 random bits. TX takes a fresh nonce per transmission from `m17_aes_nonce()` (timestamp 0 on the radio; `air_nonce()` supplies the random part) |
++| Payload | Each 16-octet stream frame is XORed with AES-256(counter); Codec 2 silence fillers are encrypted too |
++| Channel | The M17 tag's byte 10 bit 0 enables AES-256; bytes 11-12 select the local keyring ID (0-65535). A 10-byte or shorter block is clear |
++| Keyring | Algorithm `0x4D` (`M17_AES_ALG`) in the radio's own keyring (system 0xFF), 32-octet key. The algorithm and ID are local only: M17 has no on-air key ID |
++| Receive | Clear calls always play; AES-256 calls play only with AES enabled and the key loaded, decrypted from the LSF META nonce and each frame's FN. Other encryption or key lengths stay silent; a missing key leaves calls silent |
++| Late entry | The six LICH chunks rebuild the LSF including META; decryption starts with the frame after the LSF is complete |
++| No key | An AES channel whose keyring key is absent refuses PTT (`TXDENY_REFUSED`), never clear |
++
++Known-answer AES-CTR vectors are in `tests/host/m17Test.c`; encrypted TX/RX and late entry are covered by `m17Test`
++and `radioCoreTestM17`. On-air interoperability with another M17 implementation is unverified.
+diff --git a/docs/spec/m17.md b/docs/spec/m17.md
+index 48787ef..eb44ea1 100644
+--- a/docs/spec/m17.md
++++ b/docs/spec/m17.md
+@@ -4,10 +4,11 @@
+ 
+ # M17
+ 
+-M17 stream mode voice on a channel: `core/m17` (frames, engine, voice), `core/radio/radio_m17.c` (the radio core's
++M17 stream mode voice on a channel: `core/m17` (frames, engine, voice, AES), `core/radio/radio_m17.c` (the radio core's
+ side) and Codec 2 at 3200 bit/s (`core/codec2`, vendored, LGPL-2.1). Built with `CONFIG_M17` (off by default,
+ [build-config.md](../build-config.md)); it runs on the air interface ([air-interface.md](air-interface.md)) of an
+-air-framed mode, so it needs `P25`, `NXDN` or `YSF` too.
++air-framed mode, so it needs `P25`, `NXDN` or `YSF` too. AES-256 encryption follows the M17 Protocol Specification
++2.2.0 (3.2.2) and needs `CONFIG_AIR_AES` ([air-encryption.md](air-encryption.md)).
+ 
+ Source: the M17 Protocol Specification (spec.m17project.org; the document is GFDL-1.3). Nothing here comes from
+ another implementation. Section names in the code's comments are the specification's chapter names.
+@@ -23,10 +24,11 @@ modem (section 8).
+ | Part | State |
+ |---|---|
+ | Stream mode voice, 3200 bit/s Codec 2, no encryption | receive and transmit |
++| Stream mode voice, AES-256 (AES-CTR, nonce in META, keyring key) | receive and transmit |
+ | LSF, LICH late entry (the LSF rebuilt from six chunks) | receive and transmit |
+ | CAN squelch, digital monitor (every CAN) | receive |
+-| META field | sent as zeros, not read |
+-| Packet mode, BERT, 1600 bit/s voice + data, encryption, signed streams | not written: such a call is heard (the view shows it) and stays silent |
++| META field | zeros when clear; the 112-bit AES nonce when encrypted; not read as ECD data when encrypted |
++| Packet mode, BERT, 1600 bit/s voice + data, signed streams, other encryption types/key lengths | not written: such a call is heard (the view shows it) and stays silent |
+ 
+ ## 2. Physical layer
+ 
+@@ -65,7 +67,7 @@ takes either pulse (m17Test models both).
+ | Interleaver | Type 3 bit x to Type 4 bit (45x + 92x^2) mod 368 |
+ | Randomizer | payload bit k XOR bit 7 - k % 8 of byte (k / 8) % 46 of the specification's sequence |
+ | CRC | polynomial 0x5935, initial 0xFFFF, MSB first, no final XOR; over the 30 LSF bytes it gives 0 |
+-| TYPE | bit 0 stream, bits 1-2 data type (2 voice), 3-4 encryption, 5-6 subtype, 7-10 CAN, 11 signed |
++| TYPE | bit 0 stream, bits 1-2 data type (2 voice), 3-4 encryption type (`10₂` AES-256 only; clear is 0), 5-6 subtype (`10₂` = 256-bit AES; META type when clear), 7-10 CAN, 11 signed |
+ | Address | base-40, the first character least significant (`m17_addr_encode`); 0xFFFFFFFFFFFF broadcast, shown and stored as `ALL`; a leading `#` is a hash address (below) |
+ 
+ Address ranges (`m17_addr_encode`, `m17_addr_decode`):
+@@ -103,8 +105,14 @@ The head hook (`m17_engine.c`) sees each whole frame (the interleaver spreads th
+ | Without a sync, inside a call | as a stream frame, up to three in a row |
+ 
+ A call starts with an LSF frame, or with a stream frame (late entry): then the LSF is rebuilt from the six LICH
+-chunks and checked by its CRC. It is played when it is stream mode, data type voice, not encrypted, and its CAN is the
+-channel's (any CAN with digital monitor). A frame with FN bit 15, an EoT, or three frames without a sync end it.
++chunks and checked by its CRC. It is played when it is stream mode, data type voice, either clear or AES-256 on a
++channel with AES enabled and its key loaded in the keyring, and its CAN is the channel's (any CAN with digital
++monitor). An encrypted call whose key is missing, or another encryption type/key length, is heard (the view shows its
++fields and `RADIO_M17_ENC`) and stays silent. AES-256, as in 3.2.2 of the specification, is AES-CTR over each 16-octet
++stream frame: the counter is the 14-byte META nonce then the frame's 15-bit FN, big endian, with the last-frame bit
++15 clear; the plaintext stream contents (including Codec 2 silence fillers) are XORed on transmit and receive. The
++stream META cycle repeats the nonce in its LICH chunks, so late entry decrypts from the frame after the six chunks. A
++frame with FN bit 15, an EoT, or three frames without a sync end it.
+ 
+ ## 5. Codeplug
+ 
+@@ -115,24 +123,32 @@ the safe stand-in (DMR, receive only) as for the other modes.
+ |---|---|---|
+ | 0 | 1 | Bits 0-3 CAN (0-15), bits 4-7 0 (kept by the editor) |
+ | 1 | 9 | Destination, ASCII, space padded; all spaces reads as `ALL` (broadcast) |
++| 10 | 1 | Bit 0 AES-256 on; bits 1-7 0 (kept by the editor). Blocks of 10 bytes or shorter are clear |
++| 11 | 2 | Key ID in the local keyring (0-65535, little endian); M17 carries no key ID on air. Zeroed when clear |
+ 
+-A zeroed or missing block is CAN 0, destination `ALL`. Radio-wide record (key 0x0A00 + 7): the source call sign, 9
++A zeroed or missing block is CAN 0, destination `ALL`, clear. The keyring record for M17 uses the local algorithm ID
++`0x4D` (`M17_AES_ALG`, not sent on air), a key ID 0-65535 and a 32-octet AES-256 key ([air-encryption.md](air-encryption.md)
++4 and 9). Radio-wide record (key 0x0A00 + 7): the source call sign, 9
+ ASCII characters; blank, the radio's name (the CPS call sign) is sent. Call signs are upper-cased; a character
+ outside the M17 alphabet is sent as a space. PTT reads the current identity and refuses a reserved zero source address.
+ A destination may start with `#` (a hash address, section 1: `#PARROT`, `#FINLAND`); the `#` is stored as its ASCII
+ byte like any other character, so it takes one of the 9, and the Codeplug Editor accepts it in the first place of a
+ destination only. The radio's text entry types `#` on key 0.
+ 
+-The VFO and a channel made M17 for now use the RAM settings (CAN 0, destination `ALL`). The radio's channel editor
+-has M17 on the Mode row, with CAN and Destination rows; a save writes the tag as YSF's does
+-([ysf-codeplug.md](ysf-codeplug.md) 2.4). The Quick menu's Code and Dest tiles do not change M17's CAN or destination
+-yet.
++The VFO and a channel made M17 for now use the RAM settings (CAN 0, destination `ALL`, clear). The radio's channel editor
++has M17 on the Mode row, with CAN, Destination and AES-256 key rows; `*` on the key row types a key ID and key into the
++keyring. A save writes the tag as YSF's does ([ysf-codeplug.md](ysf-codeplug.md) 2.4). In the Codeplug Editor the M17
++channel has an AES-256 key selector listing installed `M17 AES-256` keys from the Radio tab's keyring. The Quick menu's
++Code and Dest tiles do not change M17's CAN or destination yet.
+ 
+ ## 6. Radio core and voice
+ 
+ `radio_m17.c` fills the air modes' `radio_air_ops_t` (PTT, time-out and release as for P25, NXDN and YSF) and
+-`radio_view_t.m17` (the call heard, what PTT calls, the CAN sent). The home screen shows the destination on the talk
+-line and `CAN n` on the chips line.
++`radio_view_t.m17` (the call heard, what PTT calls, the CAN sent, and whether AES is active with its key ready). The home
++screen shows the destination on the talk line, `CAN n` on the chips line and the padlock when an AES channel has its key
++loaded; a decrypted AES call shows `AES` before the caller. On transmit `radio_m17.c` asks for a fresh 14-octet META
++nonce from `m17_aes_nonce()` (`air_nonce()` for the 80 random bits; the timestamp field is 0 because the radio has no
++wall clock). An AES channel without its key in the keyring refuses PTT (`TXDENY_REFUSED`) rather than sending clear.
+ 
+ Voice (`m17_voice.c`, the shape of `p25Voice.c`): one 8-byte Codec 2 frame per 20 ms audio block, two per stream
+ frame; playback starts with four frames queued. With no encoder frame ready the engine sends Codec 2 silence
+@@ -173,10 +189,10 @@ either way. The spectral synthesis decoder remains for a build short of flash or
+ 
+ | Test | Covers |
+ |---|---|
+-| `tests/host/m17Test.c` | the specification's CRC vectors and address example; LSF and stream frames through the FEC with symbol errors, hard and soft; LICH late entry; EoT; noise; two engines on made-up providers (a call, late entry, CAN squelch, digital monitor, a slow encoder, an abort); a call through the soft modem at RRC 0.5 and 0.2 with noise |
++| `tests/host/m17Test.c` | the specification's CRC vectors and address example; LSF and stream frames through the FEC with symbol errors, hard and soft; LICH late entry; EoT; noise; two engines on made-up providers (a call, late entry, CAN squelch, digital monitor, a slow encoder, an abort); AES-256 CTR known answers and nonce layout, encrypted TX/RX, wrong/missing key, late entry, clear calls on an AES channel, refused TX without key/nonce; a call through the soft modem at RRC 0.5 and 0.2 with noise |
+ | `tests/host/m17VoiceTest.c` | Codec 2 in its arena and alternate stack; synthetic voice encoded to stream frames and decoded at about the same level; 120 Hz pitch/voicing fields; silence; reference Codec 2 payloads, no floating-point/libm dependency in the fixed codec objects; same-call RX recovery and the TX deadline cutoff. `m17VoiceTest` with the high-fidelity decoder, `m17VoiceTestUp` with the spectral synthesis decoder |
+ | `tests/host/codec2HifiDecTest.c` | the high-fidelity decoder against the floating-point one (core/codec2 built a third time, without `CODEC2_FIXED_3200`), frame by frame on the same bits with the same random phases (`codec2_srand`): synthetic voices (pitch 85 to 300 Hz, moving formants, fricative noise, silence, a loud vowel) through the reference encoder: SNR median 56 dB, 10th percentile 53 dB, log-spectral distance 0.06 dB mean (pass: 45 dB, 35 dB, 0.3 dB); 1024 random frames: SNR median 52 dB, 10th percentile 43 dB, 0.10 dB mean (pass: 40, 30, 0.3); near-silent frames within 3 LSB rms; the engine's silence frame; the harmonic count equal to the float computation for every Wo |
+-| `tests/host/radioCoreTest.c` (`radioCoreTestM17`, `radioCoreTestM17Up`) | a stored M17 channel through the radio core, with each decoder: PTT heard by a far engine with the channel's fields, the far radio heard, another CAN silent |
++| `tests/host/radioCoreTest.c` (`radioCoreTestM17`, `radioCoreTestM17Up`) | a stored M17 channel through the radio core, with each decoder: PTT heard by a far engine with the channel's fields, the far radio heard, another CAN silent; an AES-256 channel with keyring key encrypted TX/RX, missing key silent and PTT refused |
+ | `site/tests/modes.test.mjs` | the editor's kind 7 module |
+ 
+ ## 8. Not verified
+@@ -189,3 +205,6 @@ either way. The spectral synthesis decoder remains for a build short of flash or
+ - Codec 2 voice quality on the radio's microphone and speaker paths (the microphone level into the encoder), and an
+   audible comparison with the reference encoder. Real speech samples have been checked on the host, but the integer
+   encoder is not bit-exact and no formal listening test has been done.
++- AES-256 interoperability with another M17 implementation has not been tested on air; the AES-CTR vectors are checked
++  against OpenSSL. The nonce timestamp field is 0 (no wall clock on the radio), relying on the air_nonce random part for
++  uniqueness.
+diff --git a/site/i18n/en.json b/site/i18n/en.json
+index 3cacfe3..765226b 100644
+--- a/site/i18n/en.json
++++ b/site/i18n/en.json
+@@ -2085,6 +2085,7 @@
+  "editor.keys.title": "Traffic keys",
+  "editor.keys.intro": "Add a key for the mode and select its ID on the channel. Both radios need the same ID and key. Codeplug exports omit keys.",
+  "editor.keys.alg.p25": "P25 AES-256",
++ "editor.keys.alg.m17": "M17 AES-256",
+  "editor.keys.alg.p25adp": "P25 ADP (ARC4-40)",
+  "editor.keys.alg.p25des": "P25 DES-OFB",
+  "editor.keys.alg.nxdn": "NXDN AES-256",
+@@ -2336,10 +2337,14 @@
+  "editor.ysf.up": "Uplink call sign",
+  "editor.ysf.up_help": "The uplink call sign, sent on a repeater's uplink.",
+  "editor.problem.ysf_dest_chars": "Use up to 10 printable ASCII characters.",
++ "editor.m17.aes": "AES-256 encryption",
++ "editor.m17.aes_help": "Sends encrypted (M17 AES-CTR, AES-256) and plays AES-256 calls encrypted with the key. Where the law forbids encryption (amateur bands in most countries), leave it off.",
+  "editor.m17.can": "Channel access number (CAN)",
+  "editor.m17.can_help": "0 to 15: what is sent, and the only CAN heard (digital monitor hears every CAN).",
+  "editor.m17.dest": "Destination",
+  "editor.m17.dest_help": "The call sign or reflector called, up to 9 characters. Blank or ALL: broadcast.",
++ "editor.m17.key_id": "Key ID (0-65535)",
++ "editor.m17.key_id_help": "Local keyring key ID used for this M17 channel. M17 has no on-air key ID.",
+  "editor.m17.src": "Source call sign",
+  "editor.m17.src_help": "Your call sign, sent on every M17 transmission. Blank: the radio's name.",
+  "editor.problem.m17_call_chars": "Use up to 9 characters: A-Z, 0-9, - / . and space.",
+diff --git a/site/i18n/es.json b/site/i18n/es.json
+index 3a93980..94ed036 100644
+--- a/site/i18n/es.json
++++ b/site/i18n/es.json
+@@ -2085,6 +2085,7 @@
+  "editor.keys.title": "Claves de tráfico",
+  "editor.keys.intro": "Añade una clave para el modo y selecciona su ID en el canal. Ambas radios necesitan el mismo ID y la misma clave. Las exportaciones del codeplug omiten las claves.",
+  "editor.keys.alg.p25": "P25 AES-256",
++ "editor.keys.alg.m17": "M17 AES-256",
+  "editor.keys.alg.p25adp": "P25 ADP (ARC4-40)",
+  "editor.keys.alg.p25des": "P25 DES-OFB",
+  "editor.keys.alg.nxdn": "NXDN AES-256",
+@@ -2336,10 +2337,14 @@
+  "editor.ysf.up": "Indicativo de subida",
+  "editor.ysf.up_help": "El indicativo de subida, enviado en la subida del repetidor.",
+  "editor.problem.ysf_dest_chars": "Usa hasta 10 caracteres ASCII imprimibles.",
++ "editor.m17.aes": "Cifrado AES-256",
++ "editor.m17.aes_help": "Envía cifrado (M17 AES-CTR, AES-256) y reproduce llamadas AES-256 cifradas con la clave. Donde la ley prohíbe el cifrado (bandas de aficionados en la mayoría de los países), déjalo apagado.",
+  "editor.m17.can": "Número de acceso al canal (CAN)",
+  "editor.m17.can_help": "0 a 15: el que se envía y el único CAN que se escucha (el monitor digital escucha todos).",
+  "editor.m17.dest": "Destino",
+  "editor.m17.dest_help": "El indicativo o reflector llamado, hasta 9 caracteres. Vacío o ALL: difusión.",
++ "editor.m17.key_id": "ID de clave (0-65535)",
++ "editor.m17.key_id_help": "ID de clave local del llavero usada para este canal M17. M17 no lleva ID de clave en el aire.",
+  "editor.m17.src": "Indicativo de origen",
+  "editor.m17.src_help": "Tu indicativo, enviado en cada transmisión M17. Vacío: el nombre de la radio.",
+  "editor.problem.m17_call_chars": "Usa hasta 9 caracteres: A-Z, 0-9, - / . y espacio.",
+diff --git a/site/static/js/codeplug/channelmodes.js b/site/static/js/codeplug/channelmodes.js
+index 5eb1d4e..4095b31 100644
+--- a/site/static/js/codeplug/channelmodes.js
++++ b/site/static/js/codeplug/channelmodes.js
+@@ -550,6 +550,7 @@ export const KEY_RING_SYSTEM = 0xFF;			// "no system": the radio's own keyring
+ // The algorithms the editor knows: P25's ALGID and NXDN's cipher type, the key id's range and how it is written
+ export const KEY_ALGS = [
+ 	{ alg: 0x84, token: "p25", idMax: 0xFFFF, hex: true },
++	{ alg: 0x4D, token: "m17", idMax: 0xFFFF, hex: false },	// M17 AES-256, local keyring only (no on-air key ID)
+ 	{ alg: 0xAA, token: "p25adp", idMax: 0xFFFF, hex: true, bytes: 5, feature: "P25_ADP" },
+ 	{ alg: 0x81, token: "p25des", idMax: 0xFFFF, hex: true, bytes: 8, feature: "P25_DES" },
+ 	{ alg: 3, token: "nxdn", idMax: 63, hex: false },
+diff --git a/site/static/js/codeplug/mode_m17.js b/site/static/js/codeplug/mode_m17.js
+index f09a162..a8297c0 100644
+--- a/site/static/js/codeplug/mode_m17.js
++++ b/site/static/js/codeplug/mode_m17.js
+@@ -5,9 +5,9 @@
+ // The channel holds its channel access number (CAN) and the destination; the source call sign is the radio's own (the
+ // radio-wide record).
+ 
+-import { u8, grow } from "./modebytes.js";
++import { u8, u16, put16, grow } from "./modebytes.js";
+ 
+-export const CAN_MAX = 15, CALLSIGN_LEN = 9, DEST_ALL = "ALL";
++export const CAN_MAX = 15, CALLSIGN_LEN = 9, DEST_ALL = "ALL", AES_ENC = 1;
+ // The M17 alphabet (base-40 addresses): letters, digits, '-', '/', '.' and space; lower case reads as upper case
+ const ALPHABET = /^[A-Za-z0-9\-/. ]*$/;
+ // A destination may also be a hash address: '#' and up to 8 characters of the alphabet ("#PARROT")
+@@ -30,16 +30,20 @@ function packCall(v, off, s) {
+ 	}
+ }
+ 
+-// --- Conventional channel: byte 0 bits 0-3 the CAN, bytes 1-9 the destination ---
++// --- Conventional channel: byte 0 bits 0-3 the CAN, bytes 1-9 the destination, byte 10 AES flag (bit 0), bytes 11-12
++// key ID (little endian, local keyring only: M17 carries no key ID on air); shorter blocks are clear ---
+ 
+ export function decodeConv(b) {
+-	return { can: u8(b, 0) & CAN_MAX, dest: unpackCall(b, 1) || DEST_ALL };
++	const enc = (u8(b, 10) & AES_ENC) !== 0;
++	return { can: u8(b, 0) & CAN_MAX, dest: unpackCall(b, 1) || DEST_ALL, aes: enc, keyId: enc ? u16(b, 11) : 0 };
+ }
+ 
+ export function encodeConv(p, prev = null) {
+-	const v = grow(prev, 1 + CALLSIGN_LEN);
++	const v = grow(prev, 13);
+ 	v[0] = (v[0] & ~CAN_MAX) | (p.can & CAN_MAX);
+ 	packCall(v, 1, !p.dest ? DEST_ALL : p.dest);
++	v[10] = (v[10] & ~AES_ENC) | (p.aes ? AES_ENC : 0);
++	put16(v, 11, p.aes ? (p.keyId ?? 0) & 0xFFFF : 0);
+ 	return v;
+ }
+ 
+@@ -66,12 +70,14 @@ export const m17Kind = {
+ 	defaultTx: true,
+ 	recordFields: [],
+ 	flags: {},
+-	newParams: () => ({ can: 0, dest: DEST_ALL }),
++	newParams: () => ({ can: 0, dest: DEST_ALL, aes: false, keyId: 0 }),
+ 	decode: decodeConv,
+ 	encode: encodeConv,
+ 	fields: () => [
+ 		{ key: "can", label: "editor.m17.can", type: "int", min: 0, max: CAN_MAX, help: "editor.m17.can_help" },
+ 		{ key: "dest", label: "editor.m17.dest", type: "text", blank: DEST_ALL, help: "editor.m17.dest_help" },
++		{ key: "aes", label: "editor.m17.aes", type: "bool", help: "editor.m17.aes_help" },
++		{ key: "keyId", label: "editor.m17.key_id", type: "int", min: 0, max: 0xFFFF, help: "editor.m17.key_id_help" },
+ 	],
+ 	validate(c, p, problem) {
+ 		if (!callOk(p.dest, DEST_ALPHABET)) problem.warn("dest", "m17_call_chars");
+diff --git a/site/static/js/editor/views.js b/site/static/js/editor/views.js
+index 6645163..e5b839e 100644
+--- a/site/static/js/editor/views.js
++++ b/site/static/js/editor/views.js
+@@ -172,7 +172,7 @@ export function bulkColumns(table, m, t, { rows = [], ...opts } = {}) {
+ 	if (table !== "channels" || rows.length === 0) return out;
+ 	const first = rows[0];
+ 	const token = first.kind ? kindRow(first.kind)?.token.toLowerCase() : first.mode;
+-	const alg = ["dmr", "p25", "nxdn"].includes(token) ? KEY_ALGS.find((a) => a.token === token) : undefined;
++	const alg = ["dmr", "p25", "nxdn", "m17"].includes(token) ? KEY_ALGS.find((a) => a.token === token) : undefined;
+ 	if (!alg || !rows.every((r) => first.kind ? r.kind === first.kind : !r.kind && r.mode === "dmr")) return out;
+ 	const dmr = !first.kind;
+ 	if (dmr) out.push({
+diff --git a/site/tests/channel-aes.test.mjs b/site/tests/channel-aes.test.mjs
+index 31d3f62..1ff800a 100644
+--- a/site/tests/channel-aes.test.mjs
++++ b/site/tests/channel-aes.test.mjs
+@@ -11,14 +11,16 @@ test("channel AES picks matching IDs, including zero, and survives codeplug enco
+ 	const dmr = newChannel({ name: "DMR", mode: "dmr", rxHz: 433000000, txHz: 433000000 });
+ 	const p25 = newChannel({ name: "P25", rxHz: 433000000, txHz: 433000000 });
+ 	const nxdn = newChannel({ name: "NXDN", rxHz: 433000000, txHz: 433000000 });
++	const m17 = newChannel({ name: "M17", rxHz: 433000000, txHz: 433000000 });
+ 	setKind(model, p25, 2);
+ 	setKind(model, nxdn, 4);
+-	model.channels.push(dmr, p25, nxdn);
++	setKind(model, m17, 7);
++	model.channels.push(dmr, p25, nxdn, m17);
+ 	const key = "AB".repeat(32);
+-	model.keyring = [{ alg: 0x25, id: 7, key }, { alg: 0x84, id: 65535, key }, { alg: 3, id: 0, key }];
++	model.keyring = [{ alg: 0x25, id: 7, key }, { alg: 0x84, id: 65535, key }, { alg: 3, id: 0, key }, { alg: 0x4D, id: 9, key }];
+ 	const fields = channelForm(model, (s) => s);
+ 	fields.find((f) => f.key === "dmrPrivacy").set(dmr, DMR_PRIV.aes);
+-	for (const [channel, name, id] of [[dmr, "dmrPrivacyKey", 7], [p25, "k2.encryption", "aes:65535"], [nxdn, "k4.aes", 0]]) {
++	for (const [channel, name, id] of [[dmr, "dmrPrivacyKey", 7], [p25, "k2.encryption", "aes:65535"], [nxdn, "k4.aes", 0], [m17, "k7.aes", 9]]) {
+ 		const f = fields.find((field) => field.key === name);
+ 		assert.ok(f.show(channel));
+ 		assert.deepEqual(f.options(channel).map(([keyId]) => keyId), [null, id]);
+@@ -33,6 +35,8 @@ test("channel AES picks matching IDs, including zero, and survives codeplug enco
+ 	assert.equal(restored.channels[1].params.keyId, 65535);
+ 	assert.equal(restored.channels[2].params.aes, true);
+ 	assert.equal(restored.channels[2].params.keyId, 0);
++	assert.equal(restored.channels[3].params.aes, true);
++	assert.equal(restored.channels[3].params.keyId, 9);
+ 
+ 	model.keyring = [];
+ 	const field = fields.find((f) => f.key === "k2.encryption");
+diff --git a/site/tests/modes.test.mjs b/site/tests/modes.test.mjs
+index 6ac8a8d..9e2f58b 100644
+--- a/site/tests/modes.test.mjs
++++ b/site/tests/modes.test.mjs
+@@ -650,38 +650,43 @@ test("YSF: offered with the radio's feature", () => {
+ import * as m17 from "../static/js/codeplug/mode_m17.js";
+ 
+ test("M17: channel and the source call sign round-trip; ALL and blanks; unknown bytes are kept", () => {
+-	assert.deepEqual(m17.decodeConv(new Uint8Array(0)), { can: 0, dest: "ALL" });
+-	assert.deepEqual(m17.decodeConv(Uint8Array.from([0xF7])), { can: 7, dest: "ALL" });
+-	assert.equal(hexOf(m17.encodeConv({ can: 5, dest: "" })), "05414C4C202020202020");
+-	assert.equal(hexOf(m17.encodeConv({ can: 15, dest: "m17-m17 c" })), "0F4D31372D4D31372043");
++	assert.deepEqual(m17.decodeConv(new Uint8Array(0)), { can: 0, dest: "ALL", aes: false, keyId: 0 });
++	assert.deepEqual(m17.decodeConv(Uint8Array.from([0xF7])), { can: 7, dest: "ALL", aes: false, keyId: 0 });
++	assert.equal(hexOf(m17.encodeConv({ can: 5, dest: "" })), "05414C4C202020202020000000");
++	assert.equal(hexOf(m17.encodeConv({ can: 15, dest: "m17-m17 c" })), "0F4D31372D4D31372043000000");
+ 	const m = empty();
+ 	const a = newChannel({ name: "M17 Refl", rxHz: 433475000, txHz: 433475000 });
+ 	m.channels.push(a);
+ 	numberAll(m);
+ 	setKind(m, a, 7);
+-	assert.deepEqual(a.params, { can: 0, dest: "ALL" });
++	assert.deepEqual(a.params, { can: 0, dest: "ALL", aes: false, keyId: 0 });
+ 	a.params = { can: 9, dest: "M17-M17 C" };
+ 	m.modeSettings[7] = { src: "XE1ABC" };
+ 	const img = encode(m);
+ 	const d = decode(img);
+ 	const b = d.channels.find((c) => c.name === "M17 Refl");
+ 	assert.equal(b.kind, 7);
+-	assert.deepEqual(b.params, { can: 9, dest: "M17-M17 C" });
++	assert.deepEqual(b.params, { can: 9, dest: "M17-M17 C", aes: false, keyId: 0 });
+ 	assert.equal(b.tagTx, true);
+ 	assert.equal(b.rxOnly, true, "the record is the safe stand-in");
+ 	assert.deepEqual(d.modeSettings[7], { src: "XE1ABC" });
+ 	assert.deepEqual(encode(d).bytes, img.bytes);
+ 	const e = area(img);
+ 	const key = MODE_KEY.tag + b.number - 1;
+-	assert.equal(hexOf(decodeTag(getValue(e, key)).params), "094D31372D4D31372043");
++	assert.equal(hexOf(decodeTag(getValue(e, key)).params), "094D31372D4D31372043000000");
+ 	assert.equal(hexOf(getValue(e, MODE_KEY.setting + 7)), "584531414243202020");
+ 	// the reserved bits of byte 0 and a longer block's tail survive an edit
+ 	putArea(img.bytes, setValue(area(img), key, Uint8Array.from([...getValue(area(img), key), 0xAB])));
+ 	const d2 = decode(img);
+ 	d2.channels.find((c) => c.name === "M17 Refl").params.can = 3;
+-	assert.equal(hexOf(decodeTag(getValue(area(encode(d2)), key)).params), "034D31372D4D31372043AB");
++	assert.equal(hexOf(decodeTag(getValue(area(encode(d2)), key)).params), "034D31372D4D31372043000000AB");
+ 	d2.modeSettings[7] = { src: "" };
+ 	assert.equal(getValue(area(encode(d2)), MODE_KEY.setting + 7), null, "a blank source writes no record");
++	// AES-256 flag and local key ID round-trip; an older 10-byte block reads clear
++	const enc = m17.encodeConv({ can: 2, dest: "#FINLAND", aes: true, keyId: 0x1234 });
++	assert.equal(hexOf(enc), "022346494E4C414E4420013412");
++	assert.deepEqual(m17.decodeConv(enc), { can: 2, dest: "#FINLAND", aes: true, keyId: 0x1234 });
++	assert.deepEqual(m17.decodeConv(enc.subarray(0, 10)), { can: 2, dest: "#FINLAND", aes: false, keyId: 0 });
+ });
+ 
+ test("M17: offered with the radio's feature; call signs in the M17 alphabet", () => {
+@@ -707,8 +712,8 @@ test("M17: offered with the radio's feature; call signs in the M17 alphabet", ()
+ 		a.params.dest = dest;
+ 		assert.ok(has(validate(m, { features: "FM,DMR,M17" }), "m17_call_chars"), dest);
+ 	}
+-	assert.equal(hexOf(m17.encodeConv({ can: 0, dest: "#parrot" })), "0023504152524F542020");
+-	assert.deepEqual(m17.decodeConv(m17.encodeConv({ can: 2, dest: "#FINLAND" })), { can: 2, dest: "#FINLAND" });
++	assert.equal(hexOf(m17.encodeConv({ can: 0, dest: "#parrot" })), "0023504152524F542020000000");
++	assert.deepEqual(m17.decodeConv(m17.encodeConv({ can: 2, dest: "#FINLAND" })), { can: 2, dest: "#FINLAND", aes: false, keyId: 0 });
+ });
+ 
+ // A codeplug with an NXDN channel on a group, one on a unit, and the radio-wide unit ID
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 9d7bd13..f94dd12 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -163,7 +163,7 @@ ysfEngineTest: ysfEngineTest.c $(CORE)/ysf/ysf_engine.c $(YSF) $(wildcard $(CORE
+ # M17 frames, their FEC, and the engine on two made-up providers and through the soft modem (core/m17); M17 voice
+ # on the vendored Codec 2 (core/codec2: its own flags, and -ffunction-sections with --gc-sections as the firmware's,
+ # since its other modes' code is referenced but not built; core/codec2/README.md)
+-M17     := $(CORE)/m17/m17_frame.c $(CORE)/m17/m17_engine.c
++M17     := $(CORE)/m17/m17_frame.c $(CORE)/m17/m17_engine.c $(CORE)/m17/m17_aes.c $(CORE)/crypto/aes256.c $(CORE)/crypto/air_nonce.c
+ CODEC2  := $(wildcard $(CORE)/codec2/*.c)
+ C2DSP   := $(CORE)/mbe/mbe_dsp.c $(CORE)/mbe/mbe_tab.c
+ # The firmware's default with M17: the high-fidelity decoder (CONFIG_M17_HIFI_DEC). C2UPFLAGS: the fixed-point spectral
+@@ -176,7 +176,7 @@ C2REFFLAGS := $(filter-out -DCODEC2_FIXED_3200=1,$(C2UPFLAGS))
+ C2FLOAT := '^(acosf?|atan2f?|cosf?|sinf?|expf?|exp10f?|floorf?|log10f?|logf?|powf?|sqrtf?|roundf?|__.*(sf|df).*)$$'
+ TESTS   += m17Test m17VoiceTest m17VoiceTestUp codec2HifiDecTest
+ m17Test: m17Test.c $(M17) $(wildcard $(CORE)/m17/*.h) $(CORE)/air/air_session.c $(CORE)/air/air_framer.c $(CORE)/air/air_softmodem.c $(FEC)
+-	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_AIR=1 -DCONFIG_M17=1 -o $@ m17Test.c $(M17) $(CORE)/air/air_session.c $(CORE)/air/air_framer.c $(CORE)/air/air_softmodem.c $(FEC) -lm
++	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_AIR=1 -DCONFIG_M17=1 -DCONFIG_AIR_AES=1 -o $@ m17Test.c $(M17) $(CORE)/air/air_session.c $(CORE)/air/air_framer.c $(CORE)/air/air_softmodem.c $(FEC) -lm
+ m17VoiceTest: m17VoiceTest.c $(CORE)/m17/m17_voice.c $(wildcard $(CORE)/m17/*.h) $(CODEC2) $(wildcard $(CORE)/codec2/*.h) $(C2DSP)
+ 	mkdir -p out/codec2 && cd out/codec2 && $(CC) -I$(abspath $(CORE)) -I$(abspath $(CORE))/codec2 $(C2FLAGS) -c $(abspath $(CODEC2))
+ 	@for o in codec2_fixed_3200 codec2_hifi_3200_dec; do \
+diff --git a/tests/host/m17Test.c b/tests/host/m17Test.c
+index 7e7eee1..e332cb2 100644
+--- a/tests/host/m17Test.c
++++ b/tests/host/m17Test.c
+@@ -9,6 +9,8 @@
+ #include <math.h>
+ 
+ #include "m17/m17_engine.h"
++#include "m17/m17_aes.h"
++#include "crypto/air_nonce.h"
+ #include "air/air_softmodem.h"
+ #include "air/air_syms.h"
+ #include "../../hal/hal_air.h"
+@@ -350,6 +352,9 @@ typedef struct {
+ 	uint8_t voice[VMAX][M17_STREAM_BYTES];
+ 	unsigned nvoice;
+ 	unsigned made, taken;		// the encoder's frames: made by the test, taken by the engine
++	unsigned nonce_calls;
++	bool nonce_fail;
++	uint8_t nonce[M17_AES_NONCE_BYTES];
+ } radio_t;
+ static radio_t r[2];
+ 
+@@ -376,7 +381,26 @@ static bool h_tx(uint8_t d[M17_STREAM_BYTES], void *ctx)
+ 	pattern(x->taken++, d);
+ 	return true;
+ }
+-static const m17_engine_hooks_t hooks = { h_start, h_voice, h_end, h_tx };
++#if CONFIG_AIR_AES
++static bool h_nonce(uint8_t nonce[M17_AES_NONCE_BYTES], void *ctx)
++{
++	radio_t *x = ctx;
++
++	if (x->nonce_fail)
++		return false;
++	for (unsigned i = 0; i < M17_AES_NONCE_BYTES; i++)
++		x->nonce[i] = (uint8_t)(0x10 + i + 7 * x->nonce_calls);
++	x->nonce_calls++;
++	memcpy(nonce, x->nonce, M17_AES_NONCE_BYTES);
++	return true;
++}
++#endif
++static const m17_engine_hooks_t hooks = {
++	.rx_start = h_start, .rx_voice = h_voice, .rx_end = h_end, .tx_voice = h_tx,
++#if CONFIG_AIR_AES
++	.tx_nonce = h_nonce,
++#endif
++};
+ 
+ static void begin(uint8_t i, uint8_t rx_can, uint8_t tx_can)
+ {
+@@ -507,6 +531,141 @@ static void engine(void)
+ 	m17_engine_end(&r[1].e);
+ }
+ 
++#if CONFIG_AIR_AES
++// AES-256 CTR against known answers from OpenSSL (AES-256-ECB on the counter block): fn 0x8000, the last-frame mark,
++// clears the counter's top bit and uses fn 0x0000
++static void aes_vectors(void)
++{
++	static const uint8_t key[AES256_KEY_BYTES] = {
++		0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
++		0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
++	};
++	static const uint8_t nonce[M17_AES_NONCE_BYTES] = { 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
++							   0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad };
++	static const uint8_t plain[AES_BLOCK_BYTES] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
++	static const struct { uint16_t fn; uint8_t cipher[AES_BLOCK_BYTES]; } v[] = {
++		{ 0x0000, { 0x8f, 0xf2, 0x3a, 0x05, 0x2b, 0x05, 0x12, 0xaa, 0x78, 0x11, 0xc4, 0xd1, 0x76, 0xde, 0x03, 0x77 } },
++		{ 0x0001, { 0x4b, 0x59, 0x2d, 0xa9, 0x37, 0x88, 0x93, 0xc5, 0x97, 0x0b, 0xa0, 0xba, 0x6d, 0xaa, 0xfd, 0x10 } },
++		{ 0x1234, { 0x64, 0xf5, 0xe3, 0xc6, 0x64, 0xa0, 0x20, 0xf4, 0xbf, 0x15, 0x9d, 0xda, 0xd8, 0x88, 0xf3, 0x22 } },
++		{ 0x7fff, { 0xb2, 0x7b, 0x91, 0x8e, 0x0f, 0xa7, 0x8b, 0x10, 0xc2, 0x09, 0x01, 0x40, 0x4b, 0xf1, 0xee, 0x09 } },
++		{ 0x8000, { 0x8f, 0xf2, 0x3a, 0x05, 0x2b, 0x05, 0x12, 0xaa, 0x78, 0x11, 0xc4, 0xd1, 0x76, 0xde, 0x03, 0x77 } },
++	};
++	uint8_t d[AES_BLOCK_BYTES], n[M17_AES_NONCE_BYTES], n2[M17_AES_NONCE_BYTES];
++
++	for (size_t i = 0; i < sizeof v / sizeof v[0]; i++) {
++		memcpy(d, plain, sizeof d);
++		m17_aes_crypt(key, nonce, v[i].fn, d);
++		CHECK(memcmp(d, v[i].cipher, sizeof d) == 0);
++		m17_aes_crypt(key, nonce, v[i].fn, d);
++		CHECK(memcmp(d, plain, sizeof d) == 0);
++	}
++	air_nonce_set_epoch(7);
++	m17_aes_nonce(key, 1234, 0x12345678u, n);
++	CHECK(n[0] == 0x12 && n[1] == 0x34 && n[2] == 0x56 && n[3] == 0x78);
++	m17_aes_nonce(key, 1234, 0x12345678u, n2);
++	CHECK(memcmp(n + 4, n2 + 4, M17_AES_NONCE_BYTES - 4) != 0);
++}
++
++static const uint8_t aes_key[M17_AES_KEY_BYTES] = {
++	0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
++	0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0x89, 0x67, 0x45, 0x23, 0x01, 0xef, 0xcd, 0xab,
++};
++static const uint8_t aes_wrong[M17_AES_KEY_BYTES] = {
++	0x11, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
++	0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0x89, 0x67, 0x45, 0x23, 0x01, 0xef, 0xcd, 0xab,
++};
++
++static void begin_key(uint8_t i, uint8_t rx_can, uint8_t tx_can, bool aes, const uint8_t *key)
++{
++	m17_engine_cfg_t cfg = { .rx_can = rx_can, .tx_can = tx_can, .src = m17_addr_encode(i ? "N0CALL" : "XE1POC"),
++				 .dst = m17_dest_encode("ALL"), .aes = aes, .aes_kid = 7, .aes_key = key };
++
++	memset(&r[i], 0, sizeof(r[i]));
++	CHECK(m17_engine_begin(&r[i].e, i ? &air1 : &air0, &cfg, &hooks, &r[i]));
++}
++
++// Count how many received frames match the test's plaintext pattern
++static unsigned match_plain(unsigned count, unsigned base)
++{
++	unsigned good = 0;
++
++	for (unsigned k = 0; k < r[1].nvoice && k < count; k++) {
++		uint8_t d[M17_STREAM_BYTES];
++
++		pattern(k + base, d);
++		good += memcmp(d, r[1].voice[k], M17_STREAM_BYTES) == 0;
++	}
++	return good;
++}
++
++static void engine_aes(void)
++{
++	m17_engine_view_t v;
++
++	// Encrypted TX to RX: LSF TYPE flags, fresh nonce, plaintext received
++	begin_key(0, M17_CAN_ANY, 3, true, aes_key);
++	begin_key(1, 3, 3, true, aes_key);
++	call(40, 0);
++	CHECK(r[1].starts == 1 && r[1].ends == 1 && r[1].nonce_calls == 0);
++	CHECK(M17_TYPE_ENC(r[1].call.type) == M17_ENC_AES && M17_TYPE_SUB(r[1].call.type) == M17_SUB_AES256);
++	CHECK(strcmp(r[1].call.src, "XE1POC") == 0 && M17_TYPE_CAN(r[1].call.type) == 3);
++	CHECK(r[1].nvoice >= 40 && match_plain(r[0].taken, 0) == r[0].taken);
++	CHECK(r[0].nonce_calls == 1);
++	uint8_t first_nonce[M17_AES_NONCE_BYTES];
++	memcpy(first_nonce, r[0].nonce, sizeof first_nonce);
++	// The next transmission takes a different nonce
++	r[1].starts = r[1].ends = r[1].nvoice = 0;
++	call(12, 0);
++	CHECK(r[0].nonce_calls == 2 && memcmp(first_nonce, r[0].nonce, M17_AES_NONCE_BYTES) != 0);
++	CHECK(match_plain(r[0].taken, 0) == r[0].taken);
++
++	// A wrong key decrypts to noise (no check value on air)
++	m17_engine_end(&r[1].e);
++	begin_key(1, 3, 3, true, aes_wrong);
++	r[1].starts = r[1].ends = r[1].nvoice = 0;
++	call(20, 0);
++	CHECK(r[1].starts == 1 && r[1].nvoice > 0 && match_plain(r[0].taken, 0) == 0);
++
++	// No key on the channel: heard, never played
++	m17_engine_end(&r[1].e);
++	begin_key(1, 3, 3, true, NULL);
++	r[1].starts = r[1].ends = r[1].nvoice = 0;
++	call(20, 0);
++	m17_engine_view(&r[1].e, &v);
++	CHECK(r[1].starts == 0 && r[1].nvoice == 0 && v.rx_rejects >= 1);
++
++	// Clear call still plays on a channel with AES enabled
++	m17_engine_end(&r[0].e);
++	begin_key(0, M17_CAN_ANY, 3, false, NULL);
++	call(20, 0);
++	CHECK(r[1].starts == 1 && r[1].nvoice > 0 && match_plain(r[0].taken, 0) == r[0].taken);
++
++	// Late entry: LSF rebuilt from the LICH carries the nonce; frames decrypt
++	m17_engine_end(&r[0].e);
++	begin_key(0, M17_CAN_ANY, 3, true, aes_key);
++	m17_engine_end(&r[1].e);
++	begin_key(1, 3, 3, true, aes_key);
++	r[1].starts = r[1].ends = r[1].nvoice = 0;
++	call(40, 12);
++	CHECK(r[1].starts == 1 && r[1].call.late && r[1].nvoice > 10 && r[1].nvoice < 40);
++	unsigned off = r[0].e.tx_fn - r[1].nvoice;
++	unsigned ncmp = r[0].taken > off ? r[0].taken - off : 0;
++	CHECK(ncmp > 0 && match_plain(ncmp, off) == ncmp);
++
++	// TX refuses encrypted transmission without its key or when no nonce can be made: never clear instead
++	m17_engine_end(&r[0].e);
++	begin_key(0, M17_CAN_ANY, 3, true, NULL);
++	CHECK(!m17_engine_tx_prepare(&r[0].e));
++	CHECK(r[0].nonce_calls == 0);
++	m17_engine_end(&r[0].e);
++	begin_key(0, M17_CAN_ANY, 3, true, aes_key);
++	r[0].nonce_fail = true;
++	CHECK(!m17_engine_tx_prepare(&r[0].e));
++	m17_engine_end(&r[0].e);
++	m17_engine_end(&r[1].e);
++}
++#endif
++
+ // Viterbi corrections in stream frames of noise: the head hook's limit must sit well below them
+ static void noise_errs(void)
+ {
+@@ -695,6 +854,10 @@ int main(void)
+ 	eot();
+ 	noise_errs();
+ 	engine();
++#if CONFIG_AIR_AES
++	aes_vectors();
++	engine_aes();
++#endif
+ 	soft_modem();
+ 	printf("m17Test: %s\n", fails ? "FAILED" : "all passed");
+ 	return fails != 0;
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 84de150..f27fa8d 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13773,7 +13773,23 @@ static bool m17_far_tx(uint8_t d[M17_STREAM_BYTES], void *ctx)
+ 	memcpy(d, voice, sizeof(voice));
+ 	return true;
+ }
+-static const m17_engine_hooks_t m17_far_hooks = { m17_far_start, m17_far_voice, m17_far_end, m17_far_tx };
++#if CONFIG_AIR_AES
++static unsigned m17_far_nonce_calls;
++static bool m17_far_nonce(uint8_t nonce[M17_AES_NONCE_BYTES], void *ctx)
++{
++	(void)ctx;
++	for (unsigned i = 0; i < M17_AES_NONCE_BYTES; i++)
++		nonce[i] = (uint8_t)(0x40 + i + 5 * m17_far_nonce_calls);
++	m17_far_nonce_calls++;
++	return true;
++}
++#endif
++static const m17_engine_hooks_t m17_far_hooks = {
++	.rx_start = m17_far_start, .rx_voice = m17_far_voice, .rx_end = m17_far_end, .tx_voice = m17_far_tx,
++#if CONFIG_AIR_AES
++	.tx_nonce = m17_far_nonce,
++#endif
++};
+ 
+ static void test_m17(void)
+ {
+@@ -13932,6 +13948,100 @@ static void test_m17(void)
+ 	aud.feed = aud.feed_signal = false;
+ 	cp_radio_name = "";
+ }
++
++#if CONFIG_AIR_AES
++// AES-256 on a stored M17 channel: PTT sends encrypted (a far engine with the key hears plaintext), an encrypted call
++// from the far engine plays here, a missing key keyring keeps encrypted calls silent and refuses PTT
++static void test_m17_aes(void)
++{
++	static const uint8_t key[AES256_KEY_BYTES] = { 0x60, 0x3D, 0xEB, 0x10, 0x15, 0xCA, 0x71, 0xBE, 0x2B, 0x73, 0xAE, 0xF0, 0x85,
++						       0x7D, 0x77, 0x81, 0x1F, 0x35, 0x2C, 0x07, 0x3B, 0x61, 0x08, 0xD7, 0x2D, 0x98,
++						       0x10, 0xA3, 0x09, 0x14, 0xDF, 0xF4 };
++	uint8_t rec[CODEPLUG_TRAFFIC_HDR + AES256_KEY_BYTES] = { CODEPLUG_SYSTEM_NONE, M17_AES_ALG, 7, 0, 0 };
++	m17_conv_t conv = { .can = 5, .aes = true, .kid = 7 };
++	m17_engine_cfg_t far = { .rx_can = M17_CAN_ANY, .tx_can = 5, .src = m17_addr_encode("N0CALL"),
++				 .dst = m17_dest_encode("#FINLAND"), .aes = true, .aes_kid = 7, .aes_key = key };
++	m17_voice_stats_t vs;
++
++	setup_codeplug();
++	cp_radio_name = "xe1abc";
++	add(3, "M17 AES", 446100000, RADIO_MODE_DMR, false, 2);
++	strcpy(conv.dest, "M17-M17 C");
++	CHECK(m17_conv_save(3, &chans[3], &conv));
++	memcpy(&rec[CODEPLUG_TRAFFIC_HDR], key, sizeof key);
++	kv_t3_set(CODEPLUG_KEY_TRAFFIC, rec, sizeof rec);
++	start();
++	req(RREQ_ZONE_POS, 2);
++	run(100);
++	CHECK(sm.view.channel_number == 3 && sm.view.ch.mode == RADIO_MODE_M17 && radio_m17_running());
++	CHECK(sm.view.m17.tx_aes_ready && (sm.view.m17.flags & RADIO_M17_ON) != 0);
++
++	// The far radio with the key: hears our encrypted PTT decrypted, with the AES TYPE flags and fields
++	memset(&m17_far, 0, sizeof(m17_far));
++	m17_far_nonce_calls = 0;
++	CHECK(m17_engine_begin(&m17_far_eng, &fake_air1, &far, &m17_far_hooks, NULL));
++	sm.set.talk_permit = false;
++	aud.feed = aud.feed_signal = true;
++	capture_start("m17aes");
++	req(RREQ_PTT, 1);
++	run(1200);
++	CHECK(sm.view.state == RS_TX && hw.keyed && aud.started);
++	req(RREQ_PTT, 0);
++	run(600);
++	capture_end();
++	CHECK(!hw.keyed && sm.view.state != RS_TX);
++	m17VoiceGetStats(&vs);
++	CHECK(vs.tx_encoded >= 20 && vs.tx_frames >= 8 && m17_far.starts == 1 && m17_far.speech >= 10);
++	CHECK(M17_TYPE_ENC(m17_far.call.type) == M17_ENC_AES && M17_TYPE_SUB(m17_far.call.type) == M17_SUB_AES256);
++	CHECK(M17_TYPE_CAN(m17_far.call.type) == 5 && strcmp(m17_far.call.src, "XE1ABC") == 0 &&
++	      strcmp(m17_far.call.dst, "M17-M17 C") == 0);
++
++	// The far radio sends encrypted: the radio hears it decrypted, shows the AES flag, and plays PCM
++	aud.spk_peak = 0;
++	m17_far.speech = 0;
++	CHECK(m17_engine_tx_prepare(&m17_far_eng) && m17_engine_tx_go(&m17_far_eng));
++	run(700);
++	CHECK((sm.view.m17.flags & (RADIO_M17_RX | RADIO_M17_PLAYED | RADIO_M17_ENC)) ==
++	      (RADIO_M17_RX | RADIO_M17_PLAYED | RADIO_M17_ENC));
++	CHECK(strcmp(sm.view.m17.src, "N0CALL") == 0 && strcmp(sm.view.m17.dst, "#FINLAND") == 0);
++	CHECK(aud.started && aud.cb == m17VoiceAudioBlock && aud.pcm && aud.spk_peak > 256);
++	m17_engine_tx_stop(&m17_far_eng);
++	run(400);
++	CHECK(m17_engine_tx_state(&m17_far_eng) == AIR_TX_DONE);
++	m17_engine_tx_clear(&m17_far_eng);
++	m17VoiceGetStats(&vs);
++	CHECK(vs.rx_calls >= 1 && vs.rx_frames >= 10);
++
++	// Key removed from the keyring (the record now holds another ID): an encrypted call is heard but never played, and
++	// PTT is refused (not clear)
++	rec[2] = 8;
++	kv_t3_set(CODEPLUG_KEY_TRAFFIC, rec, sizeof rec);
++	req(RREQ_RELOAD, 0);
++	run(300);
++	CHECK(radio_m17_running() && sm.view.m17.tx_aes_ready == false);
++	sm.set.talk_permit = false;
++	m17VoiceGetStats(&vs);
++	uint32_t heard = vs.rx_in;
++	CHECK(m17_engine_tx_prepare(&m17_far_eng) && m17_engine_tx_go(&m17_far_eng));
++	run(600);
++	CHECK((sm.view.m17.flags & RADIO_M17_RX) != 0 && (sm.view.m17.flags & RADIO_M17_PLAYED) == 0 &&
++	      (sm.view.m17.flags & RADIO_M17_ENC) != 0);
++	m17_engine_tx_stop(&m17_far_eng);
++	run(400);
++	m17_engine_tx_clear(&m17_far_eng);
++	m17VoiceGetStats(&vs);
++	CHECK(vs.rx_in == heard);
++	req(RREQ_PTT, 1);
++	run(100);
++	CHECK(sm.view.state == RS_TX_DENIED && sm.view.tx_deny == TXDENY_REFUSED && !hw.keyed);
++	req(RREQ_PTT, 0);
++	run(100);
++	m17_engine_end(&m17_far_eng);
++	aud.feed = aud.feed_signal = false;
++	cp_radio_name = "";
++	kv_t3_clear();
++}
++#endif
+ #endif
+ 
+ #if CONFIG_DSTAR
+@@ -15347,6 +15457,9 @@ int main(int argc, char **argv)
+ #endif
+ #if CONFIG_M17
+ 	test_m17();
++#if CONFIG_AIR_AES
++	test_m17_aes();
++#endif
+ #endif
+ #if CONFIG_DSTAR
+ 	test_dstar_memory();

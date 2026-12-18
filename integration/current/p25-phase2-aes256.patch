@@ -1,0 +1,964 @@
+diff --git a/core/p25/p25_codeplug.c b/core/p25/p25_codeplug.c
+index 0b19eee..02dd6dd 100644
+--- a/core/p25/p25_codeplug.c
++++ b/core/p25/p25_codeplug.c
+@@ -294,8 +294,9 @@ bool p25_trunk_load(uint16_t number, const channel_t *ch, p25_trunk_cfg_t *out)
+ 	out->rx_adp = out->rx_key && (p[0] & P25_TCH_RX_ADP) != 0;
+ 	out->rx_des = out->rx_key && (p[0] & P25_TCH_RX_DES) != 0;
+ 	out->rx_kid = out->rx_key && n >= (int)P25_TCH_PARAMS_LEN ? rd16(p, n, 1) : 0;
+-	// A key in this tag applies to receive only. This follower does not negotiate protected TX.
+-	out->listen_only |= out->rx_key;
++	out->tx_key = out->rx_key && (p[0] & P25_TCH_TX_KEY) != 0;
++	// A receive-only key keeps the TX side off; P25_TCH_TX_KEY explicitly allows protected TX.
++	out->listen_only |= out->rx_key && !out->tx_key;
+ 	if ((t.flags & P25_TAG_NO_FALLBACK) == 0) {
+ 		bool own = (t.flags & CODEPLUG_TAG_FALLBACK) != 0;
+ 		uint16_t fb = own ? t.fb_chan : sy.fb_chan;
+diff --git a/core/p25/p25_codeplug.h b/core/p25/p25_codeplug.h
+index c527881..cad2618 100644
+--- a/core/p25/p25_codeplug.h
++++ b/core/p25/p25_codeplug.h
+@@ -120,6 +120,7 @@ void p25_iden_encode(const p25_iden_t *i, uint8_t out[P25_CP_IDEN_LEN]);
+ #define P25_TCH_RX_KEY		0x02u
+ #define P25_TCH_RX_ADP		0x08u
+ #define P25_TCH_RX_DES		0x04u
++#define P25_TCH_TX_KEY		0x10u	// allow encrypted TX with the same key selector (authorized systems only)
+ #define P25_TCH_PARAMS_LEN	3u
+ #define P25_TAG_NO_FALLBACK	0x10u	// tag flag (a kind bit): no fallback on this channel
+ 
+@@ -139,6 +140,7 @@ typedef struct {
+ 	uint16_t talk_group;
+ 	bool follow_all;
+ 	bool rx_key, rx_des, rx_adp;
++	bool tx_key;
+ 	uint16_t rx_kid;
+ 	uint16_t fallback;		// channel number, 0 = none
+ } p25_trunk_cfg_t;
+diff --git a/core/p25/p25_follow.h b/core/p25/p25_follow.h
+index 99b743c..8474923 100644
+--- a/core/p25/p25_follow.h
++++ b/core/p25/p25_follow.h
+@@ -81,6 +81,7 @@ typedef struct {
+ 	bool tdma_rx;		// a Phase 2 group voice receiver is available
+ 	bool tdma_tx;		// a Phase 2 voice transmitter is available
+ 	bool tdma_cc;		// try the TDMA control channel receiver during hunts
++	bool enc_tx;		// transmit encrypted Phase 2 voice (authorized key/channel only)
+ 	uint32_t unit_id;	// ours; 0 none
+ 	uint16_t talk_group;	// 0 none
+ 	uint8_t ngroups;	// more talk groups followed
+diff --git a/core/p25p2/p2_call.c b/core/p25p2/p2_call.c
+index 06bddfa..7798a2f 100644
+--- a/core/p25p2/p2_call.c
++++ b/core/p25p2/p2_call.c
+@@ -11,6 +11,7 @@ void p2_tx_init(p2_tx *tx, uint16_t nac)
+ {
+     memset(tx, 0, sizeof *tx);
+     tx->nac = nac;
++    p2_crypto_init(&tx->crypto);
+ }
+ 
+ void p2_tx_begin(p2_tx *tx, uint16_t group, uint32_t source)
+@@ -23,9 +24,34 @@ void p2_tx_begin(p2_tx *tx, uint16_t group, uint32_t source)
+     tx->ending = false;
+     tx->cycle = 0;
+     tx->head = tx->count = 0;
++    tx->aes = false;
++    tx->enc_kid = 0;
++    memset(tx->enc_mi, 0, sizeof tx->enc_mi);
++    p2_crypto_set_clear(&tx->crypto);
+     p2_ess_encode(P2_ALGID_CLEAR, 0, no_mi, tx->ess);
+ }
+ 
++bool p2_tx_begin_aes(p2_tx *tx, uint16_t group, uint32_t source, const uint8_t *key, uint16_t kid,
++                     const uint8_t mi[9])
++{
++    p2_tx_begin(tx, group, source);
++    if (key == NULL || mi == NULL || !p2_crypto_mi_valid(mi))
++        return false;
++    p2_crypto_set_key(&tx->crypto, key, kid);
++    if (!p2_crypto_sync(&tx->crypto, P2_ALGID_AES256, kid, mi)) {
++        p2_tx_begin(tx, group, source);
++        return false;
++    }
++    tx->aes = true;
++    tx->enc_kid = kid;
++    memcpy(tx->enc_mi, mi, sizeof tx->enc_mi);
++    tx->enc_mi[8] = 0;
++    uint8_t next_mi[9];
++    p2_crypto_next_mi(tx->enc_mi, next_mi);
++    p2_ess_encode(P2_ALGID_AES256, kid, next_mi, tx->ess);
++    return true;
++}
++
+ bool p2_tx_voice(p2_tx *tx, const uint8_t vcw[P2_VCW_BYTES])
+ {
+     if (tx->state == P2_TX_IDLE || tx->ending || tx->count >= P2_TX_QUEUE) return false;
+@@ -64,7 +90,13 @@ static uint8_t mac_burst(p2_tx *tx, bool sacch, uint8_t offset, uint8_t payload[
+     switch (tx->state) {
+     case P2_TX_PTT:
+         m.opcode = P2_MAC_PTT;
+-        m.algid = P2_ALGID_CLEAR;
++        if (tx->aes) {
++            m.algid = P2_ALGID_AES256;
++            m.keyid = tx->enc_kid;
++            memcpy(m.mi, tx->enc_mi, sizeof m.mi);
++        } else {
++            m.algid = P2_ALGID_CLEAR;
++        }
+         m.source = tx->source;
+         m.group = tx->group;
+         break;
+@@ -72,7 +104,7 @@ static uint8_t mac_burst(p2_tx *tx, bool sacch, uint8_t offset, uint8_t payload[
+     case P2_TX_HANG:
+         m.opcode = tx->state == P2_TX_VOICE ? P2_MAC_ACTIVE : P2_MAC_HANGTIME;
+         m.user = true;
+-        m.svc = 0x04;   /* priority 4, clear, group */
++        m.svc = 0x04 | (tx->aes ? P2_SVC_ENCRYPTED : 0);   /* priority 4, clear/encrypted, group */
+         m.user_group = tx->group;
+         m.user_source = tx->source;
+         break;
+@@ -116,16 +148,31 @@ uint8_t p2_tx_burst(p2_tx *tx, unsigned b, uint8_t payload[P2_PAYLOAD_DIBITS])
+         uint8_t duid;
+         if (tx->cycle < 4) {
+             uint8_t v[4][P2_VCW_BYTES];
+-            for (unsigned k = 0; k < 4; k++) pop(tx, v[k]);
++            for (unsigned k = 0; k < 4; k++) {
++                pop(tx, v[k]);
++                if (tx->aes)
++                    p2_crypto_frame(&tx->crypto, v[k]);
++            }
+             p2_4v_encode((const uint8_t(*)[P2_VCW_BYTES])v, tx->ess + 4 * tx->cycle, payload);
+             duid = P2_DUID_4V;
+         } else {
+             uint8_t v[2][P2_VCW_BYTES];
+-            for (unsigned k = 0; k < 2; k++) pop(tx, v[k]);
++            for (unsigned k = 0; k < 2; k++) {
++                pop(tx, v[k]);
++                if (tx->aes)
++                    p2_crypto_frame(&tx->crypto, v[k]);
++            }
+             p2_2v_encode((const uint8_t(*)[P2_VCW_BYTES])v, tx->ess + 16, payload);
+             duid = P2_DUID_2V;
+         }
++        bool was_2v = tx->cycle == 4;
+         tx->cycle = (uint8_t)((tx->cycle + 1) % 5);
++        if (was_2v && tx->aes) {
++            p2_crypto_advance(&tx->crypto);
++            uint8_t next_mi[9];
++            p2_crypto_next_mi(tx->crypto.mi, next_mi);
++            p2_ess_encode(P2_ALGID_AES256, tx->enc_kid, next_mi, tx->ess);
++        }
+         return duid;
+     }
+     case P2_TX_END: {
+@@ -167,6 +214,7 @@ static void channel_reset(p2_rx *rx)
+         rx->ch[c].algid = P2_ALGID_CLEAR;
+         rx->ch[c].encrypted = false;
+         rx->ch[c].ess_valid = false;
++        p2_crypto_reset_call(&rx->ch[c].crypto);
+     }
+ }
+ 
+@@ -180,9 +228,22 @@ void p2_rx_init(p2_rx *rx, uint8_t follow, uint32_t wacn, uint16_t sysid, uint16
+     rx->on_mac = on_mac;
+     rx->on_voice = on_voice;
+     rx->ctx = ctx;
++    for (unsigned c = 0; c < 2; c++)
++        p2_crypto_init(&rx->ch[c].crypto);
+     channel_reset(rx);
+ }
+ 
++void p2_rx_set_key(p2_rx *rx, const uint8_t *key, uint16_t kid)
++{
++    for (unsigned c = 0; c < 2; c++)
++        p2_crypto_set_key(&rx->ch[c].crypto, key, kid);
++}
++
++bool p2_rx_channel_decrypting(const p2_rx *rx, uint8_t channel)
++{
++    return channel < 2 && p2_crypto_decrypting(&rx->ch[channel].crypto);
++}
++
+ void p2_rx_reset(p2_rx *rx)
+ {
+     rx->shift = 0;
+@@ -215,7 +276,10 @@ void p2_rx_burst(p2_rx *rx, unsigned b, const uint8_t burst[P2_BURST_DIBITS])
+         rx->ch[c].v4++;
+         for (unsigned k = 0; k < 4; k++) {
+             rx->vcws++;
+-            if (rx->on_voice) rx->on_voice(rx->ctx, c, v[k], rx->ch[c].encrypted);
++            bool still_encrypted = rx->ch[c].encrypted;
++            if (still_encrypted && p2_crypto_decrypting(&rx->ch[c].crypto) && p2_crypto_frame(&rx->ch[c].crypto, v[k]))
++                still_encrypted = false;
++            if (rx->on_voice) rx->on_voice(rx->ctx, c, v[k], still_encrypted);
+         }
+         break;
+     }
+@@ -224,7 +288,10 @@ void p2_rx_burst(p2_rx *rx, unsigned b, const uint8_t burst[P2_BURST_DIBITS])
+         p2_2v_decode(payload, v, rx->ch[c].ess + 16);
+         for (unsigned k = 0; k < 2; k++) {
+             rx->vcws++;
+-            if (rx->on_voice) rx->on_voice(rx->ctx, c, v[k], rx->ch[c].encrypted);
++            bool still_encrypted = rx->ch[c].encrypted;
++            if (still_encrypted && p2_crypto_decrypting(&rx->ch[c].crypto) && p2_crypto_frame(&rx->ch[c].crypto, v[k]))
++                still_encrypted = false;
++            if (rx->on_voice) rx->on_voice(rx->ctx, c, v[k], still_encrypted);
+         }
+         /* the encryption sync takes effect after the 2V that completes it (as OP25) */
+         if (rx->ch[c].v4 == 4) {
+@@ -234,6 +301,9 @@ void p2_rx_burst(p2_rx *rx, unsigned b, const uint8_t burst[P2_BURST_DIBITS])
+                 rx->ch[c].ess_valid = true;
+                 rx->ch[c].algid = alg;
+                 rx->ch[c].encrypted = alg != P2_ALGID_CLEAR;
++                p2_crypto_sync(&rx->ch[c].crypto, alg, key, mi);
++            } else if (p2_crypto_decrypting(&rx->ch[c].crypto)) {
++                p2_crypto_advance(&rx->ch[c].crypto);
+             }
+         }
+         rx->ch[c].v4 = 0;
+@@ -262,13 +332,17 @@ void p2_rx_burst(p2_rx *rx, unsigned b, const uint8_t burst[P2_BURST_DIBITS])
+             rx->ch[c].algid = m.algid;
+             rx->ch[c].encrypted = m.algid != P2_ALGID_CLEAR;
+             rx->ch[c].v4 = 0;
++            p2_crypto_sync(&rx->ch[c].crypto, m.algid, m.keyid, m.mi);
+         } else if (m.user && (m.svc & P2_SVC_ENCRYPTED)) {
+             rx->ch[c].encrypted = true;
++            if (!p2_crypto_decrypting(&rx->ch[c].crypto))
++                p2_crypto_reset_call(&rx->ch[c].crypto);
+         } else if (m.opcode == P2_MAC_END_PTT || m.opcode == P2_MAC_IDLE) {
+             rx->ch[c].algid = P2_ALGID_CLEAR;
+             rx->ch[c].encrypted = false;
+-        rx->ch[c].ess_valid = false;
++            rx->ch[c].ess_valid = false;
+             rx->ch[c].v4 = 0;
++            p2_crypto_set_clear(&rx->ch[c].crypto);
+         }
+         if (rx->on_mac) rx->on_mac(rx->ctx, c, &m);
+         break;
+diff --git a/core/p25p2/p2_call.h b/core/p25p2/p2_call.h
+index cb80242..4023ed4 100644
+--- a/core/p25p2/p2_call.h
++++ b/core/p25p2/p2_call.h
+@@ -26,6 +26,7 @@
+ #include <stdint.h>
+ #include "p2.h"
+ #include "p2_mac.h"
++#include "p2_crypto.h"
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -49,10 +50,17 @@ typedef struct {
+     uint8_t q[P2_TX_QUEUE][P2_VCW_BYTES];
+     uint8_t head, count;
+     uint32_t bursts, voice_frames, padded;
++    bool aes;                       /* encrypted with AES-256 (ALGID 0x84) */
++    uint16_t enc_kid;
++    uint8_t enc_mi[9];              /* initial MI carried by MAC_PTT */
++    p2_crypto_t crypto;
+ } p2_tx;
+ 
+ void p2_tx_init(p2_tx *tx, uint16_t nac);
+ void p2_tx_begin(p2_tx *tx, uint16_t group, uint32_t source);
++/* Begin an AES-256 encrypted call (ALGID 0x84) with a non-zero MI. */
++bool p2_tx_begin_aes(p2_tx *tx, uint16_t group, uint32_t source, const uint8_t *key, uint16_t kid,
++                     const uint8_t mi[9]);
+ /* One 20 ms frame; false when the queue is full */
+ bool p2_tx_voice(p2_tx *tx, const uint8_t vcw[P2_VCW_BYTES]);
+ /* PTT up: the queued frames go out (the last 4V / 2V padded with silence), then the end */
+@@ -95,12 +103,19 @@ typedef struct {
+         uint8_t algid;
+         bool encrypted;
+         bool ess_valid;
++        p2_crypto_t crypto;
+     } ch[2];
+     uint32_t bursts, mac_ok, mac_bad, vcws, sync_losses, isch_errors;
+ } p2_rx;
+ 
+ void p2_rx_init(p2_rx *rx, uint8_t follow, uint32_t wacn, uint16_t sysid, uint16_t nac, p2_mac_cb on_mac,
+                 p2_voice_cb on_voice, void *ctx);
++/* Select the AES-256 traffic key used for calls whose ALGID (0x84) and key ID
++ * match.  key == NULL or a wrong key ID leaves encrypted calls muted. */
++void p2_rx_set_key(p2_rx *rx, const uint8_t *key, uint16_t kid);
++/* True when the given logical channel's current encrypted call has a valid
++ * AES-256 key/keystream (frames are handed on decrypted). */
++bool p2_rx_channel_decrypting(const p2_rx *rx, uint8_t channel);
+ void p2_rx_dibit(p2_rx *rx, uint8_t dibit);
+ void p2_rx_reset(p2_rx *rx);
+ /* A burst whose superframe position the caller knows (a site's inbound): decoded as the stream receiver would */
+diff --git a/core/p25p2/p2_crypto.c b/core/p25p2/p2_crypto.c
+new file mode 100644
+index 0000000..fd33eeb
+--- /dev/null
++++ b/core/p25p2/p2_crypto.c
+@@ -0,0 +1,134 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#include "p2_crypto.h"
++
++#include <string.h>
++
++#include "dmr/ambe/ambeFec.h"
++
++#if CONFIG_AIR_AES
++
++static void keystream_start(p2_crypto_t *c)
++{
++    uint8_t iv[AES_BLOCK_BYTES];
++
++    memcpy(iv, c->mi, 8);
++    memcpy(iv + 8, c->mi, 8);
++    aes_voice_iv_next(iv + 8);
++    aes_ofb_init(&c->ofb, c->key, iv);
++    aes_ofb_skip(&c->ofb, AES_BLOCK_BYTES); /* discard the first OFB block */
++    c->frame = 0;
++}
++
++void p2_crypto_init(p2_crypto_t *c)
++{
++    memset(c, 0, sizeof *c);
++}
++
++void p2_crypto_set_key(p2_crypto_t *c, const uint8_t *key, uint16_t kid)
++{
++    c->key = key;
++    c->key_kid = kid;
++    c->has_key = key != NULL;
++    if (!c->has_key)
++        c->active = false;
++}
++
++void p2_crypto_reset_call(p2_crypto_t *c)
++{
++    c->active = false;
++    c->encrypted = false;
++    c->algid = 0;
++    c->call_kid = 0;
++    memset(c->mi, 0, sizeof c->mi);
++    memset(&c->ofb, 0, sizeof c->ofb);
++    c->frame = 0;
++}
++
++void p2_crypto_set_clear(p2_crypto_t *c)
++{
++    p2_crypto_reset_call(c);
++}
++
++bool p2_crypto_mi_valid(const uint8_t mi[9])
++{
++    uint8_t any = 0;
++
++    for (unsigned i = 0; i < 8; i++)
++        any |= mi[i];
++    return any != 0;
++}
++
++void p2_crypto_next_mi(const uint8_t in[9], uint8_t out[9])
++{
++    memcpy(out, in, 9);
++    out[8] = 0;
++    aes_voice_iv_next(out);
++}
++
++bool p2_crypto_sync(p2_crypto_t *c, uint8_t algid, uint16_t kid, const uint8_t mi[9])
++{
++    c->algid = algid;
++    c->call_kid = kid;
++    c->encrypted = algid != 0x80u;
++    c->active = false;
++    if (!c->encrypted) {
++        memset(c->mi, 0, sizeof c->mi);
++        return false;
++    }
++    if (algid != P2_ALGID_AES256 || !c->has_key || kid != c->key_kid || !p2_crypto_mi_valid(mi)) {
++        memset(c->mi, 0, sizeof c->mi);
++        return false;
++    }
++    memcpy(c->mi, mi, sizeof c->mi);
++    c->mi[8] = 0;
++    keystream_start(c);
++    c->active = true;
++    return true;
++}
++
++void p2_crypto_advance(p2_crypto_t *c)
++{
++    if (!c->active)
++        return;
++    uint8_t next[9];
++    p2_crypto_next_mi(c->mi, next);
++    memcpy(c->mi, next, sizeof c->mi);
++    keystream_start(c);
++}
++
++bool p2_crypto_frame(p2_crypto_t *c, uint8_t frame[9])
++{
++    if (!c->active || !c->key)
++        return false;
++
++    uint8_t bits[AMBE_PARAM_BITS];
++    uint8_t ks[7] = { 0 };
++
++    ambeFecDecode(frame, bits, NULL);
++    aes_ofb_xor(&c->ofb, ks, sizeof ks);
++    for (unsigned b = 0; b < AMBE_PARAM_BITS; b++) {
++        if (ks[b / 8] & (uint8_t)(0x80u >> (b & 7u)))
++            bits[b] ^= 1u;
++    }
++    ambeFecEncode(bits, frame);
++    c->frame = (uint8_t)((c->frame + 1u) % P2_CRYPTO_FRAMES);
++    return true;
++}
++
++#else
++
++void p2_crypto_init(p2_crypto_t *c) { memset(c, 0, sizeof *c); }
++void p2_crypto_set_key(p2_crypto_t *c, const uint8_t *key, uint16_t kid) { (void)c; (void)key; (void)kid; }
++void p2_crypto_reset_call(p2_crypto_t *c) { memset(c, 0, sizeof *c); }
++void p2_crypto_set_clear(p2_crypto_t *c) { memset(c, 0, sizeof *c); }
++bool p2_crypto_mi_valid(const uint8_t mi[9]) { (void)mi; return false; }
++void p2_crypto_next_mi(const uint8_t in[9], uint8_t out[9]) { (void)in; memset(out, 0, 9); }
++bool p2_crypto_sync(p2_crypto_t *c, uint8_t algid, uint16_t kid, const uint8_t mi[9])
++{
++    (void)c; (void)algid; (void)kid; (void)mi;
++    return false;
++}
++void p2_crypto_advance(p2_crypto_t *c) { (void)c; }
++bool p2_crypto_frame(p2_crypto_t *c, uint8_t frame[9]) { (void)c; (void)frame; return false; }
++
++#endif
+diff --git a/core/p25p2/p2_crypto.h b/core/p25p2/p2_crypto.h
+new file mode 100644
+index 0000000..41fb5bc
+--- /dev/null
++++ b/core/p25p2/p2_crypto.h
+@@ -0,0 +1,61 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* P25 Phase 2 AES-256 voice sync and keystream.
++ *
++ * A Phase 2 voice call is encrypted when MAC_PTT/ESS announces an algorithm
++ * other than 0x80.  AES-256 (ALGID 0x84) uses a 64-bit message indicator and
++ * AES-256 OFB: the IV is MI || next(MI), the first 16-octet block is
++ * discarded, and each 72-bit AMBE+2 air frame carries 49 encrypted parameter
++ * bits followed by 7 discarded keystream bits (18 frames per 360 ms voice
++ * superframe).  This follows TIA-102.AAAD-A and the P25 Phase 2 ESS/MAC_PTT
++ * schedule decoders such as OP25/DSD-FME use.
++ */
++#ifndef P25P2_P2_CRYPTO_H
++#define P25P2_P2_CRYPTO_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "config.h"
++#include "crypto/aes256.h"
++
++#define P2_ALGID_AES256 0x84u
++#define P2_CRYPTO_FRAMES 18u
++
++typedef struct {
++    const uint8_t *key;     /* caller's 32-byte AES-256 key, or NULL */
++    uint16_t key_kid;       /* key id selected for this call/channel */
++    bool has_key;
++    bool active;            /* keystream ready for the current superframe */
++    bool encrypted;         /* call's algorithm is not clear (0x80) */
++    uint8_t algid;
++    uint16_t call_kid;
++    uint8_t mi[9];          /* current MI, first 64 bits significant */
++    aes_ofb_t ofb;
++    uint8_t frame;          /* next voice frame in the 18-frame superframe */
++} p2_crypto_t;
++
++void p2_crypto_init(p2_crypto_t *c);
++void p2_crypto_set_key(p2_crypto_t *c, const uint8_t *key, uint16_t kid);
++void p2_crypto_reset_call(p2_crypto_t *c);
++void p2_crypto_set_clear(p2_crypto_t *c);
++bool p2_crypto_mi_valid(const uint8_t mi[9]);
++void p2_crypto_next_mi(const uint8_t in[9], uint8_t out[9]);
++
++/* Apply an algorithm/MI update from MAC_PTT or ESS.  Returns true when the
++ * call's AES-256 keystream is active (key present, key IDs match, MI valid). */
++bool p2_crypto_sync(p2_crypto_t *c, uint8_t algid, uint16_t kid, const uint8_t mi[9]);
++
++/* Advance to the next voice superframe's MI (used after a 2V and on an ESS
++ * decode failure), keeping the same active key. */
++void p2_crypto_advance(p2_crypto_t *c);
++
++/* Decrypt or encrypt one 9-byte AMBE+2 air frame in place.  Returns false
++ * when no keystream is active (the frame is left untouched). */
++bool p2_crypto_frame(p2_crypto_t *c, uint8_t frame[9]);
++
++static inline bool p2_crypto_decrypting(const p2_crypto_t *c)
++{
++    return c->active && c->encrypted && c->algid == P2_ALGID_AES256;
++}
++
++#endif
+diff --git a/core/p25p2/uplink_call.c b/core/p25p2/uplink_call.c
+index 32c02ad..8572eb3 100644
+--- a/core/p25p2/uplink_call.c
++++ b/core/p25p2/uplink_call.c
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: GPL-3.0-or-later */
+ #include "uplink_call.h"
++#include <string.h>
+ 
+ enum { ULTRA_SLOTS = 4 * P2_SUPERFRAME_BURSTS, NOT_SENT = UINT8_MAX };
+ 
+@@ -19,6 +20,13 @@ bool p2_uplink_begin(p2_uplink_call *call, uint16_t nac, uint8_t logical_channel
+     return true;
+ }
+ 
++bool p2_uplink_set_aes(p2_uplink_call *call, const uint8_t *key, uint16_t kid, const uint8_t mi[9])
++{
++    if (call->tx.state != P2_TX_PTT || call->tx.left != P2_TX_PTT_BURSTS || call->tx.count)
++        return false;
++    return p2_tx_begin_aes(&call->tx, call->tx.group, call->tx.source, key, kid, mi);
++}
++
+ bool p2_uplink_queue(p2_uplink_call *call, const uint8_t voice[P2_VCW_BYTES])
+ {
+     return p2_tx_voice(&call->tx, voice);
+@@ -94,12 +102,20 @@ p2_uplink_result p2_uplink_slot(p2_uplink_call *call, uint8_t slot, bool timing_
+         return P2_UPLINK_QUIET;
+     if (physical >= 10) {
+         p2_mac mac = { .opcode = P2_MAC_ACTIVE, .offset = (uint8_t)((5 - tx->cycle) % 5),
+-                       .user = true, .svc = 4, .user_group = tx->group, .user_source = tx->source };
++                       .user = true, .svc = (uint8_t)(4 | (tx->aes ? P2_SVC_ENCRYPTED : 0)),
++                       .user_group = tx->group, .user_source = tx->source };
+         return signalling(call, physical, &mac, out);
+     }
+     if (tx->state == P2_TX_PTT) {
+         p2_mac mac = { .opcode = P2_MAC_PTT, .offset = (uint8_t)(tx->left - 1),
+-                       .algid = P2_ALGID_CLEAR, .source = tx->source, .group = tx->group };
++                       .source = tx->source, .group = tx->group };
++        if (tx->aes) {
++            mac.algid = P2_ALGID_AES256;
++            mac.keyid = tx->enc_kid;
++            memcpy(mac.mi, tx->enc_mi, sizeof mac.mi);
++        } else {
++            mac.algid = P2_ALGID_CLEAR;
++        }
+         if (!--tx->left)
+             tx->state = P2_TX_VOICE;
+         return signalling(call, physical, &mac, out);
+diff --git a/core/p25p2/uplink_call.h b/core/p25p2/uplink_call.h
+index 6a3e0a5..ce1ccad 100644
+--- a/core/p25p2/uplink_call.h
++++ b/core/p25p2/uplink_call.h
+@@ -22,6 +22,8 @@ typedef enum {
+ 
+ bool p2_uplink_begin(p2_uplink_call *call, uint16_t nac, uint8_t logical_channel, uint8_t first_slot,
+                      uint32_t source, uint16_t group, const uint8_t mask[P2_MASK_BYTES]);
++/* Convert a just-armed clear call to AES-256 encrypted before its first slot. */
++bool p2_uplink_set_aes(p2_uplink_call *call, const uint8_t *key, uint16_t kid, const uint8_t mi[9]);
+ bool p2_uplink_queue(p2_uplink_call *call, const uint8_t voice[P2_VCW_BYTES]);
+ void p2_uplink_release(p2_uplink_call *call);
+ /* A verified outbound talker SACCH. A different nonzero talker revokes the call. */
+diff --git a/core/p25p2/uplink_grant.c b/core/p25p2/uplink_grant.c
+index 8e7484f..a30cc4f 100644
+--- a/core/p25p2/uplink_grant.c
++++ b/core/p25p2/uplink_grant.c
+@@ -11,7 +11,7 @@ bool p2_uplink_from_grant(p2_uplink_call *call, p25_follow_t *f,
+ 
+     if (call->tx.state != P2_TX_IDLE || !f->cfg->tdma_tx || f->tuning || !f->acc.ptt || f->acc.talk_taken ||
+         v->state != P25_FOLLOW_VOICE || v->req != P25_REQ_TALK || !v->voice_tdma ||
+-        v->unit_call || v->enc || !v->talk_hz || !v->voice_hz ||
++        v->unit_call || (v->enc && !f->cfg->enc_tx) || !v->talk_hz || !v->voice_hz ||
+         v->wacn > 0xFFFFFu || v->sysid > 0xFFFu || v->nac > 0xFFFu ||
+         !p2_slot_clock_next(clock, v->voice_slot, now, lead_us, &slot, &when))
+         return false;
+diff --git a/core/p25p2/uplink_session.c b/core/p25p2/uplink_session.c
+index ffad13f..ad74ad8 100644
+--- a/core/p25p2/uplink_session.c
++++ b/core/p25p2/uplink_session.c
+@@ -32,6 +32,13 @@ bool p2_session_begin(p2_uplink_session *s, p25_follow_t *f, const p2_slot_clock
+     return true;
+ }
+ 
++bool p2_session_set_aes(p2_uplink_session *s, const uint8_t *key, uint16_t kid, const uint8_t mi[9])
++{
++    if (!s->open || s->produced)
++        return false;
++    return p2_uplink_set_aes(&s->call, key, kid, mi);
++}
++
+ void p2_session_release(p2_uplink_session *s)
+ {
+     if (s->microphone) {
+@@ -104,7 +111,8 @@ bool p2_session_observe(p2_uplink_session *s, const p2_mac *mac)
+     } else {
+         return true;
+     }
+-    if (encrypted || (source && source != s->call.tx.source) || (group && group != s->call.tx.group)) {
++    if ((encrypted && !s->call.tx.aes) || (source && source != s->call.tx.source) ||
++        (group && group != s->call.tx.group)) {
+         p2_session_abort(s);
+         return false;
+     }
+diff --git a/core/p25p2/uplink_session.h b/core/p25p2/uplink_session.h
+index 7ce2106..b891dc2 100644
+--- a/core/p25p2/uplink_session.h
++++ b/core/p25p2/uplink_session.h
+@@ -26,6 +26,8 @@ typedef enum {
+ 
+ bool p2_session_begin(p2_uplink_session *s, p25_follow_t *f, const p2_slot_clock *clock,
+                       uint32_t now, uint32_t lead, const dmr_voice_source_t *microphone);
++/* Select AES-256 for the armed call before its first slot. */
++bool p2_session_set_aes(p2_uplink_session *s, const uint8_t *key, uint16_t kid, const uint8_t mi[9]);
+ void p2_session_release(p2_uplink_session *s);
+ void p2_session_abort(p2_uplink_session *s);
+ /* False revokes this call. Cancel pending bursts immediately. */
+diff --git a/core/radio/phase2_radio.inc b/core/radio/phase2_radio.inc
+index 9815b83..c7a547f 100644
+--- a/core/radio/phase2_radio.inc
++++ b/core/radio/phase2_radio.inc
+@@ -28,20 +28,24 @@ static void phase2_mac(void *ctx, uint8_t slot, const p2_mac *mac)
+ 	if (phase2_uplink_mac(mac))
+ 		return;
+ 	switch (mac->opcode) {
+-	case P2_MAC_PTT:
++	case P2_MAC_PTT: {
++		bool keyed = p2_rx_channel_decrypting(&phase2.pcm.rx, slot);
+ 		phase2_mute();
+-		phase2.clear = mac->algid == P2_ALGID_CLEAR && mac->group == f->view.tg;
++		phase2.clear = mac->group == f->view.tg &&
++			       (mac->algid == P2_ALGID_CLEAR || (mac->algid == P2_ALGID_AES256 && keyed));
+ 		accepted = phase2.clear;
+ 		if (phase2.clear)
+ 			phase2.source = mac->source;
+ 		break;
++	}
+ 	case P2_MAC_ACTIVE:
+ 		if (mac->user) {
+-			if (mac->user_group != f->view.tg || (mac->svc & P2_SVC_ENCRYPTED)) {
++			bool keyed = p2_rx_channel_decrypting(&phase2.pcm.rx, slot);
++			if (mac->user_group != f->view.tg || ((mac->svc & P2_SVC_ENCRYPTED) && !keyed)) {
+ 				phase2_mute();
+ 			} else {
+ 				phase2.group_seen = true;
+-				accepted = !phase2.pcm.rx.ch[slot].encrypted;
++				accepted = !phase2.pcm.rx.ch[slot].encrypted || keyed;
+ 				phase2.source = mac->user_source ? mac->user_source : (uint32_t)mac->user_suid & 0xFFFFFFu;
+ 			}
+ 		}
+@@ -118,6 +122,10 @@ static void phase2_start(p25_follow_t *f, bool control)
+ 	phase2.source = 0;
+ 	p2_rx_init(&phase2.pcm.rx, control ? P2_RX_CONTROL : f->view.voice_slot, f->view.wacn, f->view.sysid, f->view.nac,
+ 		   phase2_mac, phase2_frame, f);
++#ifndef PHASE2_KEY_SETUP
++#define PHASE2_KEY_SETUP(rx) ((void)0)
++#endif
++	PHASE2_KEY_SETUP(&phase2.pcm.rx);
+ 	if (control)
+ 		phase2.pcm.rx.on_lcch = phase2_lcch;
+ 	p2_pcm_reset(&phase2.pcm);
+diff --git a/core/radio/phase2_uplink.inc b/core/radio/phase2_uplink.inc
+index 13de669..03f7e15 100644
+--- a/core/radio/phase2_uplink.inc
++++ b/core/radio/phase2_uplink.inc
+@@ -194,6 +194,16 @@ static bool phase2_uplink_prepare(p25_mem_t *m)
+ 	m->uplink = (p2_uplink_session){ 0 };
+ 	bool ok = p2_session_begin(&m->uplink, &t->f, &phase2.pcm.clock, bb->now_us(), P2_TX_LEAD_US,
+ 				   ambeVoiceSource());
++#if CONFIG_AIR_AES
++	if (ok && m->eng.cfg.enc_tx) {
++		uint8_t mi[9] = { 0 };
++		ok = m->eng.cfg.enc_key != NULL && m->eng.cfg.enc_alg == P25_ALGID_AES256 &&
++		     m->eng.hooks.tx_mi != NULL && m->eng.hooks.tx_mi(mi, m->eng.ctx) &&
++		     p2_session_set_aes(&m->uplink, m->eng.cfg.enc_key, m->eng.cfg.enc_kid, mi);
++		if (!ok)
++			p2_session_abort(&m->uplink);
++	}
++#endif
+ 	leave(&t->in_radio);
+ 	if (ok)
+ 		phase2_tx = AIR_TX_PRIMING;
+diff --git a/core/radio/radio_p25.c b/core/radio/radio_p25.c
+index e788082..858c8ca 100644
+--- a/core/radio/radio_p25.c
++++ b/core/radio/radio_p25.c
+@@ -495,12 +495,25 @@ static void trunk_params(p25_trunk_t *t, const p25_trunk_cfg_t *l, const channel
+ 		cfg->enc_alg = l->rx_adp ? P25_ALGID_ADP : l->rx_des ? P25_ALGID_DES_OFB : P25_ALGID_AES256;
+ 		cfg->enc_kid = l->rx_kid;
+ 	}
++	if (l->tx_key && l->rx_key && !l->rx_adp && !l->rx_des && l->rx_kid != 0)
++		cfg->enc_tx = true;
+ #endif
++	c->enc_tx = cfg->enc_tx;
+ }
+ 
+ static air_tx_state_t phase2_tx;
+ static bool phase2_uplink_mac(const p2_mac *mac);
+ static void phase2_resume_capture(uint32_t first_us);
++#if CONFIG_AIR_AES
++static void phase2_key_setup(p2_rx *rx)
++{
++	if (mem != NULL && mem->eng.cfg.enc_key != NULL && mem->eng.cfg.enc_alg == P25_ALGID_AES256)
++		p2_rx_set_key(rx, mem->eng.cfg.enc_key, mem->eng.cfg.enc_kid);
++}
++#define PHASE2_KEY_SETUP(rx) phase2_key_setup(rx)
++#else
++#define PHASE2_KEY_SETUP(rx) ((void)0)
++#endif
+ #include "phase2_radio.inc"
+ #include "phase2_uplink.inc"
+ #if !defined(__csky__)
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 09b7c91..9d7bd13 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -211,7 +211,7 @@ imbeEncTest: imbeEncTest.c $(MBE) $(wildcard $(CORE)/mbe/*.h) $(CORE)/dsp/fxp.h
+ # The receive-only P25 trunking follower (CONFIG_P25_TRUNK): its signaling, and whole systems through the soft modem
+ TESTS   += p25TrunkTest
+ P25TRUNK := $(CORE)/p25/p25_tsbk.c $(CORE)/p25/p25_follow.c $(CORE)/p25/p25_engine.c $(CORE)/air/air_session.c \
+-            $(CORE)/air/air_framer.c $(CORE)/air/air_softmodem.c $(P25) $(FEC)
++            $(CORE)/air/air_framer.c $(CORE)/air/air_softmodem.c $(P25) $(FEC) $(CORE)/dmr/ambe/ambeFec.c
+ P25TDMA := $(wildcard $(CORE)/p25p2/*.c)
+ 
+ p25TrunkTest: p25TrunkTest.c test_tdma_access.inc $(P25TRUNK) $(P25TDMA) $(wildcard $(CORE)/p25/*.h) $(wildcard $(CORE)/air/*.h) $(ROOT)/hal/hal_air.h
+@@ -221,6 +221,10 @@ TESTS += phase2ReceiveGateTest
+ phase2ReceiveGateTest: phase2ReceiveGateTest.c $(CORE)/radio/phase2_radio.inc $(CORE)/radio/p2_selftest_wave.inc $(wildcard $(CORE)/p25p2/*.h) $(P25TRUNK) $(P25TDMA)
+ 	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -Werror -DCONFIG_AIR=1 -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -o $@ phase2ReceiveGateTest.c $(P25TRUNK) $(P25TDMA) -lm
+ 
++TESTS += p25p2AesTest
++p25p2AesTest: p25p2AesTest.c $(wildcard $(CORE)/p25p2/*.h) $(P25TRUNK) $(P25TDMA)
++	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_AIR=1 -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_AIR_AES=1 -o $@ p25p2AesTest.c $(P25TRUNK) $(P25TDMA) -lm
++
+ # The P25 voice path: engine frames through the full-rate decoder to PCM blocks (core/p25/p25Voice.c)
+ TESTS   += p25VoiceTest
+ P25VOICE := p25VoiceTest.c $(CORE)/p25/p25Voice.c $(CORE)/radio/digital_rx_trim.c $(MBE)
+@@ -681,6 +685,7 @@ run: run-core
+ run-core: phase2ReceiveGateTest cwAudioTest radioCoreTest radioCoreTestNoVfoDmr radioCoreTestP25 radioCoreTestP25T radioCoreTestNxdn radioCoreTestNxdnScrambler radioCoreTestP25Nxdn radioCoreTestYsf radioCoreTestM17 radioCoreTestM17Up radioCoreTestAprs radioCoreTestAprsDmr radioFeaturesTest radioFeaturesTestNoDual roamTest radioListenBandsTest radioListenBandsTestMonitor inputTest switchFollowTest aprsRadioTest aprsRadioMdcTest quadratureTest serialmicTest miclevelTest resampleTest \
+           rx2LinkTest keyassignTest powerSwitchTest powerKeyTest boardBandTest batteryTest aesTest voiceCipherTest
+ 	./phase2ReceiveGateTest
++	./p25p2AesTest
+ 	./cwAudioTest
+ 	./aprsRadioTest
+ 	./aprsRadioMdcTest
+diff --git a/tests/host/p25p2AesTest.c b/tests/host/p25p2AesTest.c
+new file mode 100644
+index 0000000..8e0dd1e
+--- /dev/null
++++ b/tests/host/p25p2AesTest.c
+@@ -0,0 +1,222 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// P25 Phase 2 AES-256 voice: clear/encrypted TX->RX round trips, MI/ESS progression,
++// wrong/missing keys and invalid MI denial. No radio or RF hardware.
++#include <stdio.h>
++#include <string.h>
++
++#include "config.h"
++#include "dmr/ambe/ambeFec.h"
++#include "p25p2/p2_call.h"
++#include "p25p2/p2_crypto.h"
++#include "p25p2/uplink_call.h"
++
++#define WACN 0xBEE00u
++#define SYSID 0x3A5u
++#define NAC 0x293u
++#define KID 0x1234u
++
++static int checks, failures;
++#define CHECK(c) do { checks++; if (!(c)) { failures++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
++
++static const uint8_t key_a[32] = {
++	0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
++	0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f
++};
++static const uint8_t key_b[32] = {
++	0xf0,0xe1,0xd2,0xc3,0xb4,0xa5,0x96,0x87,0x78,0x69,0x5a,0x4b,0x3c,0x2d,0x1e,0x0f,
++	0x01,0x23,0x45,0x67,0x89,0xab,0xcd,0xef,0xfe,0xdc,0xba,0x98,0x76,0x54,0x32,0x10
++};
++
++typedef struct {
++	uint8_t voice[64][P2_VCW_BYTES];
++	bool enc[64];
++	unsigned nvoice;
++	p2_mac mac[8];
++	unsigned nmac;
++	unsigned ptts;
++} capture_t;
++
++static void on_mac(void *ctx, uint8_t slot, const p2_mac *m)
++{
++	capture_t *c = ctx;
++	(void)slot;
++	if (c->nmac < 8)
++		c->mac[c->nmac++] = *m;
++	if (m->opcode == P2_MAC_PTT)
++		c->ptts++;
++}
++
++static void on_voice(void *ctx, uint8_t slot, const uint8_t vcw[P2_VCW_BYTES], bool encrypted)
++{
++	capture_t *c = ctx;
++	(void)slot;
++	if (c->nvoice < 64) {
++		memcpy(c->voice[c->nvoice], vcw, P2_VCW_BYTES);
++		c->enc[c->nvoice] = encrypted;
++	}
++	c->nvoice++;
++}
++
++static void make_frames(uint8_t frames[][P2_VCW_BYTES], unsigned n)
++{
++	for (unsigned i = 0; i < n; i++) {
++		uint8_t bits[AMBE_PARAM_BITS];
++		for (unsigned b = 0; b < AMBE_PARAM_BITS; b++)
++			bits[b] = (uint8_t)((((i * 13u + b * 7u + 3u) >> 2) ^ (i >> 1)) & 1u);
++		ambeFecEncode(bits, frames[i]);
++	}
++}
++
++static unsigned run_call(bool encrypted, const uint8_t *tx_key, const uint8_t *rx_key, uint16_t rx_kid,
++                         capture_t *cap, unsigned superframes)
++{
++	p2_tx tx0, tx1;
++	p2_tx *ch[2] = { &tx0, &tx1 };
++	p2_rx rx;
++	uint8_t mask[P2_MASK_BYTES];
++	uint8_t frames[40][P2_VCW_BYTES];
++	uint8_t mi[9] = { 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x00 };
++	unsigned queued = 0;
++	const unsigned total_frames = 36;
++
++	memset(cap, 0, sizeof *cap);
++	make_frames(frames, 40);
++	p2_mask(WACN, SYSID, NAC, mask);
++	p2_tx_init(&tx0, NAC);
++	p2_tx_init(&tx1, NAC);
++	p2_tx_begin(&tx1, 1, 2);
++	if (encrypted) {
++		if (!p2_tx_begin_aes(&tx0, 1234, 4321, tx_key, KID, mi))
++			return 0;
++	} else {
++		p2_tx_begin(&tx0, 1234, 4321);
++	}
++	p2_rx_init(&rx, 0, WACN, SYSID, NAC, on_mac, on_voice, cap);
++	if (rx_key != NULL)
++		p2_rx_set_key(&rx, rx_key, rx_kid);
++
++	while (queued < 16 && tx0.state != P2_TX_IDLE)
++		p2_tx_voice(&tx0, frames[queued++]);
++	for (unsigned sf = 0; sf < superframes; sf++) {
++		for (unsigned b = 0; b < P2_SUPERFRAME_BURSTS; b++) {
++			uint8_t out[P2_BURST_DIBITS];
++			p2_outbound_burst(ch, b, sf, mask, out);
++			p2_rx_burst(&rx, b, out);
++			while (tx0.count < 4 && queued < total_frames)
++				p2_tx_voice(&tx0, frames[queued++]);
++		}
++	}
++	/* save plaintext pointer through a static so callers can compare */
++	static uint8_t plain[40][P2_VCW_BYTES];
++	memcpy(plain, frames, sizeof plain);
++	/* return received voice compare through global below */
++	extern uint8_t test_plain[40][P2_VCW_BYTES];
++	memcpy(test_plain, plain, sizeof plain);
++	return cap->nvoice;
++}
++
++uint8_t test_plain[40][P2_VCW_BYTES];
++
++static bool frames_match(const capture_t *cap, unsigned want)
++{
++	if (cap->nvoice < want)
++		return false;
++	for (unsigned i = 0; i < want; i++)
++		if (cap->enc[i] || memcmp(cap->voice[i], test_plain[i], P2_VCW_BYTES) != 0)
++			return false;
++	return true;
++}
++
++static void test_clear(void)
++{
++	capture_t cap;
++	unsigned n = run_call(false, NULL, key_a, KID, &cap, 3);
++	CHECK(n >= 18 && frames_match(&cap, 18));
++	for (unsigned i = 0; i < cap.nmac; i++)
++		if (cap.mac[i].opcode == P2_MAC_PTT) {
++			CHECK(cap.mac[i].algid == P2_ALGID_CLEAR && cap.mac[i].keyid == 0);
++			break;
++		}
++}
++
++static void test_encrypted_roundtrip(void)
++{
++	capture_t cap;
++	unsigned n = run_call(true, key_a, key_a, KID, &cap, 4);
++	/* At least one complete 360 ms superframe (18 frames) plus the PTT header must decode. */
++	CHECK(n >= 36);
++	CHECK(frames_match(&cap, 36));
++	CHECK(cap.ptts >= 1);
++	bool saw_aes = false;
++	for (unsigned i = 0; i < cap.nmac; i++)
++		if (cap.mac[i].opcode == P2_MAC_PTT) {
++			CHECK(cap.mac[i].algid == P2_ALGID_AES256 && cap.mac[i].keyid == KID);
++			saw_aes = true;
++			break;
++		}
++	CHECK(saw_aes);
++}
++
++static void test_wrong_or_missing_key(void)
++{
++	capture_t cap;
++	/* Right KID, wrong key: the receiver attempts decryption and produces garbage, not the plaintext. */
++	unsigned n = run_call(true, key_a, key_b, KID, &cap, 3);
++	CHECK(n >= 1);
++	CHECK(!frames_match(&cap, n < 12 ? n : 12));
++
++	/* Wrong KID: no keystream, frames are handed on marked encrypted and are not plaintext. */
++	n = run_call(true, key_a, key_b, KID + 1, &cap, 3);
++	CHECK(n >= 1);
++	for (unsigned i = 0; i < (n < 12 ? n : 12); i++)
++		CHECK(cap.enc[i]);
++	CHECK(!frames_match(&cap, n < 12 ? n : 12));
++
++	/* No key selected at all: encrypted call stays muted. */
++	n = run_call(true, key_a, NULL, KID, &cap, 2);
++	CHECK(n >= 1);
++	for (unsigned i = 0; i < (n < 8 ? n : 8); i++)
++		CHECK(cap.enc[i]);
++}
++
++static void test_invalid_inputs(void)
++{
++	p2_tx tx;
++	uint8_t zero[9] = { 0 };
++	p2_tx_init(&tx, NAC);
++	CHECK(!p2_tx_begin_aes(&tx, 1, 2, key_a, KID, zero));
++	CHECK(!p2_tx_begin_aes(&tx, 1, 2, NULL, KID, (uint8_t[9]){ 1 }));
++	CHECK(!p2_tx_begin_aes(&tx, 1, 2, key_a, KID, zero));
++
++	p2_crypto_t c;
++	p2_crypto_init(&c);
++	p2_crypto_set_key(&c, key_a, KID);
++	CHECK(!p2_crypto_sync(&c, P2_ALGID_CLEAR, 0, zero));
++	CHECK(!p2_crypto_decrypting(&c));
++	CHECK(!p2_crypto_sync(&c, P2_ALGID_AES256, KID + 1, (uint8_t[9]){ 1 }));
++	CHECK(!p2_crypto_sync(&c, P2_ALGID_AES256, KID, zero));
++	CHECK(p2_crypto_sync(&c, P2_ALGID_AES256, KID, (uint8_t[9]){ 1, 2, 3, 4, 5, 6, 7, 8, 9 }));
++	CHECK(p2_crypto_decrypting(&c));
++	p2_crypto_set_clear(&c);
++	CHECK(!p2_crypto_decrypting(&c));
++
++	p2_uplink_call up;
++	uint8_t mask[P2_MASK_BYTES];
++	uint8_t mi[9] = { 1, 2, 3, 4, 5, 6, 7, 8, 0 };
++	p2_mask(WACN, SYSID, NAC, mask);
++	CHECK(p2_uplink_begin(&up, NAC, 0, 1, 4321, 1234, mask));
++	CHECK(!p2_uplink_set_aes(&up, key_a, KID, zero));
++	CHECK(p2_uplink_begin(&up, NAC, 0, 1, 4321, 1234, mask));
++	CHECK(p2_uplink_set_aes(&up, key_a, KID, mi));
++	CHECK(up.tx.aes && p2_crypto_decrypting(&up.tx.crypto));
++}
++
++int main(void)
++{
++	test_clear();
++	test_encrypted_roundtrip();
++	test_wrong_or_missing_key();
++	test_invalid_inputs();
++	printf("# p25p2AesTest: %d checks, %s\n", checks, failures ? "FAILED" : "PASSED");
++	return failures != 0;
++}
