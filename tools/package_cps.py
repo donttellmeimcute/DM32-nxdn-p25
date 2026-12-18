@@ -76,6 +76,10 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
         git("apply", str(ASSETS / "networks.patch"))
         # The Channels tab's mode tabs: All, and a tab per mode with its own fields
         git("apply", str(ASSETS / "channel-tabs.patch"))
+        # Share the YSF channel format with the firmware tree. The offline editor has a separate CSV schema.
+        ysf_module = "static/js/codeplug/mode_ysf.js"
+        shutil.copyfile(editor_source / ysf_module, tree / ysf_module)
+        git("apply", str(ASSETS / "ysf-room-csv.patch"))
         subprocess.run(["node", "--test", str(tree / "tests/channel-tabs.test.mjs")], check=True)
         # The matching package uses the same default signal tools as this firmware.
         shutil.copyfile(ASSETS / "signal-tools-custommodes.js", tree / "static/js/flasher/custommodes.js")
@@ -100,7 +104,8 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
             privacy_labels = json.loads((editor_source / f"i18n/{lang}.json").read_text())
             labels.update({key: value for key, value in privacy_labels.items()
                            if key.startswith(("editor.protected.", "editor.bulk_", "editor.keys.bulk_arc4",
-                                              "editor.csv.err.privacy_")) or key == "editor.csv.save_privacy"})
+                                              "editor.csv.err.privacy_", "editor.ysf.room"))
+                           or key in ("editor.csv.save_privacy", "editor.problem.ysf_room")})
             html = html[:mark.start(2)] + json.dumps(labels, ensure_ascii=False) + html[mark.end(2):]
             html = re.sub(r'<script[^>]*src="[^"]*/(?:pwa|kofi-supporters|visit-counter)\.js[^"]*"[^>]*></script>', "", html)
             p.write_text(html)
