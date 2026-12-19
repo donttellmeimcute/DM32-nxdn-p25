@@ -684,6 +684,9 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-reply-diagnostics.patch', cwd=tree)
 	if not args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'dm32-ysf-budget.patch', cwd=tree)
+	# Host UI simulator: uiSim --live (a script a line, the screen after each) and uiSimAll, every mode in the Bubble UI,
+	# for tools/ui_live.py
+	run('git', 'apply', '--binary', PATCH_DIR / 'sim-live.patch', cwd=tree)
 	if args.extended_fm or args.extended_tx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)
 	if args.extended_tx:
