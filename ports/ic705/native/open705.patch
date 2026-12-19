@@ -1,0 +1,602 @@
+--- a/src/Makefile
++++ b/src/Makefile
+@@ -57,7 +57,7 @@
+           -Iinclude -Ilib -Idrivers -Ifs -Iremote \
+           -Irtos -I$(FREERTOS)/include -I$(PORT) \
+           -Igui -Iui -I$(LVGL) -DLV_CONF_INCLUDE_SIMPLE -Iwifi
+-LDLIBS := -Wl,--gc-sections -lgcc
++LDLIBS := -Wl,--gc-sections $(XE_LIB) -lgcc
+ 
+ LIB     := lib/lib.c lib/draw.c lib/log.c lib/mmu.c lib/json.c lib/mmu_off.S
+ DRIVERS := drivers/sd.c drivers/usb.c drivers/lcd.c drivers/power.c drivers/sublink.c \
+@@ -93,7 +93,7 @@
+ WIFI       := wifi/nwp.c wifi/wifi.c wifi/netcon.c wifi/web.c wifi/web_page.S wifi/tci.c wifi/tci_server.c \
+               $(addprefix $(SL_SRC)/,device.c driver.c flowcont.c fs.c netapp.c netcfg.c netutil.c nonos.c \
+                                      sl_socket.c wlan.c)
+-APP_SRC    := app/main.c app/radio_ui.c app/ui_cmd.c app/dsp_files.c app/ids.c app/call_log.c app/call_ui.c app/menu_ui.c app/gps_ui.c app/refcal.c app/refcal_ui.c app/wifi_ui.c app/battery_ui.c app/voc_cmd.c $(WIFI) $(VOCODER) $(MODES) $(GUI) $(RTOS) $(COMMON)
++APP_SRC    := app/xe_codec.c app/main.c app/radio_ui.c app/ui_cmd.c app/dsp_files.c app/ids.c app/call_log.c app/call_ui.c app/menu_ui.c app/gps_ui.c app/refcal.c app/refcal_ui.c app/wifi_ui.c app/battery_ui.c app/voc_cmd.c $(WIFI) $(VOCODER) $(MODES) $(GUI) $(RTOS) $(COMMON)
+ 
+ # the board's link scripts and load addresses; it may change the lists above
+ include board/$(BOARD)/build.mk
+@@ -127,7 +127,7 @@
+ # multiply-adds, so that the results are those of the PC
+ # (tests/voc_bench_pc.c). Their tasks call portTASK_USES_FLOATING_POINT().
+ FPU_CFLAGS := -mfloat-abi=softfp -mfpu=neon -ffp-contract=off -fsingle-precision-constant -Ivocoder
+-$(patsubst %,$(OUT)/obj/%.o,$(basename $(VOCODER) $(MODES)) app/voc_cmd app/refcal): CFLAGS += $(FPU_CFLAGS) -Imodes
++$(patsubst %,$(OUT)/obj/%.o,$(basename $(VOCODER) $(MODES)) app/voc_cmd app/xe_codec app/refcal): CFLAGS += $(FPU_CFLAGS) -Imodes
+ $(OUT)/obj/rtos/start.o: CFLAGS += -mfloat-abi=softfp -mfpu=neon
+ $(OUT)/obj/$(PORT)/portASM.o: CFLAGS += -mfloat-abi=softfp -mfpu=neon
+ 
+--- a/src/app/dsp_files.c
++++ b/src/app/dsp_files.c
+@@ -8,6 +8,8 @@
+ #include "errors.h"
+ #include "fat.h"
+ #include "log.h"
++#include "lib.h"
++#include "xe_pair.h"
+ #include "remote.h"
+ 
+ #define FPGA_FILE  "FPGA.BIN"
+@@ -53,6 +55,10 @@
+     if (ic705_dir || !card_open()) {
+         load(FPGA_FILE, &fpga, FPGA_ROOM);
+         load(PROG_FILE, &prog, PROG_ROOM);
++        if (prog.size != XE_SIZE || crc32(prog.data,prog.size) != XE_CRC) {
++            prog.size = 0;
++            LOGW("XE1POC: wrong DSP pair, digital TX disabled");
++        }
+         load(OURS_FILE, &ours, FPGA_ROOM);
+     }
+     __asm__ volatile("" ::: "memory");  /* the files in place before the flag */
+--- a/src/app/main.c
++++ b/src/app/main.c
+@@ -46,6 +46,12 @@
+ #include "call_ui.h"
+ #include "dsp_files.h"
+ #include "settings.h"
++static int xe_lab_selected(void)
++{
++    struct settings s;
++    settings_get(&s);
++    return s.xe_p25 == 2;
++}
+ #include "sublink.h"
+ #include "usb.h"
+ #include "watchdog.h"
+@@ -322,6 +328,7 @@
+             radio_ref_trim(s.ref_trim - 1);  /* radio_init() starts its PWM with it */
+ 
+     }
++    radio_p2_selected = xe_lab_selected;
+     radio_tx_check = menu_ui_tx_missing;        /* who we are (SET > My Station) */
+     /* Our FPGA (FPGATEST.BIN on the card) if it is there, else stock's;
+      * and stock's if ours does not start: the radio always comes up */
+--- a/src/app/menu_ui.c
++++ b/src/app/menu_ui.c
+@@ -513,15 +513,22 @@
+  * sign (and D-STAR's note to it) goes out in D-STAR, M17 and YSF; the IDs in
+  * DMR, NXDN and P25. Not set (empty, 0): those modes do not transmit
+  * (menu_ui_tx_missing). */
+-enum { MY_CALL, MY_NOTE, MY_DMR, MY_NXDN, MY_P25, MY_N };
++enum { MY_CALL, MY_NOTE, MY_DMR, MY_NXDN, MY_P25, MY_DTG, MY_CC, MY_NTG, MY_RAN, MY_PTG, MY_YSF, MY_PHASE, MY_N };
+ static const char *const my_names[MY_N] = {
+     "My Call Sign", "My Call Note (D-STAR)", "DMR ID", "NXDN ID", "P25 Unit ID",
++    "DMR Group", "DMR Color Code", "NXDN Group", "NXDN RAN",
++    "P25 Group", "YSF TX", "P25 TX",
+ };
+-static const uint32_t my_max[MY_N] = { 0, 0, 16776415, 65519, 16777215 };
++static const uint32_t my_max[MY_N] = { 0, 0, 16776415, 65519, 16777214, 16777215, 15, 65535, 63, 65535, 0, 0 };
+ static int my_editing;                  /* the row whose entry is open */
+ 
+ static uint32_t my_id(const struct settings *s, int i)
+ {
++    if (i==MY_DTG) return s->xe_dmrtg;
++    if (i==MY_NTG) return s->xe_nxtg;
++    if (i==MY_PTG) return s->xe_p25tg;
++    if (i==MY_CC) return s->xe_cc1 ? s->xe_cc1-1 : 1;
++    if (i==MY_RAN) return s->xe_ran1 ? s->xe_ran1-1 : 1;
+     return i == MY_DMR ? s->dmr_id : i == MY_NXDN ? s->nxdn_id : s->p25_id;
+ }
+ 
+@@ -531,10 +538,14 @@
+     struct settings s;
+ 
+     settings_get(&s);
+-    if (i == MY_CALL || i == MY_NOTE)
++    if (i==MY_PHASE)
++        lv_snprintf(t,size,"%s",s.xe_p25==1?"P1 RF":s.xe_p25==2?"P2 LAB - NO RF":"OFF");
++    else if (i==MY_YSF)
++        lv_snprintf(t,size,"%s",s.xe_vw?"VW":"DN");
++    else if (i == MY_CALL || i == MY_NOTE)
+         lv_snprintf(t, size, "%s", (i == MY_CALL ? s.my_call : s.my_note)[0]
+                     ? (i == MY_CALL ? s.my_call : s.my_note) : "-");
+-    else if (my_id(&s, i))
++    else if (my_id(&s, i) || i==MY_CC || i==MY_RAN)
+         lv_snprintf(t, size, "%lu", (unsigned long)my_id(&s, i));
+     else
+         lv_snprintf(t, size, "-");
+@@ -565,12 +576,19 @@
+ 
+         for (; text[n]; n++)
+             v = v * 10 + (uint32_t)(text[n] - '0');
+-        if (n && (v < 1 || v > my_max[i] || n > 8)) {
+-            lv_snprintf(t, sizeof t, "%s: 1 .. %lu", my_names[i], (unsigned long)my_max[i]);
++        int low = i == MY_CC || i == MY_RAN ? 0 : 1;
++        if (n && (v < (uint32_t)low || v > my_max[i] || n > 8)) {
++            lv_snprintf(t, sizeof t, "%s: %d .. %lu", my_names[i], low, (unsigned long)my_max[i]);
+             menu_ui_note(t);
+             return;
+         }
+-        if (i == MY_DMR)
++        if (radio_tx.on || radio_p2_lab) return;
++        if (i==MY_DTG) s.xe_dmrtg=v;
++        else if (i==MY_NTG) s.xe_nxtg=v;
++        else if (i==MY_PTG) s.xe_p25tg=v;
++        else if (i==MY_CC) s.xe_cc1=n?v+1:0;
++        else if (i==MY_RAN) s.xe_ran1=n?v+1:0;
++        else if (i == MY_DMR)
+             s.dmr_id = v;
+         else if (i == MY_NXDN)
+             s.nxdn_id = (uint16_t)v;
+@@ -586,6 +604,13 @@
+     char t[12];
+ 
+     settings_get(&s);
++    if (radio_tx.on || radio_p2_lab) return;
++    if (i==MY_YSF || i==MY_PHASE) {
++        if (i==MY_YSF) s.xe_vw=!s.xe_vw;
++        else s.xe_p25=(s.xe_p25+1)%3;
++        settings_set(&s);
++        return;
++    }
+     my_editing = i;
+     if (i == MY_CALL || i == MY_NOTE) {
+         ui_entry_open(i == MY_CALL ? "MY CALL SIGN" : "MY CALL NOTE", UI_ENTRY_CALL,
+@@ -608,11 +633,17 @@
+     case RADIO_DV: case RADIO_M17: case RADIO_YSF:
+         return s.my_call[0] ? 0 : "MY CALL";
+     case RADIO_DMR:
+-        return s.dmr_id ? 0 : "DMR ID";
++        if (!s.dmr_id || s.dmr_id>16776415) return "DMR ID";
++        if (s.xe_cc1>16) return "DMR CC";
++        return s.xe_dmrtg && s.xe_dmrtg<=16777215 ? 0 : "DMR Group";
+     case RADIO_NXDN48: case RADIO_NXDN96:
+-        return s.nxdn_id ? 0 : "NXDN ID";
++        if (!s.nxdn_id || s.nxdn_id>65519) return "NXDN ID";
++        if (s.xe_ran1>64) return "NXDN RAN";
++        return s.xe_nxtg && s.xe_nxtg<=65535 ? 0 : "NXDN Group";
+     case RADIO_P25:
+-        return s.p25_id ? 0 : "P25 ID";
++        if (s.xe_p25!=1) return "P25 TX (P1 RF)";
++        if (!s.p25_id || s.p25_id>=16777215) return "P25 ID";
++        return s.xe_p25tg && s.xe_p25tg<=65535 ? 0 : "P25 Group";
+     default:
+         return 0;
+     }
+--- a/src/app/radio_ui.c
++++ b/src/app/radio_ui.c
+@@ -1555,7 +1555,18 @@
+     case B_RDS_PS: case B_RDS_RT:       /* WFM's RDS (modes/rds.c), unless SET > Function says OFF */
+         v->text = rds_text(bind == B_RDS_PS, text, sizeof text);
+         break;
+-    case B_MODE_NAME: v->text = mode_names[tuned_mode()]; break;
++    case B_MODE_NAME: {
++        int m = tuned_mode();
++        v->text = mode_names[m];
++        if (m == RADIO_P25 || m == RADIO_YSF) {
++            struct settings s;
++            settings_get(&s);
++            v->text = m == RADIO_YSF ? (s.xe_vw ? "YSF VW" : "YSF DN") :
++                radio_p2_lab ? "P2 TEST" : s.xe_p25 == 2 ? "P2 LAB" :
++                s.xe_p25 == 1 ? "P25 P1" : "P25 RX";
++        }
++        break;
++    }
+     case B_FREQ_TEXT: {                 /* the one-line frequency (EXPD): "438.500.00" */
+         uint32_t hz = tuned();
+ 
+--- a/src/app/voc_cmd.c
++++ b/src/app/voc_cmd.c
+@@ -59,6 +59,8 @@
+ #include "voc_bench.h"
+ #include "voc_up6.h"
+ #include "play_tx.h"
++#include "settings.h"
++#include "xe_tx.h"
+ #include "dsp.h"
+ #include "voc_cmd.h"
+ #include "scope_rx.h"
+@@ -169,6 +171,32 @@
+ }
+ 
+ /* this task: the samples come in */
++static void xe_profile_start(int mode, int lab)
++{
++    struct settings s;
++    settings_get(&s);
++    struct xe_profile p = {0};
++    if (lab) {
++        p.mode=XE_P2_LAB;
++        p.source=1; p.group=1; /* local fixture, never a network identity */
++    } else if (mode==RADIO_DMR) {
++        p.mode=XE_DMR;
++        p.source=s.dmr_id; p.group=s.xe_dmrtg;
++        p.cc=s.xe_cc1?s.xe_cc1-1:1;
++    } else if (mode==RADIO_YSF) {
++        p.mode=s.xe_vw?XE_VW:XE_DN;
++        for (int k=0;k<8;k++) p.call[k]=s.my_call[k];
++    } else if (mode==RADIO_P25) {
++        p.mode=XE_P1;
++        p.source=s.p25_id; p.group=s.xe_p25tg;
++    } else {
++        p.mode=mode==RADIO_NXDN48?XE_N48:XE_N96;
++        p.source=s.nxdn_id; p.group=s.xe_nxtg;
++        p.ran=s.xe_ran1?s.xe_ran1-1:1;
++    }
++    if (!xe_start(&p)) radio_want_tx=0;
++}
++
+ static void link_run(void)
+ {
+     const struct dv_mode *m = mode_of(radio.mode);
+@@ -208,33 +236,55 @@
+     }
+     if (ring_mic.wr != ring_mic.rd) {
+         static int16_t out[256 * LINK_TX_PER];
+-
+-        if (!transmitting || ticks() - mic_last > TX_GAP_MS * TICKS_PER_MS) {
++        static uint8_t tags[256];
++        static unsigned epoch;
++        static int broken;
++        int xe = m!=&dv_m17 && m!=&dv_dstar;
++        if (xe && !radio_tx.on && !radio_p2_lab) {
++            ring_mic.rd=ring_mic.wr;
++            return;
++        }
++
++        if (!transmitting || epoch != xe_epoch || ticks() - mic_last > TX_GAP_MS * TICKS_PER_MS) {
++            epoch = xe_epoch;
++            broken = 0;
+             transmitting = 1;
+             tx_stopping = tx_sent = 0;
+             radio_tx_hold = 1;          /* the transmitter on until the terminator is out */
+-            m->tx_start();
++            if (xe) xe_profile_start(radio.mode,radio_p2_lab);
++            else m->tx_start();
+             play_audio_start();
+         }
+         if (radio_tx_end && !tx_stopping) {     /* the end asked: the mode's terminator */
+             tx_stopping = 1;
+-            m->tx_stop();
++            if (xe) xe_release(); else m->tx_stop();
+         }
+         while ((n = (int)(ring_mic.wr - ring_mic.rd)) > 0) {
+             if (n > 256)
+                 n = 256;
+             t0 = ticks();
+-            for (int i = 0; i < n; i++)
+-                if (!m->tx_sample(ring_mic.x[(ring_mic.rd + (uint32_t)i) & (LINK_RING - 1)],
+-                                  out + i * LINK_TX_PER) && !tx_sent)
+-                    tx_sent = 1;
++            for (int i = 0; i < n; i++) {
++                int16_t mic=ring_mic.x[(ring_mic.rd+(uint32_t)i)&(LINK_RING-1)];
++                int live=xe ? xe_tick(mic,out+i,tags+i) : m->tx_sample(mic,out+i*LINK_TX_PER);
++                if (!live && !tx_sent) tx_sent=1;
++            }
+             ring_mic.rd += (uint32_t)n;
+             t0 = ticks() - t0;
+             link.tx_busy += t0;
+             if (t0 > link.tx_max)
+                 link.tx_max = t0;
+-            play_tx_put(out, n * LINK_TX_PER, LINK_STEP);
+-            link.tx_out += (uint32_t)(n * LINK_TX_PER);
++            if (xe) {
++                unsigned resets=play_stats.resets;
++                if (xe_failed() || broken || play_xe_put(out,tags,n)!=n || resets!=play_stats.resets) {
++                    broken=1;
++                    radio_want_tx=0;
++                    radio_tx_hold=0;
++                }
++                link.tx_out+=(uint32_t)n;
++            } else {
++                play_tx_put(out,n*LINK_TX_PER,LINK_STEP);
++                link.tx_out+=(uint32_t)(n*LINK_TX_PER);
++            }
+             if (tx_sent == 1) {         /* the terminator put: on the air once the rings pass it */
+                 tx_sent = 2;
+                 tx_off_at = ticks() + (uint32_t)(play_ahead_ms() + TX_DRAIN_MS) * TICKS_PER_MS;
+--- a/src/drivers/play_tx.c
++++ b/src/drivers/play_tx.c
+@@ -149,7 +149,7 @@
+ /* n samples, each in a word tagged @tag (bits 15..8) followed by step - 1
+  * frames of zeros: sound (tag 1, step 1), or a transmitter's frequency at
+  * 48000 / step (tag 2, src/dsp/armlink.h) */
+-static int put(const int16_t *s, int n, int step, uint32_t tag)
++static int put(const int16_t *s, int n, int step, uint32_t tag, const uint8_t *tags)
+ {
+     static uint32_t last;
+     int d = dma_index();
+@@ -167,7 +167,7 @@
+     }
+     w0 = wr;
+     for (int i = 0; i < n; i++) {
+-        uint32_t w = (uint32_t)(uint16_t)s[i] << 16 | tag << 8;
++        uint32_t w = (uint32_t)(uint16_t)s[i] << 16 | (tags ? (uint32_t)tags[i] : tag) << 8;
+ 
+         ring[wr] = w;
+         ring[wr + 1] = w;
+@@ -185,12 +185,18 @@
+ 
+ int play_audio_put(const int16_t *s, int n)
+ {
+-    return put(s, n, 1, 1);
++    return put(s, n, 1, 1, 0);
+ }
+ 
+ int play_tx_put(const int16_t *s, int n, int step)
+ {
+-    return put(s, n, step, 2);
++    return put(s, n, step, 2, 0);
++}
++
++int play_xe_put(const int16_t *s, const uint8_t *tags, int n)
++{
++    if (!tags || !s || n < 1 || n > 256) return 0;
++    return put(s, n, 6, 0, tags);
+ }
+ 
+ int play_ahead_ms(void)
+--- a/src/drivers/play_tx.h
++++ b/src/drivers/play_tx.h
+@@ -14,6 +14,7 @@
+ };
+ extern struct play_stats play_stats;
+ 
++int play_xe_put(const int16_t *, const uint8_t *, int);
+ void play_start(void);                  /* after scope_start(): its clocks and modules */
+ void play_stop(void);
+ void play_poll(void);                   /* every 10 ms */
+--- a/src/drivers/radio.c
++++ b/src/drivers/radio.c
+@@ -1060,7 +1060,7 @@
+     if (modes[mode].w42)
+         cmd(modes[mode].w42);
+     if (RADIO_MODE_DV(mode))
+-        cmd(0x73020602);                /* the rates of the modes on the ARM (src/modes/modes.h LINK_WORD) */
++        cmd(mode == RADIO_M17 || mode == RADIO_DV ? 0x73020602 : 0x73020606);                /* the rates of the modes on the ARM (src/modes/modes.h LINK_WORD) */
+ }
+ 
+ static volatile uint32_t sub_hz, sub_sent = 0xFFFFFFFF;
+@@ -2237,8 +2237,11 @@
+         *d = (uint8_t)radio_tx_didv;
+ }
+ volatile int radio_want_tx = -1;        /* seconds to transmit, 0 stop; -1 nothing asked */
++int (*radio_p2_selected)(void);
++volatile int radio_p2_lab;
++volatile unsigned xe_epoch;
+ volatile int radio_tx_hold, radio_tx_end;       /* radio.h: a digital mode's terminator */
+-#define TX_TAIL_MAX_MS 800              /* its time at most (P25: up to two LDUs, 360 ms, and a TDU) */
++#define TX_TAIL_MAX_MS 900              /* its time at most (P25: up to two LDUs, 360 ms, and a TDU) */
+ volatile int radio_want_dsp_flash;      /* 1: boot the SHARC from its flash (stock's program) */
+ volatile int radio_hold, radio_held;    /* radio.h: the DSP link left alone */
+ struct radio_tx_state radio_tx;
+@@ -2564,6 +2567,34 @@
+     int ptt = ptt_poll(now), stop;
+     static int by_ptt, by_key;
+ 
++    /* The local P2 exercise owns the physical PTT edge, never TX_ON.
++     * No change of selection or remote request can turn this into RF. */
++    static uint32_t lab_since;
++    if (radio_p2_lab) {
++        radio_want_tx = -1;
++        if (ptt == 0 || want == 0) radio_tx_end = 1;
++        if ((radio_tx_end && !radio_tx_hold) || !dsp_from_sd ||
++            now - lab_since > 15000u * TICKS_PER_MS) {
++            cmd(0x75000000);
++            radio_p2_lab = radio_tx_hold = radio_tx_end = 0;
++            ptt_src = -1;
++        }
++        return 1;
++    }
++    if (ptt == 1 && !radio_tx.on && radio.mode == RADIO_P25 &&
++        radio_p2_selected && radio_p2_selected()) {
++        radio_want_tx = -1;
++        if (dsp_from_sd && radio.rx && !battery_empty()) {
++            lab_since = now;
++            ptt_src = (PPR(5) & P5_MICPTT) ? 0 : 2;
++            bt_audio_words();
++            radio_tx_end = radio_tx_hold = 0;
++            xe_epoch++;
++            radio_p2_lab = 1;
++            cmd(0x75000002);
++        }
++        return 1;
++    }
+     if (ptt == 1 && want < 0 && !radio_tx.on) {
+         want = PTT_MAX_S;
+         by_ptt = 1;
+@@ -2593,7 +2624,13 @@
+         /* the battery nearly empty and no DC: the PA's supply is the
+          * battery (USB only charges it), and gives no power [HW,
+          * 2026-12-18: 6.4 V, 0.02 W out at 10 %] */
+-        if (want > 0 && !radio_tx.on && battery_empty()) {
++        if (want > 0 && !radio_tx.on && RADIO_MODE_DV(radio.mode) &&
++            (!dsp_from_sd || !radio_tx_check || (radio.mode == RADIO_P25 &&
++              (!radio_p2_selected || radio_p2_selected())))) {
++            radio_tx_refused = "DV TX disabled";
++            radio_tx_refused_band = 1;
++            radio_tx_refusals++;
++        } else if (want > 0 && !radio_tx.on && battery_empty()) {
+             radio_tx_refused = "TX: BATTERY EMPTY";
+             radio_tx_refused_band = 1;
+             radio_tx_refusals++;
+@@ -2624,6 +2661,7 @@
+             memcpy(radio_tx.sub_rx, sublink_regs() + 0x20, sizeof radio_tx.sub_rx);
+             LOGI("TX on: %lu.%06lu MHz, mode %d, drive %02x, %d s", (unsigned long)(radio.hz / 1000000),
+                  (unsigned long)(radio.hz % 1000000), radio.mode, tx_drive_of(radio.band, radio_tx_power), want);
++            xe_epoch++;
+             tx_on();
+             radio_tx.ms_on = 0;         /* tx_protect: a new one */
+             radio_tx.on = 1;
+--- a/src/drivers/radio.h
++++ b/src/drivers/radio.h
+@@ -240,6 +240,9 @@
+ int radio_scope_max_khz(void);           /* the widest span now */
+ /* the app: what @mode would send that is not set ("MY CALL"), 0 nothing;
+  * a transmission is refused then, and counted for the screen's note */
++extern int (*radio_p2_selected)(void);
++extern volatile int radio_p2_lab;
++extern volatile unsigned xe_epoch;
+ extern const char *(*radio_tx_check)(int mode);
+ extern volatile const char *radio_tx_refused;
+ extern volatile int radio_tx_refused_band;  /* 1: radio_tx_refused is the whole reason */
+--- a/src/dsp/armlink.c
++++ b/src/dsp/armlink.c
+@@ -228,8 +228,14 @@
+ 
+ const struct rx_machine rx_link = { "link", link_rx_reset, link_rx, link_rx_power };
+ 
++int xe_bank;
++float xe_level;
++static float levels[9], slope;
++
+ void link_tx_start(void)
+ {
++  zero(levels, 9);
++  xe_level = slope = 0.0f;
+   rates();
+   if (d_mic.n != D_TAPS * k_mic)
+     dec_set(&d_mic, k_mic);
+@@ -263,6 +269,25 @@
+   const float *h;
+   float y;
+ 
++  if (xe_bank) {
++    int tag = (w >> 8) & 255;
++    newest = k_tx == 6 && (tag & 192) == xe_bank;
++    /* Delay the amplitude with the 96-tap interpolator. One DCR
++       word each six frames. Interpolate the ramps, never FM silence
++       in place of a slot gap. Stray and missing words fail closed. */
++    if (newest) {
++      for (j = 8; j > 0; j--)
++        levels[j] = levels[j-1];
++      levels[0] = (float)(tag & 63) * (1.0f/63.0f);
++      xe_level = levels[8];
++      slope = (levels[7] - levels[8]) * (1.0f/6.0f);
++    } else if (ph_tx + 1 >= k_tx || tag != 0) {
++      zero(levels, 9);
++      xe_level = slope = 0.0f;
++    } else {
++      xe_level += slope;
++    }
++  }
+   if (k_tx == 0) {
+     y_tx = 0.0f;
+     return;
+--- a/src/dsp/armlink.h
++++ b/src/dsp/armlink.h
+@@ -41,6 +41,11 @@
+ #define LINK_TAG_MIC 0x1E
+ #define LINK_TAG_AUDIO 0x1A
+ #define LINK_TAG_AUDIO_R 0x17
++/* DCR_PLAY bits 15..14: 01 FDMA, 10 DMR, 11 internal P2.
++   Bits 13..8: amplitude. 00 keeps Open705 audio and M17/D-STAR. */
++#define XE_LAB_MODE 0x27
++extern int xe_bank;
++extern float xe_level;
+ #define LINK_PLAY_TX 2          /* the DCR_PLAY word's bits 15..8 */
+ #define LINK_DEV_FULL 4000.0f   /* Hz at full scale (src/modes/m17.h M17_DEV_FULL) */
+ 
+--- a/src/dsp/main.c
++++ b/src/dsp/main.c
+@@ -346,7 +346,7 @@
+   else if (top == 0x74)
+     tx_force(w);                /* ours, a test (tx.h) */
+   else if (top == 0x75)
+-    loopback = w & 1;           /* ours, a test: the transmitter into the receiver */
++    loopback = (w & 3) == 2 ? 2 : w & 1;           /* ours, a test: the transmitter into the receiver */
+   else if (top == 0x76)
+     bt_gain = (float)(w & 0xFFFF) * (1.0f / 256.0f);
+   else if (top == 0x77)
+@@ -568,12 +568,12 @@
+     if (loopback && !transmitting) {
+       float li, lq;
+ 
+-      tx_frame(1, setup.mode,  /* the transmit audio's source, as on air */
++      tx_frame(1, loopback == 2 ? XE_LAB_MODE : setup.mode,  /* the transmit audio's source, as on air */
+                (float)src_word() * (src_gain() / 2147483648.0f), &li, &lq);
+       f.i = to_word(clamp(li));
+       f.q = to_word(clamp(lq));
+     }
+-    a = transmitting && setup.mode >= RX_DSTAR ? 0.0f : clamp(rx->frame(&f));
++    a = (loopback == 2 || (transmitting && setup.mode >= RX_DSTAR)) ? 0.0f : clamp(rx->frame(&f));
+     d = setup.mode == RX_WFM && !transmitting ? wfm_side() : 0.0f;   /* stereo's L-R */
+     l = a;
+     a = play_out(a, setup.mode);
+@@ -620,7 +620,7 @@
+     {
+       float xi, xq;
+ 
+-      if (loopback && !transmitting)
++      if (loopback == 2 || (loopback && !transmitting))
+         xi = xq = 0.0f;           /* made above, for the receiver */
+       else
+         tx_frame(transmitting, setup.mode,
+--- a/src/dsp/tx.c
++++ b/src/dsp/tx.c
+@@ -132,7 +132,7 @@
+ 
+ void tx_force(int w)
+ {
+-  force = w & 0xFF;
++  force = (w & 0xFF) == XE_LAB_MODE ? 0 : (w & 0xFF);
+   dv_sign = (w & 0x100) ? -1.0f : 1.0f;
+ }
+ 
+@@ -249,7 +249,9 @@
+   dev = (mode == RX_FMN ? 2500.0f : 5000.0f) / FS;
+   if (force)
+     mode = mode_now = force;
+-  dv = mode >= RX_DSTAR && mode <= RX_NXDN96;
++  dv = mode >= RX_DSTAR && mode <= XE_LAB_MODE;
++  xe_bank = mode == XE_LAB_MODE ? 192 : mode == RX_DMR ? 128 :
++            (mode == RX_YSF || mode == RX_P25 || mode == RX_NXDN48 || mode == RX_NXDN96) ? 64 : 0;
+   if (dv)
+     link_tx_start();
+ }
+@@ -295,7 +297,7 @@
+ {
+   float a, zi = 0.0f, zq = 0.0f, p;
+ 
+-  if (on && !was_on)
++  if (on && (!was_on || (mode_now == XE_LAB_MODE) != (mode == XE_LAB_MODE)))
+     tx_reset(mode);
+   was_on = on;
+   /* the envelope: a raised cosine over RAMP_N samples, up while on */
+@@ -362,6 +364,13 @@
+     zi = test_level * tone_a.c;
+     zq = test_level * tone_a.s;
+   }
++  if (dv && xe_bank) {
++    zi *= xe_level;
++    zq *= xe_level;
++  }
++  /* The private loop cannot drain into SPORT2A even after release. */
++  if (mode_now == XE_LAB_MODE && (mode != XE_LAB_MODE || !on))
++    zi = zq = 0.0f;
+   /* the transmit IF is inverted: send the conjugate */
+   *si = env * zi;
+   *sq = -env * zq;
+--- a/src/rtos/settings.h
++++ b/src/rtos/settings.h
+@@ -79,6 +79,9 @@
+     uint8_t key_bkin;                   /* 1: BK-IN (semi break-in) */
+     uint8_t key_delay;                  /* BK-IN's delay, dots x 10: 20..130 */
+     uint8_t batt_bars;                  /* the status bar's battery: 1 four bars, 0 the percentage */
++    /* Align past all old padding. Zero group means not configured. */
++    uint32_t xe_dmrtg, xe_nxtg, xe_p25tg;
++    uint8_t xe_vw, xe_p25, xe_cc1, xe_ran1;
+ };
+ 
+ /* the remote task, once the card is open: the newer good file, or the

@@ -46,3 +46,25 @@ jobs:
           name: IC705-XE1POC-lab
           path: ports/ic705/build/package/
           if-no-files-found: error
+
+  standalone:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ports/ic705
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install embedded build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi gcc-multilib
+      - name: Compile and test the paired Open705 ARM and SHARC images
+        run: bash native/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IC705-Open705-XE1POC
+          path: ports/ic705/build/native/package/
+          if-no-files-found: error
