@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 lyra XE1POC
+RF := third_party/radiofoundry
+DM := third_party/dm32/src
+SDK := third_party/icap
+INCLUDES := -Iinclude -I$(RF)/core -I$(RF)/hal -I$(DM) -I$(SDK)
+FLAGS := -std=gnu11 -Os -Wall -Wextra -Werror -fno-strict-aliasing -ffunction-sections -fdata-sections
+CPPFLAGS += $(INCLUDES) -DCONFIG_AIR_AES=0 -DCONFIG_P25_DES=0 -DCONFIG_P25=1 -DCONFIG_YSF=1 -DCONFIG_NXDN=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_NXDN_SCRAMBLER=0
+CODE := $(sort $(shell find $(RF)/core $(DM) src -name '*.c'))
+OBJECTS := $(patsubst %.c,build/%.o,$(CODE))
+.PHONY: all test clean arm
+all: build/libdv.a
+build/third_party/%.o: FLAGS += -Wno-unused-parameter
+build/%.o: %.c
+	@mkdir -p $(@D)
+	@$(CC) $(CPPFLAGS) $(FLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
+build/libdv.a: $(OBJECTS)
+	@$(AR) rcs $@ $^
+clean:
+	rm -rf build
+-include $(OBJECTS:.o=.d)
+
+ARMCC := arm-none-eabi-gcc
+ARCH := -mcpu=cortex-a9 -marm -mfpu=neon-vfpv3 -mfloat-abi=hard
+ARMFLAGS := $(ARCH) -ffreestanding -fno-builtin -fno-pic -fno-common -mword-relocations \
+   -fno-section-anchors -fno-tree-loop-distribute-patterns -fno-unwind-tables -fno-asynchronous-unwind-tables
+ARMOBJECTS := $(patsubst %.c,build/arm/%.o,$(CODE))
+build/arm/third_party/%.o: FLAGS += -Wno-unused-parameter
+build/arm/%.o: %.c
+	@mkdir -p $(@D)
+	@$(ARMCC) $(CPPFLAGS) $(FLAGS) $(ARMFLAGS) -MMD -MP -c $< -o $@
+build/arm/libdv.a: $(ARMOBJECTS)
+	arm-none-eabi-ar rcs $@ $^
+-include $(ARMOBJECTS:.o=.d)

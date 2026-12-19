@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 The RadioFoundry Authors
+// Copyright (c) 2026 lyra XE1POC (changes)
+// A P25 trunking follower (docs/spec/p25-trunking.md): it hunts for a system's control channel, holds it while its
+// signaling decodes, and follows voice channel grants for the talk groups it is given, handing the voice channel to
+// the conventional call layer (p25_engine.h) and coming back when the call ends. With the transmit side on
+// (P25_FOLLOW_TX) it also registers, affiliates to its talk group and asks for a voice channel when PTT is pressed
+// (docs/spec/p25-trunking.md 5). Build switch CONFIG_P25_TRUNK.
+//
+// Pure: no RTOS call, no blocking, no transmitter of its own. Time comes in as a millisecond tick on every call;
+// tuning and inbound blocks go out through the caller's hooks. All calls come from one task (the provider's, where units arrive, is
+// the natural one; tick it from there too), or under one lock. The state is one structure the caller places.
+#ifndef RFOUNDRY_P25_FOLLOW_H
+#define RFOUNDRY_P25_FOLLOW_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "p25_tsbk.h"
+
+#define P25_FOLLOW_WACN_ANY	0xFFFFFFu	// any value over 20 bits
+#define P25_FOLLOW_SYSID_ANY	0xFFFFu		// any value over 12 bits
+#define P25_FOLLOW_IDENS	16
+#define P25_FOLLOW_LEARN	4		// control channels learned off air (secondary, adjacent sites)
+
+#define P25_FOLLOW_PATCH_GROUPS	4	// recent supergroups that contain a watched talk group
+
+// Timers, ms
+#define P25_FOLLOW_DWELL_MS	600	// a control channel candidate with nothing decoded: the next
+#define P25_FOLLOW_ID_MS	4000	// ... with signaling but not yet the system's identity
+#define P25_FOLLOW_CC_LOST_MS	1000	// nothing decoded on the control channel held: hunt again
+#define P25_FOLLOW_BACKOFF_MS	2000	// after a pass with no control channel, the wait on the first, doubled each pass
+#define P25_FOLLOW_BACKOFF_MAX	30000
+#define P25_FOLLOW_REJOIN_MS	1500	// after a call's terminator, its updates are not followed again for this long
+#define P25_FOLLOW_VOICE_LOST_MS 1000	// defaults for the cfg's 0
+#define P25_FOLLOW_CALL_MAX_MS	120000
+#define P25_FOLLOW_PATCH_MS	30000	// expire a patch whose deletion was missed
+
+// p25_follow_cfg_t.flags
+#define P25_FOLLOW_SKIP_ENC	0x01	// grants and calls marked encrypted are not followed
+#define P25_FOLLOW_PLAN_ONLY	0x02	// only the programmed identifier plan: identifiers off air are not learned
+#define P25_FOLLOW_ALL_GROUPS	0x04	// every talk group of the system
+#define P25_FOLLOW_NO_UNIT	0x08	// unit to unit calls to or from unit_id are not followed
+#define P25_FOLLOW_TX		0x10	// the transmit side: register, affiliate, ask for voice channels (unit_id set)
+#define P25_FOLLOW_NO_REG	0x20	// ... without registering or affiliating: PTT asks at once
+#define P25_FOLLOW_LIST_ONLY	0x40	// group grants match the RX list, without adding talk_group
+
+// Access timers, ms (docs/spec/p25-trunking.md 5)
+#define P25_ACC_SITE_MS		2000	// on a control channel without its site's identity yet: register anyway
+#define P25_ACC_ANSWER_MS	1000	// an inbound block without an answer: sent again
+#define P25_ACC_TRIES		3	// sends of one request
+#define P25_ACC_GAP_MS		100	// a resend waits this much plus up to P25_ACC_GAP_MS x 3 at random
+#define P25_ACC_BUSY_MS		20	// the inbound channel busy: look again after this plus up to 3 times it
+#define P25_ACC_RETRY_MS	10000	// registration unanswered: the wait before the next round, doubled each round
+#define P25_ACC_RETRY_MAX	60000
+#define P25_ACC_QUEUE_MS	10000	// a queued voice request: the longest wait for its grant
+#define P25_ACC_TALK_MAX_MS	(P25_FOLLOW_CALL_MAX_MS + 10000)	// on our voice channel at most without the end
+
+// A control channel to hunt: its receive frequency, or its channel number through the identifier table
+typedef struct {
+	uint32_t hz;		// 0: from chan
+	uint32_t tx_hz;		// the inbound frequency; 0: hz (or chan's) plus the identifier's transmit offset
+	uint16_t chan;		// identifier << 12 | channel; 0 none
+	uint8_t site;		// for the view (0xFF none)
+} p25_follow_cc_t;
+
+// A programmed channel identifier
+typedef struct {
+	uint32_t base_hz;
+	uint32_t spacing_hz;	// a multiple of 5 Hz, at most 327675
+	int32_t tx_off_hz;	// the subscriber's transmit frequency minus its receive frequency
+	uint8_t slots;		// channels per carrier (TDMA), 0 or 1 = FDMA
+	bool tdma;		// not playable here: grants on it are refused
+} p25_follow_iden_t;
+
+typedef struct {
+	uint32_t wacn;		// P25_FOLLOW_WACN_ANY: any
+	uint16_t sysid;		// P25_FOLLOW_SYSID_ANY: any
+	uint16_t nac;		// of the control channel; P25_NAC_ANY: any
+	uint8_t flags;		// P25_FOLLOW_*
+	bool tdma_rx;		// a Phase 2 group voice receiver is available
+	bool tdma_tx;		// a Phase 2 voice transmitter is available
+	bool tdma_cc;		// try the TDMA control channel receiver during hunts
+	uint32_t unit_id;	// ours; 0 none
+	uint16_t talk_group;	// 0 none
+	uint8_t ngroups;	// more talk groups followed
+	const uint16_t *groups;
+	uint8_t ncc;		// control channels in hunt order, the first the primary
+	const p25_follow_cc_t *cc;
+	uint16_t iden_set;	// bit n: iden[n] is programmed
+	const p25_follow_iden_t *iden;	// P25_FOLLOW_IDENS entries when iden_set
+	uint32_t hold_ms;	// after a followed group call, only its talk group is followed for this long; 0 none
+	uint32_t voice_lost_ms;	// no voice for this long on a voice channel: back; 0 default
+	uint32_t call_max_ms;	// on a voice channel at most; 0 default
+	uint32_t fallback_ms;	// no control channel for this long: the fallback hook; 0 never
+} p25_follow_cfg_t;
+
+// Tune: a control channel (id 0), a group call (id = talk group), a unit to unit call (id = the called unit), or the
+// voice channel granted to us (id = talk group; view.talk_hz is where we transmit)
+enum { P25_FOLLOW_TUNE_CONTROL, P25_FOLLOW_TUNE_GROUP, P25_FOLLOW_TUNE_UNIT, P25_FOLLOW_TUNE_TALK, P25_FOLLOW_TUNE_LCCH };
+
+enum { P25_LCCH_DEFER, P25_LCCH_SENT_SINGLE, P25_LCCH_SENT_DUAL, P25_LCCH_FAILED };
+
+typedef struct {
+	// Retune the receiver to hz. Units still in the pipe are of the old channel: call p25_follow_retuned once the
+	// receiver is on the new one (from inside the hook too, if the caller retunes at once). On a voice channel the
+	// caller sets the engine's selective squelch to id for a group call
+	void (*tune)(uint32_t hz, uint8_t what, uint32_t id, void *ctx);
+	// No control channel for cfg.fallback_ms: the caller may move to its fallback channel (once per loss)
+	void (*fallback)(void *ctx);
+	// Send blk (a sealed inbound block) on hz, the control channel's inbound frequency, as soon as it can, then
+	// receive on the control channel again. False: it can't transmit now (counted; the request is sent again later)
+	bool (*send)(uint32_t hz, const uint8_t blk[P25_TSBK_BYTES], void *ctx);
+	uint32_t (*rx_override)(uint16_t channel, void *ctx);
+	// Confirm SENT only after the timed IECI burst finishes. DEFER keeps waiting.
+	uint8_t (*send_lcch)(uint32_t hz, uint8_t opcode, uint16_t group, uint32_t source, void *ctx);
+} p25_follow_hooks_t;
+
+enum { P25_FOLLOW_OFF, P25_FOLLOW_HUNT, P25_FOLLOW_CONTROL, P25_FOLLOW_VOICE };
+// Why the last grant we wanted was not followed
+enum {
+	P25_REFUSE_NONE,
+	P25_REFUSE_ENC,		// encrypted, and cfg says skip
+	P25_REFUSE_TDMA,	// a two-slot (TDMA) voice channel: not playable here
+	P25_REFUSE_NO_IDEN,	// its channel identifier is not known (yet)
+};
+// Registration and affiliation (view.reg)
+enum {
+	P25_REG_OFF,		// the transmit side is off, or P25_FOLLOW_NO_REG
+	P25_REG_IDLE,		// to register once a control channel is held
+	P25_REG_WAIT,		// registration sent, waiting for the answer
+	P25_REG_AFF,		// registered; affiliation sent, waiting
+	P25_REG_READY,		// registered and affiliated (or no group to affiliate)
+	P25_REG_DENIED,		// the system denied or refused registration or affiliation (deny_* say why)
+	P25_REG_RETRY,		// no answer, or a failure: tried again later
+	P25_REG_NO_TX,		// no inbound frequency for this control channel
+};
+// A voice request (view.req)
+enum {
+	P25_REQ_IDLE,
+	P25_REQ_WAIT,		// sent (or to be sent), waiting for the grant
+	P25_REQ_QUEUED,		// the system queued it
+	P25_REQ_TALK,		// granted: on our voice channel
+	P25_REQ_DENIED,		// denied (deny_* say why)
+	P25_REQ_TIMEOUT,	// no answer, or queued too long
+	P25_REQ_NO_CHAN,	// granted on a channel we can't use (unknown identifier, TDMA, no transmit frequency)
+};
+// Reason for the most recent rejected receive assignment (view.grant_reject).
+enum {
+	P25_GRANT_REJECT_NONE, P25_GRANT_REJECT_GROUP, P25_GRANT_REJECT_UNIT, P25_GRANT_REJECT_SELF,
+	P25_GRANT_REJECT_RECENT, P25_GRANT_REJECT_RETRY, P25_GRANT_REJECT_TX_PENDING,
+	P25_GRANT_REJECT_ENCRYPTED, P25_GRANT_REJECT_NO_IDEN, P25_GRANT_REJECT_TDMA,
+};
+// p25_follow_can_talk
+enum { P25_TALK_OK, P25_TALK_OFF, P25_TALK_NO_CC, P25_TALK_NOT_REG };
+
+typedef struct {
+	uint8_t state;		// P25_FOLLOW_*
+	uint8_t cc;		// the control channel tried or held: index into cfg.cc, then the learned ones; 0xFF none
+	bool fallback : 1, unit_call : 1, enc : 1, cc_tdma : 1, cc_pair_known : 1, cc_access : 1;		// the fallback was reported for this loss
+	uint8_t grant_reject : 4;	// P25_GRANT_REJECT_* of the last rejected assignment
+	uint8_t voice_tdma : 1, voice_slot : 1;
+	uint8_t refused : 4;	// P25_REFUSE_* of the last grant not followed
+	uint16_t refused_tg;
+	uint16_t nac;		// of the control channel held
+	uint32_t wacn;		// 0xFFFFFFFF until heard
+	uint16_t sysid;		// 0xFFFF until heard
+	uint8_t rfss, site;	// 0xFF until heard
+	uint32_t cc_hz, voice_hz;
+	// The call followed (now, or last)
+	uint16_t refused_channel;
+	uint16_t tg;
+	uint32_t src, dst;
+	uint16_t idens;		// bit n: identifier n known (programmed or learned)
+	uint8_t learned;	// control channels learned
+	uint8_t mbt_op;		// the last multi-block trunking opcode
+	uint32_t blocks, crc_fail;
+	uint16_t mfr, mbt, pdu_other, grants, follows, enc_skip, tdma, no_iden, wrong_sys, hunts, cc_lost, voice_lost,
+		 wrong_call;
+	uint8_t op[P25_OPCODES];	// blocks of the standard's table by opcode (saturating at 255)
+	// The transmit side
+	uint8_t reg, req;	// P25_REG_*, P25_REQ_*
+	uint8_t deny_svc;	// the last denial: the opcode of the request it answered (0xFF none)
+	uint8_t deny_reason;	// ... its reason code (a registration's or affiliation's: its answer value)
+	uint16_t aff_tg;	// the talk group affiliated, 0 none
+	uint32_t talk_hz;	// our voice channel's transmit frequency
+	uint8_t reg_tx, reg_ok, aff_tx, aff_ok, req_tx, req_grant, denials, queued, timeouts, send_fail, inb_busy;
+	uint8_t grant_reject_seq;	// increments for every rejected receive assignment
+} p25_follow_view_t;
+
+typedef struct {
+	uint32_t base_hz;
+	uint16_t spacing5;	// x 5 Hz
+	int16_t tx_off;		// x 250 kHz, or with IDEN_OFF_STEP x the spacing
+	uint8_t slots;
+	uint8_t flags;		// IDEN_xxx in p25_follow.c
+} p25_follow_iden_e;
+
+// The transmit side's state
+typedef struct {
+	uint32_t t_next;	// the pending block goes at or after this
+	uint32_t t_sent;	// the pending block went (its answer timer), or the queued answer came
+	uint32_t lcch_addr;	// local address from the LCCH registration response
+	uint16_t backoff;	// registration rounds, ms
+	uint16_t cc_in_chan;	// explicit LCCH uplink, or UINT16_MAX for implicit
+	uint32_t rng;
+	uint8_t pend;		// the inbound opcode waiting to go or for its answer, 0xFF none
+	uint8_t tries;
+	bool sent : 1;		// pend went: waiting for its answer
+	bool voice_sent : 1;	// the link accepted this pending voice request
+	bool heard : 1;		// a block decoded since the last tune
+	bool site_heard : 1;	// the site's identity heard on the control channel held
+	bool busy : 1;		// the last outbound status symbol said the inbound channel is busy
+	bool ptt : 1;		// PTT is held
+	bool lcch_dual : 1;
+	bool talk_taken : 1;	// the TDMA scheduler started on this grant
+	uint16_t talk_ch;	// our granted channel
+	uint16_t cc_chan;	// the control channel's own number, from its broadcasts
+	uint8_t reg_rfss, reg_site;	// where registration was accepted
+	uint16_t reg_sysid;
+} p25_follow_acc_t;
+
+typedef struct {
+	const p25_follow_cfg_t *cfg;		// the caller's, kept until p25_follow_end
+	const p25_follow_hooks_t *hooks;
+	void *ctx;
+	uint32_t t_state;	// the hunt step began, or the control channel was taken
+	uint32_t t_good;	// the last block decoded on the control channel, or the last voice unit
+	uint32_t t_nocc;	// no control channel since
+	uint32_t t_call;	// on the voice channel since
+	uint32_t t_hold;	// the talk group hold began
+	uint32_t t_left;	// left or skipped a call
+	uint32_t backoff;	// ms
+	uint16_t hold_tg, left_tg, left_ch;
+	uint16_t held_tg;	// manual RX hold, across voice channels and control channel reacquisition
+	uint16_t learn[P25_FOLLOW_LEARN];
+	uint8_t nlearn;
+	uint8_t good;		// the last control channel that answered, 0xFF none
+	uint8_t tried;		// candidates tried in this pass
+	uint8_t phase : 3;	// hunt phase (PH_*)
+	uint8_t left_reason : 3;	// why left_ch / left_tg was left or skipped
+	bool voice_heard : 1;	// at least one voice unit on the current grant
+	struct {
+		uint32_t at;
+		uint16_t ch, tg;
+	} failed_voice[2];
+	uint8_t next_failed_voice:1, failed_voice_valid:2;
+	bool tuning;		// a tune was asked: units are of the old channel until p25_follow_retuned
+	bool have_id;		// the candidate's system identity matched
+	volatile uint8_t seq;	// odd while view is written
+	p25_follow_acc_t acc;
+	p25_follow_iden_e iden[P25_FOLLOW_IDENS];
+	uint32_t patch_heard[P25_FOLLOW_PATCH_GROUPS];
+	uint16_t patch_group[P25_FOLLOW_PATCH_GROUPS];
+	p25_follow_view_t view;
+} p25_follow_t;
+
+static inline uint32_t p25_follow_source(const p25_follow_t *f)
+{
+	return f->view.cc_tdma && f->acc.lcch_addr ? f->acc.lcch_addr : f->cfg->unit_id;
+}
+
+// Begin hunting (the first tune is asked from here). cfg and hooks stay the caller's until end
+void p25_follow_begin(p25_follow_t *f, const p25_follow_cfg_t *cfg, const p25_follow_hooks_t *hooks, void *ctx,
+		      uint32_t now);
+void p25_follow_end(p25_follow_t *f);
+// The receiver is on the frequency of the last tune
+void p25_follow_retuned(p25_follow_t *f, uint32_t now);
+// A unit the receiver took (p25_engine_hooks_t.rx_unit), and a call's fields (rx_call)
+void p25_follow_unit(p25_follow_t *f, const p25_rx_unit_t *u, uint32_t now);
+void p25_follow_call(p25_follow_t *f, const p25_call_t *c, uint32_t now);
+// One block whose CRC held, from a control channel of this NAC (p25_follow_unit calls it for each)
+void p25_follow_tsbk(p25_follow_t *f, const uint8_t blk[P25_TSBK_BYTES], uint16_t nac, uint32_t now);
+// A 164-bit MAC_SIGNAL from the TDMA decoder after RS and CRC validation.
+void p25_follow_lcch(p25_follow_t *f, const uint8_t pdu[21], uint32_t now);
+uint32_t p25_follow_lcch_tx_hz(const p25_follow_t *f);
+// Timers: call at least every 100 ms
+void p25_follow_tdma_voice(p25_follow_t *f, uint32_t src, uint32_t now);
+void p25_follow_tdma_end(p25_follow_t *f, uint32_t now);
+void p25_follow_tick(p25_follow_t *f, uint32_t now);
+// A copy of the view for another task
+void p25_follow_view(const p25_follow_t *f, p25_follow_view_t *out);
+// Pin the active group grant for reception, or release it with zero. Called inside the follower guard.
+void p25_follow_hold(p25_follow_t *f, uint16_t tg);
+
+// ── The transmit side (cfg.flags P25_FOLLOW_TX) ──
+// Whether PTT can ask for a voice channel now, from a view: P25_TALK_*
+uint8_t p25_follow_can_talk(const p25_follow_view_t *v, uint8_t flags);
+// PTT pressed (down) or released. Pressed: a voice request for cfg.talk_group goes out (from the control channel; on
+// a voice channel the follower goes back first); its grant to us tunes P25_FOLLOW_TUNE_TALK and sets view.req to
+// P25_REQ_TALK. Released before the grant: the request is dropped
+void p25_follow_ptt(p25_follow_t *f, bool down, uint32_t now);
+// Our transmission on the granted channel ended (its terminator went out, or it was cut): back to the control channel
+void p25_follow_talk_end(p25_follow_t *f, uint32_t now);
+void p25_follow_talk_listen(p25_follow_t *f, uint32_t now);
+
+#endif

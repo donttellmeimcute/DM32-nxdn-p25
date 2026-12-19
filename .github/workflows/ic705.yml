@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: IC-705 DV
+on:
+  push:
+    branches: [experimental/ic705-dv]
+    paths: ['ports/ic705/**', '.github/workflows/ic705.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cortex-a9:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ports/ic705
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the GNU Arm bare-metal compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi
+      - name: Build host and Cortex-A9 libraries
+        run: make -j2 all build/arm/libdv.a
