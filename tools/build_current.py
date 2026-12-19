@@ -684,6 +684,9 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-reply-diagnostics.patch', cwd=tree)
 	if not args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'dm32-ysf-budget.patch', cwd=tree)
+	# Recent on every digital mode (CONFIG_RECENT_ALL_MODES, on by default): P25, NXDN, YSF, D-STAR and M17 calls heard
+	# and our own calls in the one Recent list, and Home's last calls on tall screens
+	run('git', 'apply', '--binary', PATCH_DIR / 'recent-all-modes.patch', cwd=tree)
 	if args.extended_fm or args.extended_tx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)
 	if args.extended_tx:
