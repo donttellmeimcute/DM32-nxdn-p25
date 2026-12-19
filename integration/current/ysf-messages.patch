@@ -1,0 +1,1911 @@
+diff --git a/core/aprs/aprs.h b/core/aprs/aprs.h
+index ac07c09..40bc749 100644
+--- a/core/aprs/aprs.h
++++ b/core/aprs/aprs.h
+@@ -139,11 +139,13 @@ typedef struct {
+ } aprs_station_t;
+ 
+ typedef struct {
+-	char from[AX25_CALL_LEN + 4];
+-	char text[68];
+-	char msgno[6];
++	char from[AX25_CALL_LEN + 6];	// (a Yaesu's call sign has up to ten characters)
++	char to[AX25_CALL_LEN + 6];	// a Yaesu's message: who to, "ALL" for everyone. Else ""
++	char text[82];
++	char msgno[6];		// (a Yaesu's message: its sender's radio ID, to answer it)
+ 	uint32_t ms;
+ 	bool read;
++	bool ysf;		// heard over YSF: it is kept here, and answered there
+ } aprs_msg_t;
+ 
+ // --- The radio task ---
+@@ -333,4 +335,7 @@ static inline bool aprs_send_message_opts(const char *to, const char *text, uint
+ static inline void aprs_set_test_call(const char *call) { (void)call; }
+ #endif
+ 
++// A text message a Yaesu radio sent over YSF, into the same inbox. The same one again within a minute is not kept twice
++void aprs_msg_add_ysf(const char *from, const char *from_id, const char *to, const char *text, uint32_t now_ms);
++
+ #endif
+diff --git a/core/aprs/aprs_ax25.c b/core/aprs/aprs_ax25.c
+index 3163dea..d86ae20 100644
+--- a/core/aprs/aprs_ax25.c
++++ b/core/aprs/aprs_ax25.c
+@@ -1399,6 +1399,38 @@ static bool message_get(uint8_t i, aprs_msg_t *out, bool read)
+ bool aprs_msg(uint8_t i, aprs_msg_t *out) { return message_get(i, out, true); }
+ bool aprs_msg_peek(uint8_t i, aprs_msg_t *out) { return message_get(i, out, false); }
+ 
++static void msg_copy(char *out, const char *in, size_t size)
++{
++	size_t n = strlen(in);
++	if (n >= size)
++		n = size - 1u;
++	memcpy(out, in, n);
++	out[n] = '\0';
++}
++
++void aprs_msg_add_ysf(const char *from, const char *from_id, const char *to, const char *text, uint32_t now_ms)
++{
++	LOCK();
++	aprs_msg_t *m = &aprs_s.msgs[0];
++	if (aprs_s.nmsg != 0 && m->ysf && now_ms - m->ms < 60000u && strcmp(m->text, text) == 0 &&
++	    strcmp(m->from, from) == 0) {
++		UNLOCK();
++		return;
++	}
++	if (aprs_s.nmsg < APRS_MESSAGES)
++		aprs_s.nmsg++;
++	memmove(&aprs_s.msgs[1], &aprs_s.msgs[0], (size_t)(aprs_s.nmsg - 1u) * sizeof(aprs_msg_t));
++	memset(m, 0, sizeof(*m));
++	msg_copy(m->from, from, sizeof(m->from));
++	msg_copy(m->msgno, from_id, sizeof(m->msgno));
++	msg_copy(m->to, to, sizeof(m->to));
++	msg_copy(m->text, text, sizeof(m->text));
++	m->ms = now_ms;
++	m->ysf = true;
++	aprs_changed();
++	UNLOCK();
++}
++
+ bool aprs_msg_delete(uint8_t i)
+ {
+ 	LOCK();
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index 4094d65..c04c0f2 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -151,6 +151,7 @@ typedef struct {
+ 	uint8_t bcast_step;	// the VFO's automatic step there: RADIO_BCAST_STEP_200_ODD or RADIO_BCAST_STEP_100
+ 	// AM air band (CONFIG_AM_RX): the VFO's automatic step in 108-137 MHz, RADIO_AIRBAND_STEP_25K or _833
+ 	uint8_t airband_step;
++	bool ysf_no_ack;	// text messages from Yaesu radios for this one are not acknowledged
+ } radio_settings_t;
+ 
+ // radio_settings_t.airband_step: 25 kHz channels (the default), or the 8.33 kHz grid of ICAO regions that use it, only in
+@@ -778,6 +779,8 @@ void radio_req_nxdn_quick(const radio_nxdn_settings_t *s, uint8_t mask);
+ void radio_get_ysf_wx(radio_ysf_wx_view_t *out);
+ bool radio_req_ysf_rooms(uint16_t start, const char *query, uint32_t rx_hz);
+ bool radio_get_ysf_room(uint8_t sequence, unsigned index, ysf_wx_room_t *out);
++// A text message to Yaesu radios on the YSF channel at rx_hz: how it went is in the view (ysf.text_state)
++bool radio_req_ysf_text(const char *to, const char *to_id, const char *text, uint32_t rx_hz);
+ bool radio_req_ysf_wx(uint8_t command, uint32_t room, uint32_t rx_hz);
+ void radio_req_ysf_settings(const radio_ysf_settings_t *s);
+ // A stored channel's DG-ID and/or destination for now (mask RADIO_YSF_QUICK_*): the same
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index a0bc9c5..a5c79bc 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -8317,16 +8317,19 @@ static void __attribute__((noinline)) p25t_tick(radio_sm_t *sm, const trunk_ops_
+ 
+ #if CONFIG_AIR
+ // Every tick while an air mode's engine runs: its view, the end of a transmission, the receive state
+-static void air_tick(radio_sm_t *sm, uint32_t now_ms)
++static __attribute__((noinline)) void air_tick(radio_sm_t *sm, uint32_t now_ms)	// (not on the deepest chain's frames)
+ {
+ 	const radio_air_ops_t *o = air_ops(sm);
+ 
+ #if CONFIG_YSF
+-	if (o == &radio_ysf_air && radio_ysf_wx_tick(now_ms, sm->view.ch.tx_hz) &&
++	bool verify = o == &radio_ysf_air && radio_ysf_wx_tick(now_ms, sm->view.ch.tx_hz);
++	// (asked every tick, the setting off too: one not sent in time is dropped, not kept for later)
++	bool ack = o == &radio_ysf_air && radio_ysf_ack_due(now_ms) && !sm->set.ysf_no_ack;
++	if ((verify || ack) &&
+ 	    sm->view.ch.mode == RADIO_MODE_YSF && sm->view.state == RS_IDLE &&
+ 	    !sm->hotspot && !sm->ptt && !sm->standby && !sm->power_off_req && !sm->air_tx &&
+ 	    !sm->view.scan && !dual_running(sm) && !BENCH_HELD(sm) &&
+-	    tx_check(sm) == TXDENY_NONE && radio_ysf_wx_verify(now_ms)) {
++	    tx_check(sm) == TXDENY_NONE && (verify ? radio_ysf_wx_verify(now_ms) : radio_ysf_ack_stage())) {
+ 		air_key(sm, now_ms, sm->view.ch.tx_hz);
+ 		if (sm->view.state != RS_TX)
+ 			radio_ysf_wx_refused();
+@@ -9625,6 +9628,7 @@ static void settings_to_radio(const settings_t *st, radio_settings_t *s)
+ 		s->dual_delay_ms = (uint16_t)((st->rs_dual_delay - 1u) * 100u);
+ 		clamp_settings(s);
+ 	}
++	s->ysf_no_ack = (st->sound_flags & SETTINGS_YSF_NO_ACK) != 0;
+ 	if (st->rs_bcast_step != 0) {
+ 		s->bcast_step = (uint8_t)(st->rs_bcast_step - 1u);
+ 		clamp_settings(s);
+@@ -9714,6 +9718,7 @@ static void radio_to_settings(const radio_settings_t *s, uint32_t now_ms)
+ 	st->rs_reply_s = s->reply_s;
+ 	st->rs_dual_delay = (uint8_t)(s->dual_delay_ms / 100u + 1u);
+ 	st->rs_bcast_step = (uint8_t)(s->bcast_step + 1u);
++	st->sound_flags = (uint8_t)((st->sound_flags & ~SETTINGS_YSF_NO_ACK) | (s->ysf_no_ack ? SETTINGS_YSF_NO_ACK : 0u));
+ 	st->rs_airband_step = (uint8_t)(s->airband_step + 1u);
+ 	settings_set_tones_off(st, s->tones_off);
+ 	st->rs_stored = 1;
+@@ -12649,13 +12654,21 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ #endif
+ #if CONFIG_YSF
+ 	case RREQ_YSF_WX:
+-		if (sm->view.ch.mode != RADIO_MODE_YSF || req->arg2 != sm->view.ch.rx_hz)
++		if (sm->view.ch.mode != RADIO_MODE_YSF || req->arg2 != sm->view.ch.rx_hz) {
++			if ((uint8_t)req->arg == RADIO_YSF_TEXT) {
++				radio_ysf_text_refused();
++				if (radio_ysf_poll(&sm->view.ysf))
++					changed(sm);
++			}
+ 			break;
++		}
+ 		if (busy || sm->ptt || sm->standby || sm->power_off_req || sm->air_tx ||
+ 		    sm->view.state != RS_IDLE || sm->view.scan || dual_running(sm) ||
+ 		    tx_check(sm) != TXDENY_NONE ||
+ 		    !radio_ysf_wx_stage((uint8_t)req->arg, (uint32_t)req->arg >> 8, now_ms, sm->view.ch.tx_hz)) {
+-			if (sm->view.ysf.wx_state != RADIO_WX_WAITING)
++			if ((uint8_t)req->arg == RADIO_YSF_TEXT)
++				radio_ysf_text_refused();
++			else if (sm->view.ysf.wx_state != RADIO_WX_WAITING)
+ 				radio_ysf_wx_refused();
+ 		} else {
+ 			air_key(sm, now_ms, sm->view.ch.tx_hz);
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+index dba5ae6..bfb48f2 100644
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -1033,6 +1033,16 @@ bool radio_req_ysf_wx(uint8_t command, uint32_t room, uint32_t rx_hz)
+ 	       send(&req, pdMS_TO_TICKS(50));
+ }
+ 
++bool radio_req_ysf_text(const char *to, const char *to_id, const char *text, uint32_t rx_hz)
++{
++	if (requests == NULL || !radio_ysf_text(to, to_id, text))
++		return false;
++	if (radio_req_ysf_wx(RADIO_YSF_TEXT, 0, rx_hz))
++		return true;
++	radio_ysf_text_refused();
++	return false;
++}
++
+ static void ysf_post(const radio_ysf_settings_t *s, uint8_t quick)
+ {
+ 	if (view_lock == NULL) {
+diff --git a/core/radio/radio_ysf.c b/core/radio/radio_ysf.c
+index aee8ae2..43cc13a 100644
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -12,6 +12,7 @@
+ #include "hal_time.h"
+ #endif
+ #include "radio/radio_bands.h"
++#include "aprs/aprs.h"
+ #include "ysf/ysf_engine.h"
+ #include "ysf/ysf_codeplug.h"
+ #include "codeplug/codeplug_modes.h"
+@@ -63,6 +64,16 @@ static struct {
+ static ysf_wx_rx_t wx_rx;
+ static uint32_t wx_reply_prefix, wx_reply_detail;
+ static char wx_query[YSF_WX_QUERY + 1];
++// The acknowledgment of a message for this radio. An FT1D sends its own 4 s after the message, and takes ours then
++enum { ACK_NONE, ACK_HEARD, ACK_DUE, ACK_SENDING };	// HEARD: the wait starts at the next tick
++#define ACK_AFTER_MS	4000u
++#define ACK_LATE_MS	12000u	// the channel was busy so long: the sender has given up
++static uint8_t ack_out[YSF_ACK_BYTES], ack_state;
++static uint32_t ack_ms;
++static uint8_t gm_serial;
++// The text message to send. The asking task writes it while text_state is at rest, the radio task sends it
++static uint8_t text_out[YSF_TEXT_BYTES], text_state;
++static bool text_acked;		// the provider heard our message acknowledged: the radio task takes it
+ 
+ #define YSF_PATH_NONE	0u
+ #define YSF_PATH_AMBE	1u
+@@ -446,8 +457,87 @@ static void wx_frame(const ysf_rx_frame_t *f, void *ctx)
+ 	}
+ }
+ 
++bool radio_ysf_text(const char *to, const char *to_id, const char *text)
++{
++	char stamp[13] = "130101000000";	// what a Yaesu sends before its clock is set
++	uint8_t state = __atomic_load_n(&text_state, __ATOMIC_ACQUIRE);
++
++	if (state == RADIO_YSF_TEXT_QUEUED || state == RADIO_YSF_TEXT_SENDING)
++		return false;
++#if CONFIG_POSITION && CONFIG_SATELLITE_TLE	// (the clock from GPS comes with it)
++	uint32_t date, time;
++	if (position_utc_fields(&date, &time, hal_millis())) {
++		uint32_t ymd = date % 100u * 10000u + date / 100u % 100u * 100u + date / 10000u;
++		for (int i = 5; i >= 0; i--, ymd /= 10u, time /= 10u) {
++			stamp[i] = (char)('0' + ymd % 10u);
++			stamp[i + 6] = (char)('0' + time % 10u);
++		}
++	}
++#endif
++	ysf_text_build(text_out, gm_serial++, to, to_id, stamp, text);
++	__atomic_store_n(&text_state, RADIO_YSF_TEXT_QUEUED, __ATOMIC_RELEASE);
++	return true;
++}
++
++void radio_ysf_own_id(char id[6])
++{
++	memset(id, 0, 6);
++	if (eng)
++		memcpy(id, eng->cfg.rem4, 5);
++}
++
++void radio_ysf_text_refused(void)
++{
++	__atomic_store_n(&text_state, RADIO_YSF_TEXT_REFUSED, __ATOMIC_RELEASE);
++}
++
++// Messages are kept in APRS's inbox: without it none is shown, and none acknowledged
++#ifndef YSF_INBOX
++#define YSF_INBOX	CONFIG_APRS_AFSK
++#endif
++
++static __attribute__((unused)) void ack_wanted(const ysf_text_t *t)
++{
++	char own[YSF_CALLSIGN_LEN + 1];
++
++	// By radio ID where it names one: two radios may share a call sign
++	memcpy(own, t->to_id[0] ? eng->cfg.rem4 : eng->cfg.src, YSF_CALLSIGN_LEN);
++	own[t->to_id[0] ? 5 : YSF_CALLSIGN_LEN] = '\0';
++	for (unsigned n = (unsigned)strlen(own); n && own[n - 1] == ' ';)
++		own[--n] = '\0';
++	if (own[0] == '\0' || strcmp(own, t->to_id[0] ? t->to_id : t->to) != 0 || ack_state == ACK_SENDING)
++		return;
++	ysf_ack_build(ack_out, gm_serial++, t);
++	ack_state = ACK_HEARD;
++}
++
++bool radio_ysf_ack_due(uint32_t now_ms)
++{
++	if (ack_state == ACK_HEARD) {
++		ack_ms = now_ms;
++		ack_state = ACK_DUE;
++	}
++	if (ack_state == ACK_DUE && now_ms - ack_ms > ACK_LATE_MS)
++		ack_state = ACK_NONE;
++	return ack_state == ACK_DUE && now_ms - ack_ms >= ACK_AFTER_MS;
++}
++
++bool radio_ysf_ack_stage(void)
++{
++	uint8_t text = __atomic_load_n(&text_state, __ATOMIC_ACQUIRE);
++
++	if (!eng || !(eng->session.fit & AIR_FIT_TX) || wx.view.state == RADIO_WX_WAITING ||
++	    text == RADIO_YSF_TEXT_QUEUED || text == RADIO_YSF_TEXT_SENDING)
++		return false;
++	ack_state = ACK_SENDING;
++	return wx.staged = true;
++}
++
+ static void wx_reset(void)
+ {
++	ack_state = ACK_NONE;
++	if (text_state == RADIO_YSF_TEXT_QUEUED || text_state == RADIO_YSF_TEXT_SENDING)
++		radio_ysf_text_refused();
+ 	__atomic_store_n(&wx.expected, 0, __ATOMIC_RELEASE);
+ 	__atomic_store_n(&wx.ready, false, __ATOMIC_RELEASE);
+ 	wx.staged = wx.transmitting = false;
+@@ -472,6 +562,13 @@ bool radio_ysf_wx_stage(uint8_t command, uint32_t room, uint32_t now_ms, uint32_
+ 	    (eng->session.fit & (AIR_FIT_RX | AIR_FIT_TX)) != (AIR_FIT_RX | AIR_FIT_TX) ||
+ 	    eng->cfg.src[0] == ' ' || eng->cfg.src[0] == 0)
+ 		return false;
++	if (command == RADIO_YSF_TEXT) {
++		if (text_state != RADIO_YSF_TEXT_QUEUED)
++			return false;
++		__atomic_store_n(&text_acked, false, __ATOMIC_RELEASE);	// (one for the message before)
++		__atomic_store_n(&text_state, RADIO_YSF_TEXT_SENDING, __ATOMIC_RELEASE);
++		return wx.staged = true;
++	}
+ 	if (command == YSF_WX_LIST || command == YSF_WX_SEARCH) {
+ 		const char *query = command == YSF_WX_SEARCH ? wx_query : NULL;
+ 		if (room > 999 || !ysf_wx_directory((uint16_t)room, query, wx.sequence, wx.unit))
+@@ -504,6 +601,14 @@ void radio_ysf_wx_snapshot(radio_ysf_wx_view_t *out)
+ void radio_ysf_wx_refused(void)
+ {
+ 	wx.staged = false;
++	if (ack_state == ACK_SENDING) {
++		ack_state = ACK_NONE;
++		return;
++	}
++	if (text_state == RADIO_YSF_TEXT_QUEUED || text_state == RADIO_YSF_TEXT_SENDING) {
++		radio_ysf_text_refused();
++		return;
++	}
+ 	wx.view.state = RADIO_WX_REFUSED;
+ 	__atomic_store_n(&wx.expected, 0, __ATOMIC_RELEASE);
+ }
+@@ -570,7 +675,26 @@ bool radio_ysf_wx_verify(uint32_t now_ms)
+ 	return true;
+ }
+ 
++// A text message goes to the radio task, which files it (radio_ysf_poll). One at a time: the next takes a second at least
++static ysf_text_t text_in;
++static volatile bool text_ready;
++
++static void text_message(const ysf_text_t *t, void *ctx)
++{
++	(void)ctx;
++	if (t->ack_id[0]) {
++		if (eng && !strncmp(t->ack_id, eng->cfg.rem4, 5))
++			__atomic_store_n(&text_acked, true, __ATOMIC_RELEASE);
++		return;
++	}
++	if (__atomic_load_n(&text_ready, __ATOMIC_ACQUIRE))
++		return;
++	text_in = *t;
++	__atomic_store_n(&text_ready, true, __ATOMIC_RELEASE);
++}
++
+ static const ysf_engine_hooks_t voice_hooks = {
++	.rx_text = text_message,
+ 	.rx_fr = wx_frame,
+ 	.rx_start = v_start, .rx_voice = v_voice, .rx_end = v_end, .tx_voice = v_tx,
+ #if CONFIG_P25 && CONFIG_IMBE
+@@ -870,6 +994,15 @@ bool radio_ysf_poll(radio_ysf_view_t *v)
+ 		n.tx = AIR_TX_IDLE;
+ 	} else {
+ 		voice_poll();
++		if (text_state == RADIO_YSF_TEXT_SENT && __atomic_load_n(&text_acked, __ATOMIC_ACQUIRE))
++			__atomic_store_n(&text_state, RADIO_YSF_TEXT_ARRIVED, __ATOMIC_RELEASE);
++#if YSF_INBOX
++		if (__atomic_load_n(&text_ready, __ATOMIC_ACQUIRE)) {
++			ack_wanted(&text_in);
++			aprs_msg_add_ysf(text_in.from, text_in.from_id, text_in.to, text_in.text, hal_millis());
++			__atomic_store_n(&text_ready, false, __ATOMIC_RELEASE);
++		}
++#endif
+ 		ysf_engine_view(eng, &ev);
+ 		if (wx.view.state == RADIO_WX_WAITING && !wx.transmitting && ev.rx_frames != frames_base)
+ 			wx.view.rx_kind = ev.rx_rejects != rejects_base ? RADIO_WX_RX_FILTERED : ev.rx.fich.dt + 1;
+@@ -901,6 +1034,7 @@ bool radio_ysf_poll(radio_ysf_view_t *v)
+ 		n.saved_room = 0;
+ 	}
+ 	n.wx_state = wx.view.state;
++	n.text_state = text_state;
+ 	settings_view(&n);
+ 	bool changed = memcmp(&n, v, sizeof(n)) != 0;
+ 	*v = n;
+@@ -954,7 +1088,9 @@ static bool ysf_tx_prepare(void)
+ 		return false;
+ 	if (wx.staged) {
+ 		air_session_tx_preamble(&eng->session, 0x77, 200);
+-		wx.transmitting = wx.command == YSF_WX_SEARCH ? ysf_engine_tx_prepare_search(eng, wx.unit) :
++		wx.transmitting = ack_state == ACK_SENDING ? ysf_engine_tx_prepare_ack(eng, ack_out) :
++			text_state == RADIO_YSF_TEXT_SENDING ? ysf_engine_tx_prepare_text(eng, text_out) :
++			wx.command == YSF_WX_SEARCH ? ysf_engine_tx_prepare_search(eng, wx.unit) :
+ 			ysf_engine_tx_prepare_data(eng, wx.unit);
+ 		if (wx.transmitting && ambe_mode())
+ 			ambeVoiceStop();
+@@ -992,6 +1128,8 @@ static bool ysf_tx_go(void)
+ 	if (wx.transmitting) {
+ 		wx.staged = false;
+ 		wx_rx.next = 0;  // half duplex, discard any partial reply from a previous request
++		if (text_state == RADIO_YSF_TEXT_SENDING || ack_state == ACK_SENDING)
++			return true;
+ 		__atomic_store_n(&wx.expected, wx.command, __ATOMIC_RELEASE);
+ 		return true;
+ 	}
+@@ -1052,6 +1190,10 @@ static void ysf_tx_clear(void)
+ 		voice_tx(false);
+ 		ysf_engine_tx_clear(eng);
+ 		wx.transmitting = false;
++		if (ack_state == ACK_SENDING)
++			ack_state = ACK_NONE;
++		if (text_state == RADIO_YSF_TEXT_SENDING)
++			__atomic_store_n(&text_state, RADIO_YSF_TEXT_SENT, __ATOMIC_RELEASE);
+ 		if (ambe_mode()) {
+ 			// The radio is back in RX. Re-arm PCM for the next incoming call.
+ 			ambeVoiceStop();
+diff --git a/core/radio/radio_ysf.h b/core/radio/radio_ysf.h
+index 1b268a2..af4f44d 100644
+--- a/core/radio/radio_ysf.h
++++ b/core/radio/radio_ysf.h
+@@ -61,6 +61,11 @@ typedef struct {
+ } radio_ysf_wx_view_t;
+ enum { RADIO_WX_RX_FILTERED = 5 };
+ 
++// A text message to Yaesu radios goes out as a WIRES-X command does: RREQ_YSF_WX with this command
++#define RADIO_YSF_TEXT		0x20u
++enum { RADIO_YSF_TEXT_NONE, RADIO_YSF_TEXT_QUEUED, RADIO_YSF_TEXT_SENDING, RADIO_YSF_TEXT_SENT, RADIO_YSF_TEXT_REFUSED,
++	RADIO_YSF_TEXT_ARRIVED };	// ARRIVED: the other radio acknowledged it
++
+ // The radio view's part (radio_view_t.ysf): the call heard now, or the last one
+ typedef struct {
+ 	uint8_t flags;		// RADIO_YSF_*
+@@ -77,6 +82,7 @@ typedef struct {
+ 	bool position;		// the caller sent where it is
+ 	int32_t lat_e7, lon_e7;
+ 	uint8_t wx_state;	// RADIO_WX_*; node and room details publish separately
++	uint8_t text_state;	// RADIO_YSF_TEXT_*: the text message sent last
+ 	char talk[YSF_CALLSIGN_LEN + 1];	// what PTT calls (the settings' destination)
+ 	uint32_t saved_room;	// channel memory, independent of the node's reported room
+ } radio_ysf_view_t;
+@@ -140,6 +146,13 @@ void radio_ysf_monitor(bool on);
+ // Every tick: the view and the counters. True when the view changed
+ bool radio_ysf_poll(radio_ysf_view_t *v);
+ 
++// Any one task: writes the message RADIO_YSF_TEXT sends. False while another waits or goes out
++bool radio_ysf_text(const char *to, const char *to_id, const char *text);
++void radio_ysf_text_refused(void);
++// Every tick: a message for this radio waits for its acknowledgment, and it is time. Then stage it and key
++bool radio_ysf_ack_due(uint32_t now_ms);
++bool radio_ysf_ack_stage(void);
++void radio_ysf_own_id(char id[6]);	// the radio ID sent with every call, "" while YSF doesn't run
+ bool radio_ysf_wx_stage(uint8_t command, uint32_t room, uint32_t now_ms, uint32_t tx_hz);
+ bool radio_ysf_wx_transmitting(void);
+ void radio_ysf_wx_refused(void);
+diff --git a/core/settings/settings.h b/core/settings/settings.h
+index d74a2aa..d79de5a 100644
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -415,7 +415,8 @@ static inline void settings_set_crash_contact(settings_t *s, uint16_t num)
+ 	s->updown_home = (uint8_t)((s->updown_home & 0x83u) | (((num >> 6) & 0x1Fu) << 2));
+ }
+ 
+-// settings_t.sound_flags (bit 3 reserved). Zero in older records means ISO 8-bit.
++#define SETTINGS_YSF_NO_ACK	0x08u	// bit 3 of sound_flags: radio_settings_t.ysf_no_ack (0, the default: acknowledge)
++// settings_t.sound_flags (bit 3: above). Zero in older records means ISO 8-bit.
+ #define SETTINGS_TA_FORMAT_MASK 0x06u
+ static inline uint8_t settings_ta_format(const settings_t *s)
+ {
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 38295a2..e7ea26e 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -7279,3 +7279,19 @@ msgstr "Zona no legible por esta radio"
+ msgctxt "SHARE_ERR_OFFER_GONE"
+ msgid "The offer is gone"
+ msgstr "La oferta ya no existe"
++
++msgctxt "MSG_TOAST_YSF_ONLY"
++msgid "Go to a YSF channel"
++msgstr "Ve a un canal YSF"
++
++msgctxt "MSG_TOAST_SENT"
++msgid "Message sent"
++msgstr "Mensaje enviado"
++
++msgctxt "MSG_ROW_NEW_YSF"
++msgid "New Yaesu message"
++msgstr "Nuevo mensaje Yaesu"
++
++msgctxt "SET_LABEL_YSF_ACK"
++msgid "Answer Yaesu messages"
++msgstr "Confirmar a Yaesu"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 89080a0..55b5655 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -7279,3 +7279,19 @@ msgstr "Zone non lue radio"
+ msgctxt "SHARE_ERR_OFFER_GONE"
+ msgid "The offer is gone"
+ msgstr "L'offre a expiré"
++
++msgctxt "MSG_TOAST_YSF_ONLY"
++msgid "Go to a YSF channel"
++msgstr "Allez sur un canal YSF"
++
++msgctxt "MSG_TOAST_SENT"
++msgid "Message sent"
++msgstr "Message envoyé"
++
++msgctxt "MSG_ROW_NEW_YSF"
++msgid "New Yaesu message"
++msgstr "Nouveau message Yaesu"
++
++msgctxt "SET_LABEL_YSF_ACK"
++msgid "Answer Yaesu messages"
++msgstr "Confirmer à Yaesu"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index e4552d0..97d627c 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -7279,3 +7279,19 @@ msgstr "Zona non leggibile qui"
+ msgctxt "SHARE_ERR_OFFER_GONE"
+ msgid "The offer is gone"
+ msgstr "L'offerta non c'è più"
++
++msgctxt "MSG_TOAST_YSF_ONLY"
++msgid "Go to a YSF channel"
++msgstr "Vai su un canale YSF"
++
++msgctxt "MSG_TOAST_SENT"
++msgid "Message sent"
++msgstr "Messaggio inviato"
++
++msgctxt "MSG_ROW_NEW_YSF"
++msgid "New Yaesu message"
++msgstr "Nuovo messaggio Yaesu"
++
++msgctxt "SET_LABEL_YSF_ACK"
++msgid "Answer Yaesu messages"
++msgstr "Conferma a Yaesu"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 43d06ff..8e7049b 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -7281,3 +7281,19 @@ msgstr "本机无法识别该区域"
+ msgctxt "SHARE_ERR_OFFER_GONE"
+ msgid "The offer is gone"
+ msgstr "该邀请已失效"
++
++msgctxt "MSG_TOAST_YSF_ONLY"
++msgid "Go to a YSF channel"
++msgstr "请切换到YSF信道"
++
++msgctxt "MSG_TOAST_SENT"
++msgid "Message sent"
++msgstr "信息已发送"
++
++msgctxt "MSG_ROW_NEW_YSF"
++msgid "New Yaesu message"
++msgstr "新建Yaesu信息"
++
++msgctxt "SET_LABEL_YSF_ACK"
++msgid "Answer Yaesu messages"
++msgstr "回复Yaesu信息确认"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index da7f0f2..629ac63 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -859,6 +859,49 @@ static void handle_event(const ui_event_t *ev)
+ 	dirty = true;
+ }
+ 
++// A message from a Yaesu radio has come in: said as a DMR message is
++static __attribute__((noinline)) void ysf_message_banner(void)
++{
++	static uint32_t told_ms;
++	aprs_msg_t m;
++	char title[UI_BANNER_TEXT];
++	sbuf_t b;
++
++	if (!ui_svc_aprs_msg(0, &m, false) || !m.ysf || m.read || m.ms == told_ms)
++		return;
++	told_ms = m.ms;
++	sb_init(&b, title, sizeof title);
++	sb_str(&b, TR(MSG_BANNER_FROM, "Message from "));
++	sb_str(&b, m.from);
++	banner(UI_BANNER_MESSAGE, false, 0, title, m.text);
++	ui_st.banner.msg = UI_MSG_APRS_ARG;
++	if (ui_st.message_tone)
++		ui_svc_beep(UI_BEEP_MESSAGE);
++	vibrate(UI_VIBE_MESSAGE);
++}
++
++// The text message sent to Yaesu radios has gone out, or could not, or `by` has acknowledged it
++static __attribute__((noinline)) void ysf_text_told(uint8_t state, const char *by)
++{
++	static uint8_t last;
++
++	if (state == last)
++		return;
++	last = state;
++	if (state == RADIO_YSF_TEXT_SENT)
++		ui_toast(TR(MSG_TOAST_SENT, "Message sent"));
++	else if (state == RADIO_YSF_TEXT_ARRIVED) {
++		static char title[14 + YSF_CALLSIGN_LEN + 8];	// (the toast keeps the pointer)
++		sbuf_t b;
++		sb_init(&b, title, sizeof title);
++		sb_str(&b, TR(MSG_BANNER_DELIVERED_TO, "Delivered to "));
++		sb_str(&b, by);
++		ui_toast(title);
++	}
++	else if (state == RADIO_YSF_TEXT_REFUSED)
++		ui_toast(TR(MSG_TOAST_SEND_FAILED, "Couldn't send: try again"));
++}
++
+ static void banner_open(void)
+ {
+ 	ui_banner_t *b = &ui_st.banner;
+@@ -3726,8 +3769,14 @@ bool ui_app_tick(const radio_view_t *v, uint32_t now_ms)
+ 		entry_cancel();
+ 	uint16_t unread = ui_svc_msg_unread();
+ 	aprs_view_t aprs_view;
+-	if (ui_svc_aprs_view(&aprs_view))
++	if (ui_svc_aprs_view(&aprs_view)) {
+ 		unread += aprs_view.unread;
++		if (unread > ui_st.unread)
++			ysf_message_banner();
++	}
++#if CONFIG_YSF
++	ysf_text_told(v->ysf.text_state, v->ysf.src);
++#endif
+ 	if (unread != ui_st.unread) {
+ 		ui_st.unread = unread;
+ 		dirty = true;
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 9a3112b..cbc3570 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -22,6 +22,7 @@
+ #if CONFIG_YSF
+ #include "ysf/ysf_codeplug.h"
+ #endif
++#include "ysf/ysf_message.h"
+ #if CONFIG_M17
+ #include "m17/m17_codeplug.h"
+ #endif
+@@ -453,27 +454,54 @@ static const tr_id_t canned[] = { TRN(MSG_BODY_CANNED_OK, "OK"), TRN(MSG_BODY_CA
+ static char message_buffer[UI_MSG_TEXT_MAX + 48];
+ static char aprs_to[AX25_CALL_LEN + 4];
+ static char aprs_compose_to[AX25_CALL_LEN + 4];
++// How a message goes out: DMR's, APRS's, or a Yaesu's (aprs_to and the radio ID beside it)
++enum { SEND_DMR, SEND_APRS, SEND_YSF };
++static char ysf_to_id[6];
+ static uint8_t aprs_message_flags;
+-static bool aprs_composing;
++static uint8_t compose_by;		// SEND_*
+ #if CONFIG_APRS_AFSK
+ static void ui_text_open_to(char *target, uint8_t max);
+ #endif
+ #if CONFIG_DMR_SMS || CONFIG_APRS_AFSK
+-static void ui_text_open_message(bool aprs);
++static void ui_text_open_message(uint8_t by);
+ #endif
+-static bool compose_aprs(void) { return aprs_composing; }
++static bool compose_call(void) { return compose_by != SEND_DMR; }	// to a call sign, its first row
++static bool compose_aprs(void) { return compose_by == SEND_APRS; }
+ 
+ void ui_aprs_compose(const char *call)
+ {
+ 	str_copy(aprs_compose_to, sizeof aprs_compose_to, call);
+-	ui_push(SCR_COMPOSE, 1);
++	ui_push(SCR_COMPOSE, SEND_APRS);
+ }
+ 
+-static uint16_t compose_count(void) { return CANNED_N + 1u + (compose_aprs() ? 3u : 0u); }
++static bool ysf_new_available(void) { return ui_view()->ch.mode == RADIO_MODE_YSF && !ui_view()->ch.rx_only; }
++
++static void ysf_compose(const char *call)
++{
++	if (!ysf_new_available()) {
++		ui_toast(TR(MSG_TOAST_YSF_ONLY, "Go to a YSF channel"));
++		return;
++	}
++	str_copy(aprs_compose_to, sizeof aprs_compose_to, call);
++	ui_push(SCR_COMPOSE, SEND_YSF);
++}
++
++// The radio ID of a Yaesu that has written: its messages are for a radio, not only for a call sign
++static __attribute__((noinline)) void ysf_find_id(void)
++{
++	ysf_to_id[0] = '\0';
++	for (uint8_t i = 0; i < ui_svc_aprs_msg_count() && !ysf_to_id[0]; i++) {
++		aprs_msg_t m;
++		if (ui_svc_aprs_msg(i, &m, false) && m.ysf && strcmp(m.from, aprs_to) == 0)
++			str_copy(ysf_to_id, sizeof ysf_to_id, m.msgno);
++	}
++}
++
++static uint16_t compose_count(void) { return CANNED_N + 1u + (compose_aprs() ? 3u : compose_call() ? 1u : 0u); }
+ 
+ static void compose_item(uint16_t i, ui_item_t *it)
+ {
+-	if (compose_aprs()) {
++	if (compose_call()) {
+ 		if (i == 0) {
+ 			str_copy(it->label, sizeof it->label, TR(MSG_LABEL_TO_CALLSIGN, "To callsign"));
+ 			str_copy(it->value, sizeof it->value, aprs_to[0] ? aprs_to : TR(MSG_VALUE_ENTER, "Enter"));
+@@ -500,11 +528,11 @@ static void compose_item(uint16_t i, ui_item_t *it)
+ 	}
+ }
+ 
+-static void send_text(const char *text, bool aprs)
++static void send_text(const char *text, uint8_t by)
+ {
+ 	static char msg[40];
+ 	char name[24];
+-	if (aprs) {
++	if (by != SEND_DMR) {
+ 		str_copy(name, sizeof name, aprs_to);
+ 		if (text != message_buffer)
+ 			str_copy(message_buffer, sizeof message_buffer, text);
+@@ -518,7 +546,8 @@ static void send_text(const char *text, bool aprs)
+ 	} else {
+ 		ui_sb_target(name, sizeof name, &ui_target);
+ 	}
+-	if (aprs ? !ui_svc_aprs_send_message(aprs_to, text, aprs_message_flags) :
++	if (by == SEND_YSF ? !ui_svc_ysf_text(aprs_to, ysf_to_id, text) :
++	    by == SEND_APRS ? !ui_svc_aprs_send_message(aprs_to, text, aprs_message_flags) :
+ 	    !ui_svc_msg_send(ui_target.id, ui_target.group, text)) {
+ 		ui_toast(TR(MSG_TOAST_SEND_FAILED, "Couldn't send: try again"));
+ 		return;
+@@ -534,22 +563,23 @@ static void send_text(const char *text, bool aprs)
+ static void compose_select(uint16_t i, bool hold)
+ {
+ 	(void)hold;
+-	if (compose_aprs()) {
++	if (compose_call()) {
+ 		if (i == 0) {
+ #if CONFIG_APRS_AFSK
+-			ui_text_open_to(aprs_to, sizeof(aprs_to) - 1u);
++			ui_text_open_to(aprs_to, compose_aprs() ? sizeof(aprs_to) - 1u : YSF_CALLSIGN_LEN);
+ #endif
+ 			return;
+ 		}
+ 		i--;
+ 	}
+ 	if (i < CANNED_N) {
+-		bool aprs = compose_aprs();
+-		send_text(tr(canned[i]), aprs);
++		if (compose_by == SEND_YSF)
++			ysf_find_id();
++		send_text(tr(canned[i]), compose_by);
+ 	}
+ 	else if (i == CANNED_N) {
+ #if CONFIG_DMR_SMS || CONFIG_APRS_AFSK
+-		ui_text_open_message(compose_aprs());
++		ui_text_open_message(compose_by);
+ 	#endif
+ 	} else if (compose_aprs()) {
+ 		aprs_message_flags ^= i == CANNED_N + 1u ? APRS_MSG_ACK : APRS_MSG_POSITION;
+@@ -559,7 +589,7 @@ static void compose_select(uint16_t i, bool hold)
+ static const char *compose_title(void)
+ {
+ 	static char t[32];
+-	if (compose_aprs())
++	if (compose_call())
+ 		str_copy(t, sizeof t, aprs_to[0] ? aprs_to : TR(TEXT_TITLE_CALLSIGN, "Callsign"));
+ 	else
+ 		ui_sb_target(t, sizeof t, &ui_target);
+@@ -568,8 +598,8 @@ static const char *compose_title(void)
+ 
+ static void compose_enter(void)
+ {
+-	aprs_composing = ui_frame()->arg == 1u;
+-	str_copy(aprs_to, sizeof aprs_to, compose_aprs() ? aprs_compose_to : "");
++	compose_by = (uint8_t)ui_frame()->arg;
++	str_copy(aprs_to, sizeof aprs_to, compose_call() ? aprs_compose_to : "");
+ 	aprs_compose_to[0] = 0;
+ 	aprs_message_flags = APRS_MSG_ACK;
+ }
+@@ -789,7 +819,7 @@ static bool text_page_key(const input_event_t *ev, uint16_t *first, uint16_t max
+ 
+ // ======================= Messages =======================
+ 
+-#define MSG_APRS_ARG	0x8000u
++#define MSG_APRS_ARG	UI_MSG_APRS_ARG
+ #define MSG_LONG_ARG	0x4000u	// the message screen shortens the text: Full message is the first row (set on entry)
+ #define MSG_INDEX(arg)	((uint16_t)((arg) & ~(MSG_APRS_ARG | MSG_LONG_ARG)))
+ _Static_assert(DMR_DATA_INBOX_SIZE <= MSG_LONG_ARG && APRS_MESSAGES <= MSG_LONG_ARG,
+@@ -807,7 +837,16 @@ static bool aprs_new_available(void)
+ 
+ static uint16_t msgs_count(void)
+ {
+-	return ui_svc_msg_count() + ui_svc_aprs_msg_count() + (aprs_new_available() ? 1u : 0u);
++	return ui_svc_msg_count() + ui_svc_aprs_msg_count() + (aprs_new_available() ? 1u : 0u) + (ysf_new_available() ? 1u : 0u);
++}
++
++// The rows after the messages: how a new one would go out, SEND_DMR for a message's row
++static uint8_t msgs_new_row(uint16_t i)
++{
++	uint16_t n = ui_svc_msg_count() + ui_svc_aprs_msg_count();
++	if (i < n)
++		return SEND_DMR;
++	return i == n && aprs_new_available() ? SEND_APRS : SEND_YSF;
+ }
+ 
+ // Both inboxes are newest first. Merge their small RAM lists by age for the shared Messages screen.
+@@ -841,10 +880,10 @@ static bool msg_row(uint16_t row, bool *aprs, uint16_t *index)
+ 
+ static void msgs_item(uint16_t i, ui_item_t *it)
+ {
+-	uint16_t dmr_count = ui_svc_msg_count();
+-	uint16_t aprs_count = ui_svc_aprs_msg_count();
+-	if (aprs_new_available() && i == dmr_count + aprs_count) {
+-		str_copy(it->label, sizeof it->label, TR(MSG_ROW_NEW_APRS, "New APRS message"));
++	uint8_t by = msgs_new_row(i);
++	if (by != SEND_DMR) {
++		str_copy(it->label, sizeof it->label, by == SEND_APRS ? TR(MSG_ROW_NEW_APRS, "New APRS message") :
++			TR(MSG_ROW_NEW_YSF, "New Yaesu message"));
+ 		return;
+ 	}
+ 	bool aprs;
+@@ -888,8 +927,11 @@ static void msgs_item(uint16_t i, ui_item_t *it)
+ static void msgs_select(uint16_t i, bool hold)
+ {
+ 	(void)hold;
+-	if (aprs_new_available() && i == ui_svc_msg_count() + ui_svc_aprs_msg_count())
++	uint8_t by = msgs_new_row(i);
++	if (by == SEND_APRS)
+ 		ui_aprs_compose("");
++	else if (by == SEND_YSF)
++		ysf_compose("ALL");
+ 	else {
+ 		bool aprs;
+ 		uint16_t index;
+@@ -918,7 +960,7 @@ static void msgs_context(uint16_t i)
+ 	if (aprs) {
+ 		aprs_msg_t m;
+ 		if (ui_svc_aprs_msg((uint8_t)index, &m, false))
+-			ui_aprs_compose(m.from);
++			(m.ysf ? ysf_compose : ui_aprs_compose)(m.from);
+ 		return;
+ 	}
+ 	ui_target_t t;
+@@ -981,7 +1023,7 @@ static void msg_item(uint16_t i, ui_item_t *it)
+ 	str_copy(it->label, sizeof it->label, tr(names[a]));
+ 	if ((a == MV_REPLY_OK || a == MV_REPLY_WAY) && !message_aprs() && !(feats() & UI_FEAT_SMS))
+ 		it->flags |= UI_ITEM_DIM;
+-	if (a == MV_CALL && message_aprs())
++	if (message_aprs() && a == MV_CALL)
+ 		it->flags |= UI_ITEM_DIM;
+ }
+ 
+@@ -1002,9 +1044,14 @@ static void msg_select(uint16_t i, bool hold)
+ 		if (message_aprs()) {
+ 			aprs_msg_t m;
+ 			if (ui_svc_aprs_msg(message_aprs_index(), &m, false)) {
++				if (m.ysf && ui_view()->ch.mode != RADIO_MODE_YSF) {
++					ui_toast(TR(MSG_TOAST_YSF_ONLY, "Go to a YSF channel"));
++					break;
++				}
+ 				str_copy(aprs_to, sizeof aprs_to, m.from);
++				str_copy(ysf_to_id, sizeof ysf_to_id, m.msgno);
+ 				aprs_message_flags = APRS_MSG_ACK;
+-				send_text(tr(i == MV_REPLY_OK ? canned[0] : canned[1]), true);
++				send_text(tr(i == MV_REPLY_OK ? canned[0] : canned[1]), m.ysf ? SEND_YSF : SEND_APRS);
+ 			}
+ 		} else {
+ 			send_text(tr(i == MV_REPLY_OK ? canned[0] : canned[1]), false);
+@@ -1043,7 +1090,7 @@ static void msg_context(uint16_t i)
+ 	if (message_aprs()) {
+ 		aprs_msg_t m;
+ 		if (ui_svc_aprs_msg(message_aprs_index(), &m, false))
+-			ui_aprs_compose(m.from);
++			(m.ysf ? ysf_compose : ui_aprs_compose)(m.from);
+ 	} else {
+ 		ui_target_t t;
+ 		msg_target_of(message_index(), &t);
+@@ -1077,6 +1124,11 @@ static const char *msg_body(void)
+ 		sb_init(&b, message_buffer, sizeof message_buffer);
+ 		sb_str(&b, TR(MSG_BODY_FROM, "From "));
+ 		sb_str(&b, m.from);
++		if (m.ysf) {
++			sb_str(&b, " " GLYPH_ARROW " ");
++			sb_str(&b, m.to);
++			sb_str(&b, " (YSF)");
++		}
+ 		sb_str(&b, ", ");
+ 		sb_age_long(&b, ui_st.now_ms - m.ms);
+ 		sb_chr(&b, '\n');
+@@ -2331,14 +2383,18 @@ static void text_open(char *target, uint8_t max, uint8_t screen)
+ #if CONFIG_DMR_SMS || CONFIG_APRS_AFSK
+ static void message_text_kept(void)
+ {
+-	if (message_buffer[0] != '\0')
+-		send_text(message_buffer, compose_aprs());
++	if (message_buffer[0] != '\0') {
++		if (compose_by == SEND_YSF)
++			ysf_find_id();
++		send_text(message_buffer, compose_by);
++	}
+ }
+ 
+-static void ui_text_open_message(bool aprs)
++static void ui_text_open_message(uint8_t by)
+ {
+ 	message_buffer[0] = '\0';
+-	text_open(message_buffer, aprs ? APRS_MSG_TEXT_MAX : UI_MSG_TEXT_MAX, SCR_MESSAGE_TEXT);
++	text_open(message_buffer, by == SEND_APRS ? APRS_MSG_TEXT_MAX : by == SEND_YSF ? YSF_TEXT_LEN : UI_MSG_TEXT_MAX,
++		  SCR_MESSAGE_TEXT);
+ 	text_done = message_text_kept;
+ }
+ #endif
+@@ -9798,6 +9854,9 @@ static const set_item_t s_connections[] = {
+ 	LIST(TRN(SET_LABEL_USB_ADDRESS, "USB address"), "dispatch IP link", UI_SET_USB_FIXED_LINK, v_netlink,
+ 		n_netlink),
+ #endif
++#if CONFIG_YSF
++	TOGGLE(TRN(SET_LABEL_YSF_ACK, "Answer Yaesu messages"), "Fusion YSF Group Monitor text acknowledgment", UI_SET_YSF_ACK),
++#endif
+ #if DATA_IDS	// last, so the rows above keep their places
+ 	ACTION(TRN(SET_ROW_DATA_SERVICES, "Data services"), "ARS registration presence server IP gateway off-net",
+ 		SA_DATA_SERVICES),
+diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
+index bcf8cfb..245bac5 100644
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -44,6 +44,9 @@ typedef enum {
+ 	UI_BANNER_ZONE_OFFER,	// another radio offers a zone or channel: CONTEXT opens the offer
+ } ui_banner_kind_t;
+ 
++// The message screen's arg: the message is in APRS's inbox, which keeps Yaesu radios' texts too
++#define UI_MSG_APRS_ARG	0x8000u
++
+ typedef struct {
+ 	uint8_t kind;		// ui_banner_kind_t
+ 	bool warn;		// a failure: amber
+@@ -51,7 +54,7 @@ typedef struct {
+ 	uint8_t name_at;	// where the station's name starts in title (0: none): a title too long breaks there
+ 	uint32_t until_ms;
+ 	uint32_t id;		// the station it is about (0 = none)
+-	uint16_t msg;		// UI_BANNER_MESSAGE: the message's index in the inbox
++	uint16_t msg;		// UI_BANNER_MESSAGE: the message's index in the inbox, with UI_MSG_APRS_ARG in APRS's
+ 	char title[UI_BANNER_TEXT];
+ 	char text[UI_BANNER_TEXT];
+ } ui_banner_t;
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index efb230e..12a7e6e 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -107,6 +107,9 @@ bool ui_svc_air_target(uint32_t id);
+ bool ui_svc_nxdn_trunk(uint8_t mode);
+ bool ui_svc_ysf_destination(const char *dest);
+ bool ui_svc_ysf_dt(uint8_t dt);
++// A text message to Yaesu radios, on the YSF channel in use; to_id: the addressee's radio ID, "" when not known. False: not
++// on a YSF channel, or the last one is still going out. How it went is in the radio view (ysf.text_state)
++bool ui_svc_ysf_text(const char *to, const char *to_id, const char *text);
+ #if CONFIG_YSF
+ void ui_svc_ysf_wx_info(radio_ysf_wx_view_t *out);
+ bool ui_svc_ysf_rooms(uint16_t start, const char *query, uint32_t rx_hz);
+@@ -524,6 +527,7 @@ typedef enum {
+ 	UI_SET_AIRBAND_STEP,
+ 	UI_SET_SCAN_START, UI_SET_SCAN_RESUME, UI_SET_SCAN_HOLD,
+ 	UI_SET_ALIAS_FORMAT,
++	UI_SET_YSF_ACK,		// acknowledge Yaesu text messages for this radio, 0 / 1 (radio_settings_t.ysf_no_ack, inverted)
+ 	UI_SET_COUNT
+ } ui_setting_t;
+ 
+diff --git a/core/ui/ui_svc_radio.c b/core/ui/ui_svc_radio.c
+index 690f93e..67abfe1 100644
+--- a/core/ui/ui_svc_radio.c
++++ b/core/ui/ui_svc_radio.c
+@@ -318,6 +318,20 @@ bool ui_svc_ysf_room(uint8_t sequence, unsigned index, ysf_wx_room_t *out)
+ void ui_svc_ysf_wx_info(radio_ysf_wx_view_t *out) { radio_get_ysf_wx(out); }
+ #endif
+ 
++bool ui_svc_ysf_text(const char *to, const char *to_id, const char *text)
++{
++#if CONFIG_YSF
++	radio_get_view(&ui_svc_view);
++	return !ui_svc_view.hotspot && ui_svc_view.ch.mode == RADIO_MODE_YSF &&
++	       radio_req_ysf_text(to, to_id, text, ui_svc_view.ch.rx_hz);
++#else
++	(void)to;
++	(void)to_id;
++	(void)text;
++	return false;
++#endif
++}
++
+ bool ui_svc_ysf_wx(uint8_t command, uint32_t room, uint32_t rx_hz)
+ {
+ #if CONFIG_YSF
+@@ -781,6 +795,9 @@ void ui_svc_apply(uint8_t id, int32_t value)
+ 		rs.bcast_step = value == 100 ? RADIO_BCAST_STEP_100 : RADIO_BCAST_STEP_200_ODD;
+ 		break;
+ #endif
++	case UI_SET_YSF_ACK:
++		rs.ysf_no_ack = value == 0;
++		break;
+ #if CONFIG_DUAL_WATCH
+ 	case UI_SET_DUAL_DELAY_MS:	// the radio core clamps
+ 		rs.dual_delay_ms = v16;
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 82f90db..24e778a 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -246,6 +246,9 @@ int32_t ui_svc_setting_get(uint8_t id)
+ 		radio_get_settings(&rs);
+ 		return rs.bcast_step == RADIO_BCAST_STEP_100 ? 100 : 200;
+ #endif
++	case UI_SET_YSF_ACK:
++		radio_get_settings(&rs);
++		return !rs.ysf_no_ack;
+ 	case UI_SET_MIC_GAIN:
+ 		settings_read(&st);
+ 		return st.mic_gain <= 10 ? st.mic_gain : 5;
+@@ -570,6 +573,7 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ #if CONFIG_BCAST_FM
+ 	case UI_SET_BCAST_STEP:
+ #endif
++	case UI_SET_YSF_ACK:
+ #if CONFIG_DMR_ROAMING
+ 	case UI_SET_ROAM_SURVEY:
+ 	case UI_SET_ROAM_BEACON_S:
+diff --git a/core/ysf/ysf_engine.c b/core/ysf/ysf_engine.c
+index cab3aa8..7b56ea4 100644
+--- a/core/ysf/ysf_engine.c
++++ b/core/ysf/ysf_engine.c
+@@ -138,42 +138,12 @@ void ysf_call_to(const ysf_call_t *c, char out[YSF_CALLSIGN_LEN + 1])
+ 
+ bool ysf_position(const uint8_t m[20], int32_t *lat_e7, int32_t *lon_e7)
+ {
+-	uint8_t sum = 0, flags = 0;
+-	uint32_t digits[6];
++	uint8_t sum = 0;
+ 
+ 	for (unsigned i = 0; i < 19; i++)
+ 		sum = (uint8_t)(sum + m[i]);
+-	if (m[1] != 0x22 || (m[2] != 0x62 && m[2] != 0x64) || m[3] != 0x5F || m[18] != 0x03 || m[19] != sum)
+-		return false;
+-	// Six digits of latitude, as Mic-E writes them: 0-9, or P-Y with a flag
+-	for (unsigned i = 0; i < 6; i++) {
+-		uint8_t c = m[5 + i];
+-		if (c >= 'P' && c <= 'Y') {
+-			flags |= (uint8_t)(1u << i);
+-			c = (uint8_t)(c - 'P' + '0');
+-		}
+-		if (c < '0' || c > '9')
+-			return false;
+-		digits[i] = c - '0';
+-	}
+-	if (m[11] < 28 || m[12] < 28 || m[13] < 28)
+-		return false;
+-	uint32_t lat = digits[0] * 10 + digits[1], lat_m = digits[2] * 1000 + digits[3] * 100 + digits[4] * 10 + digits[5];
+-	uint32_t lon = m[11] - 28u + (flags & 0x10u ? 100u : 0u), min = m[12] - 28u, hundredths = m[13] - 28u;
+-	if (lon >= 180 && lon < 190)
+-		lon -= 80;
+-	else if (lon >= 190)
+-		lon -= 190;
+-	if (min >= 60)
+-		min -= 60;
+-	if (lat > 90 || lat_m >= 6000 || lon > 179 || min >= 60 || hundredths > 99)
+-		return false;
+-	int32_t a = (int32_t)(lat * 10000000u + lat_m * 5000u / 3u), o = (int32_t)(lon * 10000000u + (min * 100u + hundredths) * 5000u / 3u);
+-	if (a > 900000000)
+-		return false;
+-	*lat_e7 = flags & 0x08u ? a : -a;
+-	*lon_e7 = flags & 0x20u ? -o : o;
+-	return true;
++	return m[1] == 0x22 && (m[2] == 0x62 || m[2] == 0x64) && m[3] == 0x5F && m[18] == 0x03 && m[19] == sum &&
++	       ysf_position_fields(m + 5, lat_e7, lon_e7);
+ }
+ 
+ static void dn_position(ysf_engine_t *e, const ysf_rx_frame_t *f)
+@@ -193,6 +163,29 @@ static void dn_position(ysf_engine_t *e, const ysf_rx_frame_t *f)
+ 	e->dn_half = f->fich.fn == 6;
+ }
+ 
++static __attribute__((noinline)) void group_monitor(ysf_engine_t *e, const ysf_rx_frame_t *f)
++{
++	ysf_text_t t;
++
++	if (f->fich.dt != YSF_DT_DATA_FR)
++		return;
++	switch (ysf_gm_rx_frame(&e->gm, f, e->call.src, &t, &e->call.lat_e7, &e->call.lon_e7)) {
++	case YSF_GM_POSITION:
++		e->call.position = true;
++		break;
++	case YSF_GM_TEXT:
++	case YSF_GM_ACK:
++		// Radio ID addressing: the destination's five characters, then the sender's
++		if (f->fich.cm == YSF_CM_RADIO_ID && strlen(e->call.dest) == YSF_CALLSIGN_LEN)
++			strcpy(t.from_id, e->call.dest + 5);
++		if (e->hooks.rx_text)
++			e->hooks.rx_text(&t, e->ctx);
++		break;
++	default:
++		break;
++	}
++}
++
+ // One DCH data unit per frame, indexed as the TX data callback counts them
+ // (ysf_tx.h): V/D-1 FN3..7 -> 0..4, DN FN6/7 -> 0..1, Data FR FN1 DCH-2 -> 0,
+ // FN2..7 DCH-1/DCH-2 -> 2*FN-3 / 2*FN-2.
+@@ -307,6 +300,7 @@ static void start_call(ysf_engine_t *e, const ysf_rx_frame_t *f, bool late)
+ 	e->call.frames = 1;
+ 	e->played = false;
+ 	e->dn_half = false;
++	e->gm.next = 0;
+ 	merge_dch(e, f);
+ }
+ 
+@@ -372,6 +366,7 @@ static void on_frame(const ysf_rx_frame_t *f, void *ctx)
+ 			merge_dch(e, f);
+ 		}
+ 		dn_position(e, f);
++		group_monitor(e, f);
+ 		data_units(e, f);
+ 		voice_blocks(e, f);
+ 		if (!start)
+@@ -436,7 +431,7 @@ static void tx_data_wrap(void *ctx, unsigned index, uint8_t out[20])
+ {
+ 	ysf_engine_t *e = ctx;
+ 
+-	if (e->tx_burst && index < (e->txcfg.data_frames == 3 ? 3u : 1u))
++	if (e->tx_burst && index + 3u < 2u * e->txcfg.data_frames)	// FN 1 has one unit, the rest two
+ 		memcpy(out, e->tx_burst + index * 20u, 20);
+ 	else if (e->hooks.tx_data)
+ 		e->hooks.tx_data(e->ctx, index, out);
+@@ -664,7 +659,8 @@ void ysf_engine_set(ysf_engine_t *e, const ysf_engine_cfg_t *cfg)
+ 	e->recheck = true;
+ }
+ 
+-static bool tx_prepare(ysf_engine_t *e, const uint8_t *data, const uint8_t *station, uint8_t frames)
++static bool tx_prepare(ysf_engine_t *e, const uint8_t *data, const uint8_t *station, uint8_t frames,
++		       bool group_monitor)
+ {
+ 	const uint8_t *silence = e->cfg.dt == YSF_DT_VOICE_FR ? e->cfg.silence_vw : e->cfg.silence;
+ 
+@@ -692,6 +688,11 @@ static bool tx_prepare(ysf_engine_t *e, const uint8_t *data, const uint8_t *stat
+ 			memset(e->txcfg.dest, '*', YSF_CALLSIGN_LEN);
+ 			memcpy(e->txcfg.down, e->cfg.src, YSF_CALLSIGN_LEN);
+ 			memset(e->txcfg.up, ' ', YSF_CALLSIGN_LEN);
++			if (group_monitor) {	// as an FT1D sends it: to any radio ID, from ours
++				e->txcfg.cm = YSF_CM_RADIO_ID;
++				memcpy(e->txcfg.dest + 5, e->cfg.rem4, 5);
++				memset(e->txcfg.down, ' ', YSF_CALLSIGN_LEN);
++			}
+ 		}
+ 	}
+ 	return air_session_tx_prime(&e->session);
+@@ -699,22 +700,32 @@ static bool tx_prepare(ysf_engine_t *e, const uint8_t *data, const uint8_t *stat
+ 
+ bool ysf_engine_tx_prepare(ysf_engine_t *e)
+ {
+-	return tx_prepare(e, NULL, NULL, 0);
++	return tx_prepare(e, NULL, NULL, 0, false);
+ }
+ 
+ bool ysf_engine_tx_prepare_station(ysf_engine_t *e, const uint8_t station[20])
+ {
+-	return half_rate(e->cfg.dt) && tx_prepare(e, NULL, station, 0);
++	return half_rate(e->cfg.dt) && tx_prepare(e, NULL, station, 0, false);
+ }
+ 
+ bool ysf_engine_tx_prepare_data(ysf_engine_t *e, const uint8_t data[20])
+ {
+-	return air_session_tx_state(&e->session) == AIR_TX_IDLE && tx_prepare(e, data, NULL, 2);
++	return air_session_tx_state(&e->session) == AIR_TX_IDLE && tx_prepare(e, data, NULL, 2, false);
+ }
+ 
+ bool ysf_engine_tx_prepare_search(ysf_engine_t *e, const uint8_t data[60])
+ {
+-	return air_session_tx_state(&e->session) == AIR_TX_IDLE && tx_prepare(e, data, NULL, 3);
++	return air_session_tx_state(&e->session) == AIR_TX_IDLE && tx_prepare(e, data, NULL, 3, false);
++}
++
++bool ysf_engine_tx_prepare_text(ysf_engine_t *e, const uint8_t data[YSF_TEXT_BYTES])
++{
++	return air_session_tx_state(&e->session) == AIR_TX_IDLE && tx_prepare(e, data, NULL, YSF_TEXT_FRAMES, true);
++}
++
++bool ysf_engine_tx_prepare_ack(ysf_engine_t *e, const uint8_t data[YSF_ACK_BYTES])
++{
++	return air_session_tx_state(&e->session) == AIR_TX_IDLE && tx_prepare(e, data, NULL, YSF_ACK_FRAMES, true);
+ }
+ 
+ bool ysf_engine_tx_go(ysf_engine_t *e)
+diff --git a/core/ysf/ysf_engine.h b/core/ysf/ysf_engine.h
+index f38fb4b..0faa896 100644
+--- a/core/ysf/ysf_engine.h
++++ b/core/ysf/ysf_engine.h
+@@ -20,6 +20,7 @@
+ #include "air/air_session.h"
+ #include "ysf_frame.h"
+ #include "ysf_rx.h"
++#include "ysf_message.h"
+ #include "ysf_tx.h"
+ #include "fec/imbe88.h"
+ 
+@@ -76,6 +77,7 @@ typedef struct {
+ 	void (*rx_update)(const ysf_call_t *c, void *ctx);
+ 	void (*rx_voice)(const uint8_t vch[9], void *ctx);
+ 	void (*rx_end)(void *ctx);
++	void (*rx_text)(const ysf_text_t *t, void *ctx);	// a Yaesu's text message (ysf_message.h)
+ 	void (*rx_fr)(const ysf_rx_frame_t *f, void *ctx); // Data FR on RX or TX DG-ID, NULL on loss or mismatch
+ 	void (*rx_data)(void *ctx, unsigned index, const uint8_t *data, unsigned len);
+ 	// Transmit, from the provider's task: the next 9-byte AMBE frame, false
+@@ -143,6 +145,7 @@ typedef struct {
+ 	ysf_engine_view_t view;
+ 	uint8_t dn_data[10];	// FN 6's half of a DN data message ...
+ 	bool dn_half;		// ... held for FN 7's
++	ysf_gm_rx_t gm;		// a Group Monitor transmission as it comes
+ } ysf_engine_t;
+ 
+ // The mode for a deviation
+@@ -173,6 +176,8 @@ bool ysf_engine_tx_prepare(ysf_engine_t *e);
+ bool ysf_engine_tx_prepare_station(ysf_engine_t *e, const uint8_t station[20]);
+ bool ysf_engine_tx_prepare_data(ysf_engine_t *e, const uint8_t data[20]);
+ bool ysf_engine_tx_prepare_search(ysf_engine_t *e, const uint8_t data[60]);
++bool ysf_engine_tx_prepare_text(ysf_engine_t *e, const uint8_t data[YSF_TEXT_BYTES]);	// ysf_text_build's
++bool ysf_engine_tx_prepare_ack(ysf_engine_t *e, const uint8_t data[YSF_ACK_BYTES]);	// ysf_ack_build's
+ bool ysf_engine_tx_go(ysf_engine_t *e);
+ void ysf_engine_tx_stop(ysf_engine_t *e);
+ void ysf_engine_tx_abort(ysf_engine_t *e);
+diff --git a/core/ysf/ysf_message.c b/core/ysf/ysf_message.c
+new file mode 100644
+index 0000000..d2c7d4b
+--- /dev/null
++++ b/core/ysf/ysf_message.c
+@@ -0,0 +1,175 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Copyright (c) 2026 EA1NK
++// Group Monitor messages and beacons (ysf_message.h)
++#include "ysf_message.h"
++
++#include <string.h>
++
++enum { UNIT = 20, KIND_GM = 0x47, TYPE_POSITION = 0x62, TYPE_POSITION_2 = 0x64, TYPE_TEXT = 0x65, TYPE_ACK = 0x30, END = 0x03 };
++// An acknowledgment's body: the message's six digits, the radio ID and the call sign of who sent it. An FT1D answers with
++// one 4 s after a text for it
++enum { ACK_ID = 5 + 6, ACK_CALL = ACK_ID + 5 };
++// In the body: six digits, two time stamps of twelve, the addressee's radio ID and call sign, the text
++enum { BODY = 5, TO_ID = BODY + 30, TO_CALL = TO_ID + 5, TEXT = TO_CALL + YSF_CALLSIGN_LEN, TEXT_END = TEXT + YSF_TEXT_LEN };
++
++bool ysf_position_fields(const uint8_t p[9], int32_t *lat_e7, int32_t *lon_e7)
++{
++	uint8_t flags = 0;
++	uint32_t digits[6];
++
++	// Six digits of latitude, as Mic-E writes them: 0-9, or P-Y with a flag
++	for (unsigned i = 0; i < 6; i++) {
++		uint8_t c = p[i];
++		if (c >= 'P' && c <= 'Y') {
++			flags |= (uint8_t)(1u << i);
++			c = (uint8_t)(c - 'P' + '0');
++		}
++		if (c < '0' || c > '9')
++			return false;
++		digits[i] = c - '0';
++	}
++	if (p[6] < 28 || p[7] < 28 || p[8] < 28)
++		return false;
++	uint32_t lat = digits[0] * 10 + digits[1], lat_m = digits[2] * 1000 + digits[3] * 100 + digits[4] * 10 + digits[5];
++	uint32_t lon = p[6] - 28u + (flags & 0x10u ? 100u : 0u), min = p[7] - 28u, hundredths = p[8] - 28u;
++	if (lon >= 180 && lon < 190)
++		lon -= 80;
++	else if (lon >= 190)
++		lon -= 190;
++	if (min >= 60)
++		min -= 60;
++	if (lat > 90 || lat_m >= 6000 || lon > 179 || min >= 60 || hundredths > 99)
++		return false;
++	int32_t a = (int32_t)(lat * 10000000u + lat_m * 5000u / 3u), o = (int32_t)(lon * 10000000u + (min * 100u + hundredths) * 5000u / 3u);
++	if (a > 900000000)
++		return false;
++	*lat_e7 = flags & 0x08u ? a : -a;
++	*lon_e7 = flags & 0x20u ? -o : o;
++	return true;
++}
++
++static void copy_text(char *out, const uint8_t *in, unsigned len)
++{
++	while (len > 0 && (in[len - 1] == ' ' || in[len - 1] == 0))
++		len--;
++	for (unsigned i = 0; i < len; i++)
++		out[i] = in[i] >= ' ' && in[i] < 0x7F ? (char)in[i] : '?';
++	out[len] = '\0';
++}
++
++static void put_text(uint8_t *out, const char *in, unsigned len)
++{
++	memset(out, ' ', len);
++	for (unsigned i = 0; i < len && in[i]; i++)
++		out[i] = in[i] >= ' ' && in[i] < 0x7F ? (uint8_t)in[i] : '?';
++}
++
++static void seal(uint8_t *out, unsigned end)
++{
++	uint8_t sum = 0;
++
++	out[end] = END;
++	for (unsigned i = 0; i <= end; i++)
++		sum = (uint8_t)(sum + out[i]);
++	out[end + 1] = sum;
++}
++
++void ysf_ack_build(uint8_t out[YSF_ACK_BYTES], uint8_t sequence, const ysf_text_t *heard)
++{
++	static const uint8_t head[] = { KIND_GM, TYPE_ACK, 0x5F, 0x24 };
++
++	memset(out, 0, YSF_ACK_BYTES);
++	out[0] = sequence;
++	memcpy(out + 1, head, sizeof head);
++	put_text(out + BODY, heard->number, 6);
++	put_text(out + ACK_ID, heard->from_id, 5);
++	put_text(out + ACK_CALL, heard->from, YSF_CALLSIGN_LEN);
++	seal(out, ACK_CALL + YSF_CALLSIGN_LEN);
++}
++
++void ysf_text_build(uint8_t out[YSF_TEXT_BYTES], uint8_t sequence, const char *to, const char *to_id, const char stamp[12],
++		    const char *text)
++{
++	// After the sequence: the kind, the type, 0x5F, the FT1D's model code and the six digits it sends (not known)
++	static const uint8_t head[] = { KIND_GM, TYPE_TEXT, 0x5F, 0x24, '0', '0', '0', '0', '1', '0' };
++
++	memset(out, 0, YSF_TEXT_BYTES);
++	out[0] = sequence;
++	memcpy(out + 1, head, sizeof head);
++	memcpy(out + BODY + 6, stamp, 12);
++	memcpy(out + BODY + 18, stamp, 12);
++	if (to[0] == '\0' || strcmp(to, "ALL") == 0) {
++		put_text(out + TO_ID, "", 5);
++		memset(out + TO_CALL, '*', YSF_CALLSIGN_LEN);
++	} else {
++		put_text(out + TO_ID, to_id, 5);
++		put_text(out + TO_CALL, to, YSF_CALLSIGN_LEN);
++	}
++	put_text(out + TEXT, text, YSF_TEXT_LEN);
++	seal(out, TEXT_END);
++}
++
++static int read_message(const uint8_t *m, unsigned len, const char *from, ysf_text_t *text, int32_t *lat_e7,
++			int32_t *lon_e7)
++{
++	uint8_t sum = 0;
++	unsigned end = 0;
++
++	if (m[1] != KIND_GM || m[3] != 0x5F)
++		return YSF_GM_NONE;
++	// The end is the last 0x03 whose next byte is the sum
++	for (unsigned i = 0; i + 1 < len; i++) {
++		sum = (uint8_t)(sum + m[i]);
++		if (i > 4 && m[i] == END && m[i + 1] == sum)
++			end = i;
++	}
++	if (end == 0)
++		return YSF_GM_NONE;
++	if ((m[2] == TYPE_POSITION || m[2] == TYPE_POSITION_2) && end >= BODY + 12)
++		return ysf_position_fields(m + BODY, lat_e7, lon_e7) ? YSF_GM_POSITION : YSF_GM_NONE;
++	bool ack = m[2] == TYPE_ACK && end == ACK_CALL + YSF_CALLSIGN_LEN;
++	if (!ack && (m[2] != TYPE_TEXT || end <= TEXT))
++		return YSF_GM_NONE;
++	text->ack_id[0] = text->to_id[0] = '\0';
++	copy_text(text->number, m + BODY, 6);
++	strncpy(text->from, from, sizeof text->from - 1);
++	text->from[sizeof text->from - 1] = '\0';
++	text->from_id[0] = '\0';
++	if (ack) {
++		copy_text(text->ack_id, m + ACK_ID, 5);
++		copy_text(text->to, m + ACK_CALL, YSF_CALLSIGN_LEN);
++		text->text[0] = '\0';
++		return YSF_GM_ACK;
++	}
++	copy_text(text->to_id, m + TO_ID, 5);
++	if (m[TO_CALL] == '*')
++		strcpy(text->to, "ALL");
++	else
++		copy_text(text->to, m + TO_CALL, YSF_CALLSIGN_LEN);
++	copy_text(text->text, m + TEXT, (end < TEXT_END ? end : TEXT_END) - TEXT);
++	return text->text[0] ? YSF_GM_TEXT : YSF_GM_NONE;
++}
++
++int ysf_gm_rx_frame(ysf_gm_rx_t *rx, const ysf_rx_frame_t *f, const char *from, ysf_text_t *text, int32_t *lat_e7,
++		    int32_t *lon_e7)
++{
++	const ysf_fich *h = f ? &f->fich : NULL;
++
++	if (!f || h->fi != YSF_FI_COMMUNICATION || h->dt != YSF_DT_DATA_FR || h->bn || h->bt || h->fn == 0 ||
++	    h->fn > h->ft || h->ft > 4 || !f->dch2_valid || (h->fn > 1 && (f->dch_len != UNIT || h->fn != rx->next || h->ft != rx->count))) {
++		rx->next = 0;
++		return YSF_GM_NONE;
++	}
++	if (h->fn == 1) {
++		rx->count = h->ft;
++		memcpy(rx->data, f->dch2, UNIT);
++	} else {
++		memcpy(rx->data + (2u * h->fn - 3u) * UNIT, f->dch, UNIT);
++		memcpy(rx->data + (2u * h->fn - 2u) * UNIT, f->dch2, UNIT);
++	}
++	rx->next = (uint8_t)(h->fn + 1);
++	if (h->fn != h->ft)
++		return YSF_GM_NONE;
++	rx->next = 0;
++	return read_message(rx->data, (2u * h->ft - 1u) * UNIT, from, text, lat_e7, lon_e7);
++}
+diff --git a/core/ysf/ysf_message.h b/core/ysf/ysf_message.h
+new file mode 100644
+index 0000000..263bbeb
+--- /dev/null
++++ b/core/ysf/ysf_message.h
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Copyright (c) 2026 EA1NK
++// What Yaesu radios send each other with Group Monitor: a short Data FR transmission with a text message, or a beacon
++// with where the sender is. The layout is RadioFoundry's docs/spec/ysf-app.md 2 to 4 and what an FT1D sent on
++// 2026-12-19 (tests/host/ysfEngineTest.c): sequence, kind 0x47, type, 0x5F, model, the body, 0x03 and the sum of it all.
++#ifndef YSF_MESSAGE_H
++#define YSF_MESSAGE_H
++
++#include "ysf_rx.h"
++
++#define YSF_TEXT_LEN		80
++enum { YSF_GM_NONE, YSF_GM_TEXT, YSF_GM_POSITION, YSF_GM_ACK };
++
++typedef struct {
++	char from[YSF_CALLSIGN_LEN + 1];
++	char to[YSF_CALLSIGN_LEN + 1];	// "ALL" for everyone
++	char text[YSF_TEXT_LEN + 1];	// ASCII: anything else reads '?'
++	char from_id[6];		// the sender's radio ID, to answer it ("": not known)
++	char to_id[6], number[7];	// who it is for by radio ID ("": not said), and its six digits: what an answer repeats
++	char ack_id[6];			// an acknowledgment: the radio ID whose message arrived (to: its call sign). Else ""
++} ysf_text_t;
++
++typedef struct {
++	uint8_t data[140];		// FN 1's second block to FN 4: a text message whole
++	uint8_t next, count;		// the FN expected, the last one
++} ysf_gm_rx_t;
++
++// One frame of a call from `from` (NULL: the signal was lost). YSF_GM_TEXT, YSF_GM_ACK: text is filled. YSF_GM_POSITION: lat, lon are
++int ysf_gm_rx_frame(ysf_gm_rx_t *rx, const ysf_rx_frame_t *f, const char *from, ysf_text_t *text,
++		    int32_t *lat_e7, int32_t *lon_e7);
++// A text message as an FT1D sends it, FN 1's second block to FN 4. to "ALL" (or "") is everyone, to_id the addressee's radio
++// ID ("" when not known), stamp YYMMDDHHMMSS in UTC. Past 80 characters it is cut
++enum { YSF_TEXT_BYTES = 140, YSF_TEXT_FRAMES = 5 };
++void ysf_text_build(uint8_t out[YSF_TEXT_BYTES], uint8_t sequence, const char *to, const char *to_id, const char stamp[12],
++		    const char *text);
++// The acknowledgment of a message heard, as an FT1D sends it (an FN 1 and an FN 2)
++enum { YSF_ACK_BYTES = 60, YSF_ACK_FRAMES = 3 };
++void ysf_ack_build(uint8_t out[YSF_ACK_BYTES], uint8_t sequence, const ysf_text_t *heard);
++// Nine bytes of position as DN calls and beacons have it: six digits of latitude, three of longitude
++bool ysf_position_fields(const uint8_t p[9], int32_t *lat_e7, int32_t *lon_e7);
++
++#endif
+diff --git a/core/ysf/ysf_tx.c b/core/ysf/ysf_tx.c
+index d67390f..4f936a3 100644
+--- a/core/ysf/ysf_tx.c
++++ b/core/ysf/ysf_tx.c
+@@ -182,7 +182,7 @@ bool ysf_tx_frame_build(const ysf_tx_config *cfg, unsigned frame_no, uint8_t fra
+ 			f.ft = (uint8_t)(cc_count - 1);
+ 		if (cfg->dt == YSF_DT_DATA_FR && cfg->data_frames) {
+ 			f.ft = (uint8_t)(cc_count - 1);
+-			f.fn = frame_no == 0 ? 0 : (uint8_t)(cc_count & 7u);
++			f.fn = frame_no == 0 || cfg->cm == YSF_CM_RADIO_ID ? 0 : (uint8_t)(cc_count & 7u);	// (Group Monitor: 0)
+ 		}
+ 		uint8_t d1[20], d2[20];
+ 		csd1(cfg, d1);
+diff --git a/docs/spec/ysf.md b/docs/spec/ysf.md
+index b27c030..0749a33 100644
+--- a/docs/spec/ysf.md
++++ b/docs/spec/ysf.md
+@@ -213,6 +213,12 @@ any call starts; a DG-ID change mid-call ends the old call.
+ - On-air validation of any of it (M2, M4, M5b, M5c in
+   `docs/ysf-c4fm.md`).
+ 
++### Text messages (Group Monitor)
++
++The layout is in [ysf-app](https://radiofoundry.org/docs/spec/ysf-app) 4. The acknowledgment, recorded from an FT1D, is kind
++`47`, type `30`: the message's six digits, the radio ID (5) and the call sign (10) of who sent it, `03` and the sum, in an
++FN 1 and an FN 2, 4 s after the message. The radio sends the same.
++
+ ## 8. The channel kind
+ 
+ The VFO defaults to DN (V/D mode 2). Quick's Mode tile offers one YSF entry;
+diff --git a/docs/user/10-messages-and-signaling.md b/docs/user/10-messages-and-signaling.md
+index 63e79de..508f591 100644
+--- a/docs/user/10-messages-and-signaling.md
++++ b/docs/user/10-messages-and-signaling.md
+@@ -45,7 +45,15 @@ to that callsign.
+ <img src="../ux/screens/160x120i5/message_long.png" width="200" alt="A long message: the Full message row, and its whole text">
+ <img src="../ux/screens/160x120i5/message_read.png" width="200" alt="">
+ 
+-The radio keeps DMR and APRS messages in memory. They are lost when the radio turns off.
++Messages from Yaesu radios (Group Monitor) are listed here too. **Reply** answers them over YSF, so it needs a YSF channel
++on the same frequency. "Message sent" says it was transmitted; "Delivered to" follows a few seconds
++later when the other radio acknowledges it. On a YSF channel the last row, **New Yaesu message**, writes to everyone
++(**ALL**) or to a call sign, up to 80 characters; **#** on a message writes to its sender.
++
++A Yaesu message for this radio, not one for everyone, is acknowledged 4 seconds later: the radio transmits for under a
++second by itself. **Settings > Connections > Answer Yaesu messages** turns that off.
++
++The radio keeps DMR, APRS and Yaesu messages in memory. They are lost when the radio turns off.
+ 
+ ## Sending a message
+ 
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 31ed66d..7382828 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -153,7 +153,7 @@ nxdnEngineTestScramble: nxdnEngineTest.c $(CORE)/nxdn/nxdn_engine.c $(NXDN) $(SC
+ 	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_NXDN=1 -DCONFIG_AIR_AES=1 -DCONFIG_NXDN_SCRAMBLER=1 -o $@ nxdnEngineTest.c $(CORE)/nxdn/nxdn_engine.c $(NXDN) $(SCRAMBLE) $(CORE)/air/air_session.c $(CORE)/air/air_framer.c $(CORE)/air/air_softmodem.c $(FEC) -lm
+ 
+ # YSF frames, their FEC and voice, and the engine on two made-up providers (core/ysf)
+-YSF     := $(CORE)/ysf/ysf_frame.c $(CORE)/ysf/ysf_voice.c $(CORE)/ysf/ysf_rx.c $(CORE)/ysf/ysf_tx.c $(CORE)/ysf/ysf_wiresx.c $(CORE)/dmr/ambe/ambeFec.c
++YSF     := $(CORE)/ysf/ysf_frame.c $(CORE)/ysf/ysf_voice.c $(CORE)/ysf/ysf_rx.c $(CORE)/ysf/ysf_tx.c $(CORE)/ysf/ysf_wiresx.c $(CORE)/ysf/ysf_message.c $(CORE)/dmr/ambe/ambeFec.c
+ TESTS   += ysfTest ysfEngineTest
+ ysfTest: ysfTest.c $(YSF) $(FEC) $(wildcard $(CORE)/ysf/*.h) $(CORE)/dmr/ambe/ambeFec.h
+ 	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_YSF=1 -o $@ ysfTest.c $(YSF) $(FEC)
+@@ -484,7 +484,7 @@ RCYSF   := $(sort $(RCORE) $(CORE)/radio/radio_ysf.c $(CORE)/ysf/ysf_engine.c $(
+ radioCoreTestYsf: $(RCYSF) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/dmr/call/*.h) $(CORE)/dmr/dmrDataService.h \
+                    $(CORE)/ui/ui_svc.h $(wildcard $(CORE)/ysf/*.h) $(wildcard $(CORE)/air/*.h) $(wildcard $(CORE)/dmr/ambe/*.h)
+ 	$(CC) $(CFLAGS) $(CORE_HAL) -I. -DDMR_RX_TRACE=0 -DCONFIG_DMR_IP_GATEWAY=0 -DCONFIG_SFR=1 -DCONFIG_APRS=0 \
+-		-DCONFIG_YSF=1 -DCONFIG_AIR_RAW=1 -o $@ $(RCYSF) -lm
++		-DCONFIG_YSF=1 -DYSF_INBOX=1 -DCONFIG_AIR_RAW=1 -o $@ $(RCYSF) -lm
+ 
+ # The same with M17 beside YSF (CONFIG_M17): the far end is an M17 engine on the fake board.air; the voice goes
+ # through Codec 2 (core/codec2, built as m17VoiceTest builds it; radioCoreTestM17Up as m17VoiceTestUp, with the
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 5719990..0acf93f 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -4650,6 +4650,17 @@ bool radio_req_ysf_wx(uint8_t command, uint32_t room, uint32_t rx_hz)
+ 	radio_sm_request(&sm, &r, now);
+ 	return true;
+ }
++#if YSF_INBOX
++static unsigned ysf_inbox;
++void aprs_msg_add_ysf(const char *from, const char *from_id, const char *to, const char *text, uint32_t now_ms)
++{
++	ysf_inbox += !strcmp(from, "EA1NK") && !strcmp(from_id, "E0pxR") && to[0] && !strcmp(text, "hi") && now_ms + 1 != 0;
++}
++#endif
++bool radio_req_ysf_text(const char *to, const char *to_id, const char *text, uint32_t rx_hz)
++{
++	return radio_ysf_text(to, to_id, text) && radio_req_ysf_wx(RADIO_YSF_TEXT, 0, rx_hz);
++}
+ // As radio_task.c does it: the settings to the module, the request to the state machine
+ void radio_req_ysf_settings(const radio_ysf_settings_t *s)
+ {
+@@ -13457,6 +13468,37 @@ static void wx_deliver_message(uint8_t *data, unsigned len, uint8_t model, bool
+ 	run(150);
+ }
+ 
++// The FT1D's acknowledgment of a message from radio ID id
++static void ysf_gm_on_air(const uint8_t *m, uint8_t ft)
++{
++	uint8_t csd[20], none[20], air[YSF_FRAME_BYTES];
++	ysf_fich f = { .dt = YSF_DT_DATA_FR, .ft = ft, .cs = YSF_CS_CSD, .cm = YSF_CM_RADIO_ID };
++
++	memcpy(csd, "*****E0pxREA1NK     ", sizeof csd);
++	memset(none, ' ', sizeof none);
++	for (unsigned i = 0; i < ft + 3u; i++) {
++		f.fi = i == 0 ? YSF_FI_HEADER : i == ft + 2u ? YSF_FI_TERMINATOR : YSF_FI_COMMUNICATION;
++		f.fn = i == 0 || i == ft + 2u ? 0 : (uint8_t)(i - 1u);
++		ysf_frame_build(&f, f.fn > 1 ? m + (2u * f.fn - 3u) * 20u : csd, f.fn ? m + (f.fn - 1u) * 40u : none, air);
++		for (unsigned pos = 0; pos < sizeof(air);) {
++			unsigned len = sizeof(air) - pos > AIR_CHUNK / 4 ? AIR_CHUNK / 4 : sizeof(air) - pos;
++			air_deliver(&fair[0], air + pos, (uint16_t)(len * 4u));
++			pos += len;
++		}
++	}
++	run(150);
++}
++
++static void ysf_ack_on_air(const char *id)
++{
++	uint8_t m[60] = "\x39G0_$" "000010" "     " "XE1ABC    " "\x03";
++
++	memcpy(m + 11, id, 5);
++	for (unsigned i = 0; i < 27; i++)
++		m[27] = (uint8_t)(m[27] + m[i]);
++	ysf_gm_on_air(m, 2);
++}
++
+ static void test_ysf_wiresx(void)
+ {
+ 	static const char identity[] = "XE1ABC    DOWN      UP        ";
+@@ -13468,7 +13510,51 @@ static void test_ysf_wiresx(void)
+ 	sm.set.tx_inhibit = true;
+ 	CHECK(radio_req_ysf_wx(YSF_WX_LINK, 32453, hz));
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_REFUSED && !hw.keyed);
++	CHECK(radio_req_ysf_text("EA1NK", "E0pxR", "OK", hz));
++	CHECK(sm.view.ysf.text_state == RADIO_YSF_TEXT_REFUSED && !hw.keyed);
+ 	sm.set.tx_inhibit = false;
++	// A text message: keyed on its own, over by itself, the rooms' state left as it was
++	CHECK(radio_req_ysf_text("EA1NK", "E0pxR", "OK", hz));
++	CHECK(sm.view.state == RS_TX && sm.view.tx_auto && hw.keyed && !aud.started &&
++	      sm.view.ysf.text_state == RADIO_YSF_TEXT_SENDING);
++	CHECK(!radio_ysf_text("EA1NK", "E0pxR", "again"));
++	run(2000);
++	CHECK(!hw.keyed && aud.started && sm.view.ysf.text_state == RADIO_YSF_TEXT_SENT &&
++	      sm.view.ysf.wx_state == RADIO_WX_REFUSED);
++	char id[6] = "";
++	radio_ysf_own_id(id);
++	ysf_ack_on_air("ZZZZZ");	// somebody else's message
++	CHECK(sm.view.ysf.text_state == RADIO_YSF_TEXT_SENT);
++	ysf_ack_on_air(id);
++	CHECK(strlen(id) == 5 && sm.view.ysf.text_state == RADIO_YSF_TEXT_ARRIVED && !strcmp(sm.view.ysf.src, "EA1NK"));
++#if YSF_INBOX
++	// A message for this radio is acknowledged 4 s later; one for everyone, for another radio or with the setting off is not
++	static const struct { const char *to, *id; bool off, answered; } heard[] = {
++		{ "XE1ABC", "own", false, true }, { "XE1ABC", "", false, true }, { "ALL", "", false, false },
++		{ "XE1ABC", "ZZZZZ", false, false }, { "XE1ABC", "own", true, false }, { "EA1ABC", "", false, false },
++	};
++	for (unsigned i = 0; i < sizeof heard / sizeof heard[0]; i++) {
++		uint8_t m[YSF_TEXT_BYTES];
++		sm.set.ysf_no_ack = heard[i].off;
++		ysf_text_build(m, (uint8_t)i, heard[i].to, !strcmp(heard[i].id, "own") ? id : heard[i].id, "261219120000", "hi");
++		ysf_gm_on_air(m, 4);
++		run(3000);
++		CHECK(!hw.keyed);
++		unsigned keyed = 0;
++		for (unsigned n = 0; n < 40; n++) {
++			run(50);
++			keyed += hw.keyed;
++		}
++		run(1500);
++		CHECK((keyed != 0) == heard[i].answered && !hw.keyed && sm.view.ysf.text_state == RADIO_YSF_TEXT_ARRIVED);
++		run(12000);
++		CHECK(!hw.keyed);
++	}
++	sm.set.ysf_no_ack = false;
++	CHECK(ysf_inbox == sizeof heard / sizeof heard[0]);
++#endif
++	CHECK(radio_req_ysf_text("ALL", "", "elsewhere", hz + 12500));
++	CHECK(sm.view.ysf.text_state == RADIO_YSF_TEXT_REFUSED && !hw.keyed);
+ 	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz));
+ 	CHECK(sm.view.state == RS_TX && sm.view.tx_auto && hw.keyed && !aud.started);
+ 	run(1500);
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index c49d6f9..2a1f709 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -523,6 +523,7 @@ static struct {
+ 	bool off;		// "aprs:off": not in this build
+ 	bool no_call;		// "aprs:nocall": no callsign anywhere
+ 	bool message;		// "aprs:message": an unread APRS message
++	char ysf[81];		// "ysfmsg:<text with _>": ... it came from a Yaesu instead
+ 	bool message_read;
+ 	uint32_t message_ms;
+ 	bool evicted;
+@@ -533,8 +534,10 @@ static struct {
+ 	uint32_t sent;
+ 	char comment[APRS_COMMENT_SET_MAX + 1];	// the beacon comment typed on the radio
+ } aprs_sim;
++static char ysf_sent[112];	// "to/ID/text" of the last message to Yaesu radios
+ static void aprs_sim_reset(void)
+ {
++	ysf_sent[0] = 0;
+ 	memset(&aprs_sim, 0, sizeof aprs_sim);
+ 	aprs_sim.cfg.region = APRS_REGION_NA;
+ 	aprs_sim.cfg.dmr_dst = APRS_DMR_DST_DEFAULT;
+@@ -629,6 +632,13 @@ bool ui_svc_aprs_msg(uint8_t i, aprs_msg_t *out, bool read)
+ 	memset(out, 0, sizeof *out);
+ 	strcpy(out->from, "Q4WAB-9");
+ 	strcpy(out->text, "Hello APRS");
++	if (aprs_sim.ysf[0]) {
++		strcpy(out->from, "EA1NK");
++		strcpy(out->to, "ALL");
++		strcpy(out->text, aprs_sim.ysf);
++		strcpy(out->msgno, "E0pxR");
++		out->ysf = true;
++	}
+ 	out->ms = aprs_sim.message_ms;
+ 	out->read = aprs_sim.message_read;
+ 	if (read)
+@@ -2544,6 +2554,14 @@ bool ui_svc_ysf_wx(uint8_t command, uint32_t room, uint32_t rx_hz)
+ }
+ #endif
+ 
++bool ui_svc_ysf_text(const char *to, const char *to_id, const char *text)
++{
++	if (view.ch.mode != RADIO_MODE_YSF)
++		return false;
++	snprintf(ysf_sent, sizeof ysf_sent, "%s/%s/%s", to, to_id, text);
++	return true;
++}
++
+ bool ui_svc_ysf_dt(uint8_t dt)
+ {
+ #if CONFIG_YSF
+@@ -3694,6 +3712,7 @@ static bool check(const char *kv, char *err, size_t len)
+ 	else if (strcmp(key, "depth") == 0) snprintf(got, sizeof got, "%u", s.depth);
+ 	else if (strcmp(key, "hotspot") == 0) snprintf(got, sizeof got, "%u", hotspot_on);
+ 	else if (strcmp(key, "usbnet") == 0) snprintf(got, sizeof got, "%u", usb_net);
++	else if (strcmp(key, "ysf_sent") == 0) snprintf(got, sizeof got, "%s", ysf_sent);
+ 	else if (strcmp(key, "aprs_sent") == 0) snprintf(got, sizeof got, "%u", (unsigned)aprs_sim.sent);
+ 	else if (strcmp(key, "zs_sends") == 0) snprintf(got, sizeof got, "%u", zs_sim.sends);
+ 	else if (strcmp(key, "zs_one") == 0) snprintf(got, sizeof got, "%u", zs_sim.sent_one);
+@@ -4207,6 +4226,24 @@ static bool run_token(char *t, char *err, size_t len)
+ 		advance(100);
+ 		return true;
+ 	}
++	if (strcmp(t, "ysfmsg") == 0 && arg != NULL) {
++		snprintf(aprs_sim.ysf, sizeof aprs_sim.ysf, "%s", arg);
++		for (char *p = aprs_sim.ysf; *p; p++)
++			if (*p == '_')
++				*p = ' ';
++		aprs_sim.message = true;
++		aprs_sim.message_read = false;
++		aprs_sim.message_ms = now_ms;
++		changed();
++		advance(200);
++		return true;
++	}
++	if (strcmp(t, "ysftext") == 0 && arg != NULL) {	// the state of the message being sent (RADIO_YSF_TEXT_*)
++		view.ysf.text_state = (uint8_t)strtoul(arg, NULL, 10);
++		changed();
++		advance(200);
++		return true;
++	}
+ 	if (strcmp(t, "ysfdt") == 0 && arg != NULL) {
+ 		view.ysf.tx_dt = (uint8_t)strtoul(arg, NULL, 10);
+ 		changed();
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index cce2f7b..63291fc 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1861,6 +1861,25 @@ static const flow_t flows_k[] = {
+ 	{ "K NXDN monitor shows the received RAN and TG", "nxdn dlmode:nxdn mon wait:4000",
+ 	  "nxdnrx:22,3100", "shows=RAN_22_TG_3100", 0, false },
+ 	// A dPMR call: who calls whom, with its wildcards, and nothing of NXDN's RAN
++	{ "K YSF message: its notice", "", "ysfmsg:hola", "shows=Message_from_EA1NK shows=hola", 0, false },
++	{ "K YSF message: opened from the list", "ysfmsg:hola wait:20000", "ok 2 ok", "screen=message shows=EA1NK shows=ALL shows=YSF shows=hola",
++	  3, false },
++	{ "K YSF message: OK again answers OK", "dlmode:ysf ysfmsg:hola wait:20000 ok 2 ok", "ok",
++	  "screen=home ysf_sent=EA1NK/E0pxR/OK aprs_sent=0 toast=Sending_to_EA1NK", 1, false },
++	{ "K YSF message: on my way", "dlmode:ysf ysfmsg:hola wait:20000 ok 2 ok", "down ok",
++	  "screen=home ysf_sent=EA1NK/E0pxR/On_my_way", 2, false },
++	{ "K YSF message: no answer from another mode", "dlmode:ysf ysfmsg:hola wait:20000 dlmode:dmr ok 2 ok", "ok",
++	  "screen=message ysf_sent= aprs_sent=0 toast=Go_to_a_YSF_channel", 1, false },
++	{ "K YSF message: a new one to everyone", "dlmode:ysf ok 2", "up ok down ok", "screen=home ysf_sent=ALL//OK aprs_sent=0", 4, false },
++	{ "K YSF message: the composer has no APRS options", "dlmode:ysf ok 2", "up ok",
++	  "screen=compose shows=To_callsign shows=ALL hides=acknowledgment hides=position", 2, false },
++	{ "K YSF message: # writes to the sender, its radio ID known", "dlmode:ysf ysfmsg:hola wait:20000 ok 2", "ctx down ok",
++	  "screen=home ysf_sent=EA1NK/E0pxR/OK", 3, false },
++	{ "K YSF message: typed", "dlmode:ysf ok 2 up ok up ok", "4 4 wait:1100 4 4 4 ok", "screen=home ysf_sent=ALL//HI", 7, false },
++	{ "K YSF message: no new one from another mode", "ok 2", "", "hides=New_Yaesu_message", 0, false },
++	{ "K YSF message: sent", "dlmode:ysf ysftext:2", "ysftext:3", "toast=Message_sent", 0, false },
++	{ "K YSF message: acknowledged", "dlmode:ysf ysftext:3", "ysftext:5", "toast=Delivered_to", 0, false },
++	{ "K YSF message: refused", "dlmode:ysf ysftext:2", "ysftext:4", "toast=Couldn't_send", 0, false },
+ 	{ "K NXDN and dPMR emergency calls", "nxdn dpmrrx", "dpmrrx:2141234,2145678,38,e", "shows=Emergency", 0, false },
+ 	{ "K dPMR call to a unit", "nxdn dpmrrx", "dpmrrx:2141234,2145678,38", "shows=2141234 shows=2145678 hides=RAN", 0, false },
+ 	{ "K dPMR call to a group by wildcards", "nxdn dpmrrx", "dpmrrx:2141234,21456**,38",
+diff --git a/tests/host/ysfEngineTest.c b/tests/host/ysfEngineTest.c
+index 1678bf5..ac65add 100644
+--- a/tests/host/ysfEngineTest.c
++++ b/tests/host/ysfEngineTest.c
+@@ -475,6 +475,148 @@ static void h_tx_here(void *ctx, unsigned index, uint8_t out[20])
+ 	memcpy(out, here + 10 * (index & 1u), 10);
+ }
+ 
++static int feed_gm(ysf_gm_rx_t *rx, const uint8_t *m, uint8_t ft, uint8_t lost, ysf_text_t *t, int32_t *lat, int32_t *lon)
++{
++	int got = YSF_GM_NONE;
++
++	for (uint8_t fn = 0; fn <= ft; fn++) {
++		ysf_rx_frame_t f = { .fich = { .fi = YSF_FI_COMMUNICATION, .dt = YSF_DT_DATA_FR, .fn = fn, .ft = ft }, .dch_len = 20,
++				     .dch2_valid = true };
++
++		if (fn == lost)
++			continue;
++		if (fn > 1)
++			memcpy(f.dch, m + (2 * fn - 3) * 20, 20);
++		if (fn > 0)
++			memcpy(f.dch2, m + (2 * fn - 2) * 20, 20);
++		got = ysf_gm_rx_frame(rx, &f, "EA1NK", t, lat, lon);
++		CHECK(fn == ft || got == YSF_GM_NONE, "nothing before the last frame");
++	}
++	return got;
++}
++
++static void testGroupMonitor(void)
++{
++	// What an FT1D sent on 2026-12-19, its clock never set: the message "hola" to everyone
++	static const char head[] = "\x26Ge_$" "000010" "130101003700" "130101003700" "     " "**********" "hola";
++	uint8_t m[140];
++	ysf_gm_rx_t rx = { 0 };
++	ysf_text_t t;
++	int32_t lat = 0, lon = 0;
++
++	memset(m, 0, sizeof m);
++	memset(m + 5, ' ', 125);
++	memcpy(m, head, sizeof head - 1);
++	m[130] = 0x03;
++	m[131] = 0x81;
++	CHECK(feed_gm(&rx, m, 4, 0xFF, &t, &lat, &lon) == YSF_GM_TEXT && !strcmp(t.from, "EA1NK") && !strcmp(t.to, "ALL") &&
++	      !strcmp(t.text, "hola"), "an FT1D's message: '%s' to '%s'", t.text, t.to);
++	CHECK(feed_gm(&rx, m, 4, 3, &t, &lat, &lon) == YSF_GM_NONE, "a lost frame: no message");
++	m[60] ^= 1;
++	CHECK(feed_gm(&rx, m, 4, 0xFF, &t, &lat, &lon) == YSF_GM_NONE, "a wrong sum: no message");
++	// Its beacon without a position, as sent, and one with the made-up position of the DN test
++	static const uint8_t beacon[20] = { 0x1A, 0x47, 0x63, 0x5F, 0x24, 0x30, 0x03, 0x7A };
++	memset(m, 0, sizeof m);
++	memcpy(m, beacon, 20);
++	CHECK(feed_gm(&rx, m, 1, 0xFF, &t, &lat, &lon) == YSF_GM_NONE, "a beacon without a position");
++	m[2] = 0x64;
++	memcpy(m + 5, here + 5, 12);
++	memcpy(m + 17, "/\"6r}0", 6);
++	m[23] = 0x03;
++	for (unsigned i = 0; i < 24; i++)
++		m[24] = (uint8_t)(m[24] + m[i]);
++	CHECK(feed_gm(&rx, m, 2, 0xFF, &t, &lat, &lon) == YSF_GM_POSITION && lat == 522345000 && lon == -5000000,
++	      "a beacon with its position: %d %d", (int)lat, (int)lon);
++}
++
++static void testAck(void)
++{
++	// What an FT1D answered on 2026-12-19, 4 s after a text from the DM-32UV with radio ID EZS0S
++	uint8_t m[140] = "\x39G0_$" "000010" "EZS0S" "EA1NK     " "\x03\xBC";
++	ysf_gm_rx_t rx = { 0 };
++	ysf_text_t t;
++	int32_t lat, lon;
++
++	CHECK(feed_gm(&rx, m, 2, 0xFF, &t, &lat, &lon) == YSF_GM_ACK && !strcmp(t.ack_id, "EZS0S") && !strcmp(t.to, "EA1NK") &&
++	      !strcmp(t.from, "EA1NK") && !t.text[0], "an FT1D's acknowledgment");
++	m[12] ^= 1;
++	CHECK(feed_gm(&rx, m, 2, 0xFF, &t, &lat, &lon) == YSF_GM_NONE, "a wrong sum: no acknowledgment");
++	m[12] ^= 1;
++	// Ours is the same, byte for byte, for the same message
++	ysf_text_t heard = { .from = "EA1NK", .from_id = "EZS0S", .number = "000010" };
++	uint8_t ours[YSF_ACK_BYTES];
++	ysf_ack_build(ours, 0x39, &heard);
++	CHECK(!memcmp(ours, m, sizeof ours), "our acknowledgment is an FT1D's");
++	// A message names the radio it is for, and its number
++	uint8_t text[YSF_TEXT_BYTES];
++	ysf_text_build(text, 1, "EA1NK", "EZS0S", "261219120000", "hi");
++	CHECK(feed_gm(&rx, text, 4, 0xFF, &t, &lat, &lon) == YSF_GM_TEXT && !strcmp(t.to_id, "EZS0S") && !strcmp(t.number, "000010"),
++	      "for '%s', number '%s'", t.to_id, t.number);
++}
++
++static ysf_text_t texts[2];
++static unsigned ntexts;
++static void h_text(const ysf_text_t *t, void *ctx)
++{
++	(void)ctx;
++	if (ntexts < 2)
++		texts[ntexts++] = *t;
++}
++
++static void testTextSent(void)
++{
++	// Byte for byte what the FT1D sent with the same text (testGroupMonitor)
++	static const char head[] = "\x26Ge_$" "000010" "130101003700" "130101003700" "     " "**********" "hola";
++	static const char stamp[] = "130101003700";
++	uint8_t want[YSF_TEXT_BYTES], m[YSF_TEXT_BYTES], burst[13 * YSF_FRAME_BYTES] = { 0 };
++	ysf_engine_cfg_t cfg = base_cfg(YSF_DT_VD_MODE2, false);
++	ysf_engine_hooks_t h = hooks;
++
++	memset(want, 0, sizeof want);
++	memset(want + 5, ' ', 125);
++	memcpy(want, head, sizeof head - 1);
++	want[130] = 0x03;
++	want[131] = 0x81;
++	ysf_text_build(m, 0x26, "ALL", "E0pxR", stamp, "hola");
++	CHECK(!memcmp(m, want, sizeof m), "a message to everyone is an FT1D's");
++	ysf_text_build(m, 7, "EA1NK", "E0pxR", stamp, "OK");
++	CHECK(!memcmp(m + 35, "E0pxREA1NK     OK ", 18), "a message to one station");
++
++	// On the air: header, FN 0 to 4, terminator, as the FT1D's; a receiver reads it and who to answer
++	memcpy(cfg.rem4, "7ABCD     ", 10);
++	h.rx_text = h_text;
++	cfg.silence = NULL;
++	ntexts = 0;
++	begin(0, &cfg, &hooks);
++	begin(1, &cfg, &h);
++	CHECK(ysf_engine_tx_prepare_text(&r[0].e, m), "prepare a message");
++	prov[0].keyed = true;
++	CHECK(ysf_engine_tx_go(&r[0].e), "send a message");
++	for (unsigned i = 0; i < 80 && prov[0].on; i++) {
++		const air_tx_chunk_t *q = &prov[0].q[0];
++		if (prov[0].qn && prov[0].sent_syms + q->nsyms <= sizeof(burst) * 4)
++			memcpy(burst + prov[0].sent_syms / 4, q->syms, q->nsyms / 4);
++		steps(1);
++	}
++	CHECK(ysf_engine_tx_state(&r[0].e) == AIR_TX_DONE && !prov[0].underruns &&
++	      prov[0].sent_syms == 13 * YSF_FRAME_DIBITS, "a message is seven headers, five frames and a terminator: %u",
++	      (unsigned)prov[0].sent_syms);
++	for (unsigned i = 0; i < 13; i++) {
++		ysf_fich f;
++		uint8_t a[20], b[20];
++		CHECK(ysf_frame_decode(burst + i * YSF_FRAME_BYTES, &f, a, b, NULL) && f.cm == YSF_CM_RADIO_ID && f.ft == 4 &&
++		      f.dt == YSF_DT_DATA_FR && f.fi == (i < 7 ? YSF_FI_HEADER : i < 12 ? YSF_FI_COMMUNICATION : YSF_FI_TERMINATOR) &&
++		      f.fn == (i < 7 || i == 12 ? 0 : i - 7), "message frame %u", i);
++		if (i == 0)
++			CHECK(!memcmp(a, "*****7ABCD", 10) && !memcmp(b, "                    ", 20), "its call signs");
++	}
++	CHECK(ntexts == 1 && !strcmp(texts[0].to, "EA1NK") && !strcmp(texts[0].text, "OK") &&
++	      !strcmp(texts[0].from_id, "7ABCD"), "heard: '%s' to '%s' from ID '%s'", texts[0].text, texts[0].to, texts[0].from_id);
++	ysf_engine_tx_clear(&r[0].e);
++	ysf_engine_end(&r[0].e);
++	ysf_engine_end(&r[1].e);
++}
++
+ static void testCalledStation(void)
+ {
+ 	static const struct { const char *dest; uint8_t cm; const char *to; } t[] = {
+@@ -934,6 +1076,9 @@ int main(int argc, char **argv)
+ 	testVoiceOnlyCall(YSF_DT_VD_MODE2);
+ 	testPosition();
+ 	testCalledStation();
++	testGroupMonitor();
++	testTextSent();
++	testAck();
+ 	testSquelch();
+ 	testBadData(YSF_DT_VD_MODE1);
+ 	testBadData(YSF_DT_VD_MODE2);
