@@ -21,20 +21,20 @@ jobs:
       - name: Install the GNU Arm bare-metal compiler
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user
       - name: Build host and Cortex-A9 libraries
         run: make -j2 all build/arm/libdv.a
       - name: Verify modem and build ICAP applications
         run: |
           make -j2 test arm
-          python3 tools/check_app.py build/*.APP
+          make emulate
           mkdir -p build/package/IC-705/Apps
           cp build/*.APP sd/*.CFG build/package/IC-705/Apps/
           cp README.md LICENSE build/package/
           cp third_party/icap/LICENSE build/package/ICAP-LICENSE.txt
           cp third_party/radiofoundry/LICENSE build/package/MIT.txt
           cp third_party/radiofoundry/{AUTHORS,CONTRIBUTORS,LICENSES/ISC.txt} build/package/
-          git archive --format=zip --prefix=XE1POC-705/ -o build/package/source.zip HEAD:ports/ic705
+          python3 tools/package.py
           cd build/package && sha256sum IC-705/Apps/* source.zip > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:

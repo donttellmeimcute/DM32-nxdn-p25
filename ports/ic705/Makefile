@@ -45,3 +45,9 @@ build/DV705.elf build/DVBENCH.elf: build/%.elf: $(SDK)/icap_start.S app/main.c a
 	arm-none-eabi-size $@
 build/%.APP: build/%.elf $(SDK)/mkapp.py
 	python3 $(SDK)/mkapp.py $< $@ --name $* --models 1 --abi 3 --stack 12288
+
+.PHONY: emulate
+emulate: arm
+	python3 tools/check_app.py $(APPS)
+	arm-linux-gnueabihf-gcc -std=gnu11 -O2 -marm -mcpu=cortex-a9 -mfpu=neon-vfpv3 -static -Wall -Wextra -Werror -I$(SDK) tests/icap_arm.c -o build/icap-test
+	qemu-arm -cpu cortex-a9 build/icap-test
