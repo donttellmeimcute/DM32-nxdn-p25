@@ -12,6 +12,12 @@
 #include "air/air_syms.h"
 
 int rx_ours, link_rate_word=0x73020606, link_play_word, link_out;
+// This TX-only harness must never enter the receive machine.
+void rx_iq(const struct rx_frame *f,float *x,float *y)
+{
+    (void)f; (void)x; (void)y;
+    assert(0);
+}
 static const int modes[]={RX_YSF,RX_YSF,RX_DMR,RX_NXDN48,RX_NXDN96,RX_P25,XE_LAB_MODE};
 static const char *names[]={"DN","VW","DMR","N48","N96","P1","P2"};
 static unsigned sample(int mode,int16_t dev,uint8_t tag,FILE *fp)

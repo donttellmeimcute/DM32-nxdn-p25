@@ -9,7 +9,12 @@ sed -n '/^#define LINK_RING /,/^static uint32_t voc_ticks(void)/{ /^static uint3
 sed -n '/^static int xe_lab_selected(void)/,/^}/p' "$o/app/main.c" >>build/if/routing.inc
 sed -n '/^const char \*menu_ui_tx_missing(int mode)/,/^}/p' "$o/app/menu_ui.c" >>build/if/routing.inc
 sed -n '/^    static uint32_t lab_since;/,/^    if (ptt == 1 .*want < 0 .*!radio_tx.on) {/{ /want < 0/!p; }' "$o/drivers/radio.c" >build/if/lab.inc
-gcc -O2 -ffp-contract=off -fsingle-precision-constant -Wall -Wextra -ffunction-sections -fdata-sections \
+ccflags=(-O2)
+if [ "${SANITIZE:-0}" = 1 ]; then
+    ccflags=(-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie)
+    export UBSAN_OPTIONS=halt_on_error=1
+fi
+gcc "${ccflags[@]}" -ffp-contract=off -fsingle-precision-constant -Wall -Wextra -ffunction-sections -fdata-sections \
   -Iinclude -Ithird_party/radiofoundry/core -Ithird_party/radiofoundry/hal -Ithird_party/dm32/src \
   -DCONFIG_AIR_AES=0 -DCONFIG_P25_DES=0 -DCONFIG_P25=1 -DCONFIG_YSF=1 -DCONFIG_NXDN=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_NXDN_SCRAMBLER=0 \
   -I"$o/vocoder" -I"$o/dsp" -I"$o/drivers" -I"$o/rtos" -I"$o/modes" -Ibuild/if native/{check,xe_codec,xe_tx,route_test}.c \
