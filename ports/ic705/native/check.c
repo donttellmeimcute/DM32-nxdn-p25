@@ -7,6 +7,9 @@
 #include "armlink.h"
 #include "tx.h"
 #include "xe_tx.h"
+#include "dmr/ambe/ambeFec.h"
+#include "p25/p25.h"
+#include "air/air_syms.h"
 
 int rx_ours, link_rate_word=0x73020606, link_play_word, link_out;
 static const int modes[]={RX_YSF,RX_YSF,RX_DMR,RX_NXDN48,RX_NXDN96,RX_P25,XE_LAB_MODE};
@@ -75,8 +78,50 @@ static void test(int k,int count,int slot,int save)
         fclose(fp); fclose(bb); reset();
     }
 }
+static void refs(void)
+{
+    FILE *ambe=fopen("mic.amb","wb");
+    assert(ambe);
+    for (int full=0;full<2;full++) {
+        FILE *f=fopen(full?"full.txt":"voice.txt","w");
+        assert(f);
+        xe_encoder_init(full);
+        for (int k=0;k<=150;k++) {
+            int16_t x[160]; uint8_t word[11],bits[49];
+            for (int j=0;j<160;j++) {
+                int i=k*160+j;
+                x[j]=k==150?0:(int16_t)(6000*sin(i*.203)+3500*cos(i*.147));
+            }
+            if (!xe_encode(x,word)) continue;
+            if (!full) {
+                assert(fwrite(word,9,1,ambe)==1);
+                assert(!ambeFecDecode(word,bits,NULL));
+                for (int j=0;j<7;j++) word[j]=0;
+                for (int j=0;j<49;j++) word[j/8]|=bits[j]<<(7-j%8);
+            }
+            for (int j=0;j<(full?11:7);j++) fprintf(f,"%02X",word[j]);
+            fputc(10,f);
+        }
+        fclose(f);
+    }
+    fclose(ambe);
+    for (int j=0;j<2;j++) {
+        unsigned nac=j?0x293:0;
+        uint8_t b[40]; char path[64];
+        snprintf(path,sizeof path,"tdu-%u.bin",nac);
+        FILE *f=fopen(path,"wb");
+        assert(f);
+        p25_unit_begin(b,P25_TDU_SYMS,nac,P25_DUID_TDU,P25_SS_UNKNOWN);
+        for (int i=0;i<8*P25_TDU_SYMS;i++) fputc(air_sym_get(b,i%P25_TDU_SYMS),f);
+        fclose(f);
+    }
+}
+
 int main(void)
 {
+    extern void check_routes(void);
+    check_routes();
+    refs();
     for (int k=0;k<7;k++) {
         if (k==XE_P2_LAB) continue;
         for (int n=0;n<500;n++) assert(!sample(modes[k],8000,255,NULL));

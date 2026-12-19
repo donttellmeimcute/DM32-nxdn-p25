@@ -41,6 +41,10 @@ int xe_start(const struct xe_profile *p)
     q.bank=p->mode==XE_P2_LAB?0xc0:p->mode==XE_DMR?0x80:0x40;
     xe_encoder_init(p->mode==XE_VW || p->mode==XE_P1);
     if (p->mode==XE_P2_LAB) {
+        // A local 60 ms pre-roll lets the one-frame encoder lookahead
+        // and four-word bursts coexist on either channel.
+        q.wr=2*P2_UPLINK_SLOT_SAMPLES;
+        memset(q.tags,q.bank,q.wr);
         p2_uplink_mask(0xbee00,0x3a5,0x293,q.mask);
         q.fail=!p2_uplink_begin(&q.call,0x293,p->channel,0,p->source,p->group,q.mask);
     } else {
@@ -78,6 +82,17 @@ void xe_release(void)
     if (q.bank==0xc0) p2_uplink_release(&q.call);
     else {
         q.fail=!dv_end(&q.tx);
+        // Feed the last modulated sample through the delayed FIR.
+        if (q.bank==0x40 && !q.fail) {
+            static const int16_t zero[16]={0};
+            static const uint16_t tail[16]={65535,65535,65535,65535,
+                65535,65535,65535,65535,65535,63041,55938,45307,32768,20227,9597,2494};
+            q.fail=!put(NULL,0,zero,tail,16);
+            if (!q.fail) {
+                static const uint16_t mute[16]={0};
+                q.fail=!put(NULL,0,zero,mute,16);
+            }
+        }
         q.finished=1;
     }
 }

@@ -59,7 +59,7 @@
 +{
 +    struct settings s;
 +    settings_get(&s);
-+    return s.xe_p25 == 2;
++    return s.xe_p25 == 2 || s.xe_p25 == 3;
 +}
  #include "sublink.h"
  #include "usb.h"
@@ -105,7 +105,7 @@
      settings_get(&s);
 -    if (i == MY_CALL || i == MY_NOTE)
 +    if (i==MY_PHASE)
-+        lv_snprintf(t,size,"%s",s.xe_p25==1?"P1 RF":s.xe_p25==2?"P2 LAB - NO RF":"OFF");
++        lv_snprintf(t,size,"%s",s.xe_p25==1?"P1 RF":s.xe_p25==2?"P2 LAB A":s.xe_p25==3?"P2 LAB B":"OFF");
 +    else if (i==MY_YSF)
 +        lv_snprintf(t,size,"%s",s.xe_vw?"VW":"DN");
 +    else if (i == MY_CALL || i == MY_NOTE)
@@ -146,7 +146,7 @@
 +    if (radio_tx.on || radio_p2_lab) return;
 +    if (i==MY_YSF || i==MY_PHASE) {
 +        if (i==MY_YSF) s.xe_vw=!s.xe_vw;
-+        else s.xe_p25=(s.xe_p25+1)%3;
++        else s.xe_p25=(s.xe_p25+1)%4;
 +        settings_set(&s);
 +        return;
 +    }
@@ -188,7 +188,7 @@
 +            struct settings s;
 +            settings_get(&s);
 +            v->text = m == RADIO_YSF ? (s.xe_vw ? "YSF VW" : "YSF DN") :
-+                radio_p2_lab ? "P2 TEST" : s.xe_p25 == 2 ? "P2 LAB" :
++                radio_p2_lab ? (radio_lab_bursts ? "P2 IF" : "P2 TEST") : s.xe_p25 == 2 ? "P2 LAB A" : s.xe_p25 == 3 ? "P2 LAB B" :
 +                s.xe_p25 == 1 ? "P25 P1" : "P25 RX";
 +        }
 +        break;
@@ -217,7 +217,7 @@
 +    settings_get(&s);
 +    struct xe_profile p = {0};
 +    if (lab) {
-+        p.mode=XE_P2_LAB;
++        p.mode=XE_P2_LAB; p.channel=s.xe_p25==3;
 +        p.source=1; p.group=1; /* local fixture, never a network identity */
 +    } else if (mode==RADIO_DMR) {
 +        p.mode=XE_DMR;
@@ -240,7 +240,7 @@
  static void link_run(void)
  {
      const struct dv_mode *m = mode_of(radio.mode);
-@@ -208,33 +236,55 @@
+@@ -208,33 +236,59 @@
      }
      if (ring_mic.wr != ring_mic.rd) {
          static int16_t out[256 * LINK_TX_PER];
@@ -249,6 +249,7 @@
 +        static uint8_t tags[256];
 +        static unsigned epoch;
 +        static int broken;
++        static unsigned overruns, dma_restarts;
 +        int xe = m!=&dv_m17 && m!=&dv_dstar;
 +        if (xe && !radio_tx.on && !radio_p2_lab) {
 +            ring_mic.rd=ring_mic.wr;
@@ -258,13 +259,16 @@
 +        if (!transmitting || epoch != xe_epoch || ticks() - mic_last > TX_GAP_MS * TICKS_PER_MS) {
 +            epoch = xe_epoch;
 +            broken = 0;
++            overruns=link.lost;
++            dma_restarts=play_stats.restarts;
              transmitting = 1;
              tx_stopping = tx_sent = 0;
              radio_tx_hold = 1;          /* the transmitter on until the terminator is out */
 -            m->tx_start();
+-            play_audio_start();
 +            if (xe) xe_profile_start(radio.mode,radio_p2_lab);
 +            else m->tx_start();
-             play_audio_start();
++            if (xe) play_xe_begin(); else play_audio_start();
          }
          if (radio_tx_end && !tx_stopping) {     /* the end asked: the mode's terminator */
              tx_stopping = 1;
@@ -293,7 +297,8 @@
 -            link.tx_out += (uint32_t)(n * LINK_TX_PER);
 +            if (xe) {
 +                unsigned resets=play_stats.resets;
-+                if (xe_failed() || broken || play_xe_put(out,tags,n)!=n || resets!=play_stats.resets) {
++                if (xe_failed() || broken || overruns!=link.lost || dma_restarts!=play_stats.restarts ||
++                    play_xe_put(out,tags,n)!=n || resets!=play_stats.resets) {
 +                    broken=1;
 +                    radio_want_tx=0;
 +                    radio_tx_hold=0;
@@ -306,18 +311,49 @@
              if (tx_sent == 1) {         /* the terminator put: on the air once the rings pass it */
                  tx_sent = 2;
                  tx_off_at = ticks() + (uint32_t)(play_ahead_ms() + TX_DRAIN_MS) * TICKS_PER_MS;
+@@ -244,6 +298,8 @@
+         if (tx_sent == 2 && (int32_t)(ticks() - tx_off_at) >= 0)
+             radio_tx_hold = 0;
+     } else if (transmitting && ticks() - mic_last > TX_GAP_MS * TICKS_PER_MS) {
++        if (m!=&dv_m17 && m!=&dv_dstar && (radio_tx.on || radio_p2_lab))
++            radio_want_tx=0; /* lost microphone clock */
+         transmitting = 0;
+         radio_tx_hold = 0;
+         m->rx_start();                  /* receiving again */
 --- a/src/drivers/play_tx.c
 +++ b/src/drivers/play_tx.c
-@@ -149,7 +149,7 @@
+@@ -149,7 +149,14 @@
  /* n samples, each in a word tagged @tag (bits 15..8) followed by step - 1
   * frames of zeros: sound (tag 1, step 1), or a transmitter's frequency at
   * 48000 / step (tag 2, src/dsp/armlink.h) */
 -static int put(const int16_t *s, int n, int step, uint32_t tag)
++static int new_stream;
++void play_xe_begin(void)
++{
++    play_audio_start();
++    new_stream=1;
++}
++
 +static int put(const int16_t *s, int n, int step, uint32_t tag, const uint8_t *tags)
  {
      static uint32_t last;
      int d = dma_index();
-@@ -167,7 +167,7 @@
+@@ -158,16 +165,21 @@
+     if (!audio || d < 0)
+         return 0;
+     ahead = (wr - (uint32_t)d) & (RING - 1);
+-    if (now - last > NEW_OVER_MS * TICKS_PER_MS) {
++    if ((tags && new_stream) || now - last > NEW_OVER_MS * TICKS_PER_MS) {
++        if (tags) new_stream=0;
+         wr = ((uint32_t)d + AHEAD) & (RING - 1) & ~1u;
+         play_stats.overs++;
+     } else if (ahead < AHEAD_MIN || ahead > AHEAD_MAX) {
++        if (tags) {
++            play_stats.resets++;
++            return 0; /* never slide a live burst to a new epoch */
++        }
+         wr = ((uint32_t)d + AHEAD) & (RING - 1) & ~1u;
+         play_stats.resets++;
      }
      w0 = wr;
      for (int i = 0; i < n; i++) {
@@ -326,7 +362,7 @@
  
          ring[wr] = w;
          ring[wr + 1] = w;
-@@ -185,12 +185,18 @@
+@@ -185,12 +197,18 @@
  
  int play_audio_put(const int16_t *s, int n)
  {
@@ -349,10 +385,11 @@
  int play_ahead_ms(void)
 --- a/src/drivers/play_tx.h
 +++ b/src/drivers/play_tx.h
-@@ -14,6 +14,7 @@
+@@ -14,6 +14,8 @@
  };
  extern struct play_stats play_stats;
  
++void play_xe_begin(void);
 +int play_xe_put(const int16_t *, const uint8_t *, int);
  void play_start(void);                  /* after scope_start(): its clocks and modules */
  void play_stop(void);
@@ -374,14 +411,14 @@
  volatile int radio_want_tx = -1;        /* seconds to transmit, 0 stop; -1 nothing asked */
 +int (*radio_p2_selected)(void);
 +volatile int radio_p2_lab;
-+volatile unsigned xe_epoch;
++volatile unsigned xe_epoch, radio_lab_bursts;
  volatile int radio_tx_hold, radio_tx_end;       /* radio.h: a digital mode's terminator */
 -#define TX_TAIL_MAX_MS 800              /* its time at most (P25: up to two LDUs, 360 ms, and a TDU) */
 +#define TX_TAIL_MAX_MS 900              /* its time at most (P25: up to two LDUs, 360 ms, and a TDU) */
  volatile int radio_want_dsp_flash;      /* 1: boot the SHARC from its flash (stock's program) */
  volatile int radio_hold, radio_held;    /* radio.h: the DSP link left alone */
  struct radio_tx_state radio_tx;
-@@ -2564,6 +2567,34 @@
+@@ -2564,6 +2567,35 @@
      int ptt = ptt_poll(now), stop;
      static int by_ptt, by_key;
  
@@ -404,6 +441,7 @@
 +        radio_want_tx = -1;
 +        if (dsp_from_sd && radio.rx && !battery_empty()) {
 +            lab_since = now;
++            radio_lab_bursts = 0;
 +            ptt_src = (PPR(5) & P5_MICPTT) ? 0 : 2;
 +            bt_audio_words();
 +            radio_tx_end = radio_tx_hold = 0;
@@ -416,7 +454,7 @@
      if (ptt == 1 && want < 0 && !radio_tx.on) {
          want = PTT_MAX_S;
          by_ptt = 1;
-@@ -2593,7 +2624,13 @@
+@@ -2593,7 +2625,13 @@
          /* the battery nearly empty and no DC: the PA's supply is the
           * battery (USB only charges it), and gives no power [HW,
           * 2026-12-18: 6.4 V, 0.02 W out at 10 %] */
@@ -431,7 +469,7 @@
              radio_tx_refused = "TX: BATTERY EMPTY";
              radio_tx_refused_band = 1;
              radio_tx_refusals++;
-@@ -2624,6 +2661,7 @@
+@@ -2624,6 +2662,7 @@
              memcpy(radio_tx.sub_rx, sublink_regs() + 0x20, sizeof radio_tx.sub_rx);
              LOGI("TX on: %lu.%06lu MHz, mode %d, drive %02x, %d s", (unsigned long)(radio.hz / 1000000),
                   (unsigned long)(radio.hz % 1000000), radio.mode, tx_drive_of(radio.band, radio_tx_power), want);
@@ -439,6 +477,16 @@
              tx_on();
              radio_tx.ms_on = 0;         /* tx_protect: a new one */
              radio_tx.on = 1;
+@@ -2653,6 +2692,9 @@
+         comp_word();                    /* COMP switched or turned meanwhile */
+     if (radio_status_on)
+         status_words();                 /* what the DSP says meanwhile (radio_words) */
++    if (RADIO_MODE_DV(radio.mode) && !radio_tx_hold &&
++        now-radio_tx.t0 > 500u*TICKS_PER_MS)
++        radio_tx.until=now; /* no microphone frames from the DSP */
+     if (radio_tx_end && !radio_tx_hold)
+         radio_tx.until = now;           /* the terminator sent */
+     /* BK-IN: off once the keyer has been idle for the delay; and if our
 --- a/src/drivers/radio.h
 +++ b/src/drivers/radio.h
 @@ -240,6 +240,9 @@
@@ -447,13 +495,61 @@
   * a transmission is refused then, and counted for the screen's note */
 +extern int (*radio_p2_selected)(void);
 +extern volatile int radio_p2_lab;
-+extern volatile unsigned xe_epoch;
++extern volatile unsigned xe_epoch, radio_lab_bursts;
  extern const char *(*radio_tx_check)(int mode);
  extern volatile const char *radio_tx_refused;
  extern volatile int radio_tx_refused_band;  /* 1: radio_tx_refused is the whole reason */
+--- a/src/drivers/scope_rx.c
++++ b/src/drivers/scope_rx.c
+@@ -23,6 +23,7 @@
+ #include "regs.h"
+ #include "scope_rx.h"
+ #include "call_rx.h"
++#include "radio.h"
+ 
+ /* modules */
+ #define STBCR8      REG8(0xFCFE0434)
+@@ -344,6 +345,10 @@
+         return;
+     }
+ 
++    if ((w & 0xFFFFFF00u) == 0x1F584500u && radio_p2_lab && !par) {
++        radio_lab_bursts++;
++        return;
++    }
+     if ((w >> 24) == SCOPE_TAG_RX || (w >> 24) == SCOPE_TAG_MIC) {
+         if (scope_rx_sample)            /* a digital mode's sample (scope_rx.h) */
+             scope_rx_sample((int)(w >> 24), (int16_t)(w >> 8));
 --- a/src/dsp/armlink.c
 +++ b/src/dsp/armlink.c
-@@ -228,8 +228,14 @@
+@@ -165,6 +165,17 @@
+   return aq_in != aq_out ? aq[aq_out++ & (AQ - 1)] : 0;
+ }
+ 
++/* Keep a whole-sample group delay on the 8 kHz path, matched to the
++   envelope FIFO. A leading zero then a symmetric 95-tap FIR. */
++static void tx_filter(int k)
++{
++  if (k == 6) {
++    h_tx[0] = 0.0f;
++    design(h_tx+1, I_TAPS*k-1, CUT/(float)k, (float)k);
++  } else
++    design(h_tx, I_TAPS*k, CUT/(float)k, (float)k);
++}
++
+ static int rates_seen;
+ 
+ /* the 73 word, when it changed */
+@@ -185,7 +196,7 @@
+   if (t != k_tx) {
+     k_tx = t;
+     if (t > 1)                  /* gain k: one sample in k is not 0 */
+-      design(h_tx, I_TAPS * t, CUT / (float)t, (float)t);
++      tx_filter(t);
+     link_tx_start();
+   }
+ }
+@@ -228,13 +239,19 @@
  
  const struct rx_machine rx_link = { "link", link_rx_reset, link_rx, link_rx_power };
  
@@ -468,7 +564,13 @@
    rates();
    if (d_mic.n != D_TAPS * k_mic)
      dec_set(&d_mic, k_mic);
-@@ -250,7 +256,7 @@
+   if (k_tx > 1 && h_tx[I_TAPS * k_tx / 2] == 0.0f)
+-    design(h_tx, I_TAPS * k_tx, CUT / (float)k_tx, (float)k_tx);
++    tx_filter(k_tx);
+   zero(x_tx, I_TAPS);
+   ph_tx = 0;
+   y_tx = 0.0f;
+@@ -250,7 +267,7 @@
    play(link_play_word);
    if (dec_put(&d_mic, mic * 32768.0f, &v))
      link_out = sample_word(LINK_TAG_MIC, v);
@@ -477,7 +579,7 @@
  }
  
  /* The interpolator: the ARM's samples come one every k_tx frames; frame
-@@ -263,6 +269,25 @@
+@@ -263,6 +280,25 @@
    const float *h;
    float y;
  
@@ -519,6 +621,15 @@
  
 --- a/src/dsp/main.c
 +++ b/src/dsp/main.c
+@@ -252,7 +252,7 @@
+    L = 1, the transmitter runs while receiving, its IQ the receiver's
+    input instead of the FPGA's (nothing goes to the FPGA): the mode's own
+    receiver decodes what the transmitter makes. */
+-static int loopback;
++static int loopback, lab_mark;
+ static int mic_at;              /* the frame now in buf_m and buf_u */
+ 
+ /* The transmit audio's source, the word 7B 00 00 ss: 0 the microphone
 @@ -346,7 +346,7 @@
    else if (top == 0x74)
      tx_force(w);                /* ours, a test (tx.h) */
@@ -528,13 +639,23 @@
    else if (top == 0x76)
      bt_gain = (float)(w & 0xFFFF) * (1.0f / 256.0f);
    else if (top == 0x77)
-@@ -568,12 +568,12 @@
+@@ -568,12 +568,22 @@
      if (loopback && !transmitting) {
        float li, lq;
  
 -      tx_frame(1, setup.mode,  /* the transmit audio's source, as on air */
 +      tx_frame(1, loopback == 2 ? XE_LAB_MODE : setup.mode,  /* the transmit audio's source, as on air */
                 (float)src_word() * (src_gain() / 2147483648.0f), &li, &lq);
++      /* One feedback word on the rising edge of each actual IF
++         burst, never in place of a microphone word. */
++      if (loopback == 2) {
++        if (li*li + lq*lq < 0.001f)
++          lab_mark = 0;
++        else if (!lab_mark && !link_out) {
++          lab_mark = 1;
++          link_out = 0x1F584500;
++        }
++      }
        f.i = to_word(clamp(li));
        f.q = to_word(clamp(lq));
      }
@@ -543,7 +664,7 @@
      d = setup.mode == RX_WFM && !transmitting ? wfm_side() : 0.0f;   /* stereo's L-R */
      l = a;
      a = play_out(a, setup.mode);
-@@ -620,7 +620,7 @@
+@@ -620,7 +630,7 @@
      {
        float xi, xq;
  

@@ -20,6 +20,8 @@ if ! git -C "$op" apply --reverse --check "$root/native/open705.patch" 2>/dev/nu
 fi
 cp native/xe_{codec.c,tx.h} "$op/src/app/"
 bash native/check.sh "$op"
+make -s build/p2-relay
+python3 native/verify_if.py
 # The ICAP library is hard-float. Open705 uses AAPCS base (softfp).
 # Recompile separately and keep the Open705 and RadioFoundry names apart.
 defs="-Dimbe_dec_init=rf_imbe_dec_init -Dimbe_dec_frame=rf_imbe_dec_frame -Dimbe_enc_init=rf_imbe_enc_init -Dimbe_enc_frame=rf_imbe_enc_frame -Dnxdn_rx_init=rf_nxdn_rx_init -Dp25_rx_init=rf_p25_rx_init -Dysf_rx_init=rf_ysf_rx_init"
@@ -59,6 +61,7 @@ cd "$root"
 python3 tools/package.py
 cp build/package/source.zip "$dest/XE1POC-src.zip"
 cp LICENSE "$dest/licenses/GPL.txt"
+cp third_party/dm32/LICENSE "$dest/licenses/DM32.txt"
 cp third_party/radiofoundry/{LICENSE,AUTHORS,CONTRIBUTORS,LICENSES/ISC.txt} "$dest/licenses/"
 cd "$dest"
 sha256sum IC-705/* *.zip *.gz xe_pair.h > SHA256SUMS
