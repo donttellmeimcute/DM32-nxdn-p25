@@ -618,7 +618,7 @@ index 68ad797..1b268a2 100644
  	char talk[YSF_CALLSIGN_LEN + 1];	// what PTT calls (the settings' destination)
  	uint32_t saved_room;	// channel memory, independent of the node's reported room
 diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
-index bd9516b..7bea00c 100644
+index bd9516b..dde03b4 100644
 --- a/core/ui/ui_screens.c
 +++ b/core/ui/ui_screens.c
 @@ -11,6 +11,7 @@
@@ -907,14 +907,16 @@ index bd9516b..7bea00c 100644
          if (y + sm->h <= L->hint_y) {
  #if CONFIG_DSTAR
              if (rx && v->ch.mode == RADIO_MODE_DSTAR && v->dstar.message[0]) call_line(sm, y, v->dstar.message, ui_col.rx);
-@@ -4592,11 +4741,12 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
+@@ -4592,11 +4741,14 @@ static bool classic_air_portrait(const radio_view_t *v, const ui_state_t *s)
  #if CONFIG_DMR
                  if (v->ch.mode == RADIO_MODE_DMR) { sb_str(&b, "ID "); sb_u32(&b, v->dmr.last.src, 1); sb_chr(&b, ' '); }
  #endif
 -                sb_age(&b, age); call_line(sm, y, buf, ui_col.dim);
 +                sb_age(&b, age); y = call_line(sm, y, buf, ui_col.dim);
++#if CONFIG_M17
 +                if (v->ch.mode == RADIO_MODE_M17 && strncmp(last, v->m17.src, M17_CALLSIGN_LEN + 1) == 0)
 +                    classic_extra_y = (int16_t)y;
++#endif
              }
          }
      }
@@ -922,7 +924,7 @@ index bd9516b..7bea00c 100644
      ui_draw_bottom(s, tx && !data ? TR(CALL_HINT_RELEASE_PTT, "Release PTT to stop") : home_hint(v, s));
      return true;
  }
-@@ -4614,7 +4764,12 @@ static void draw_home(const radio_view_t *v, const ui_state_t *s)
+@@ -4614,7 +4766,12 @@ static void draw_home(const radio_view_t *v, const ui_state_t *s)
  	}
  #endif
  #if CONFIG_UI_KAWAII && (CONFIG_P25 || CONFIG_NXDN || CONFIG_YSF || CONFIG_M17 || CONFIG_DSTAR)
