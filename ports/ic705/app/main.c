@@ -50,6 +50,9 @@ static bool eq(const char *s,const char *t)
     while (*s && *s==*t) { s++; t++; }
     return *s==*t;
 }
+#ifdef RADIO_TX
+static uint32_t tx_hz,counts_per_khz;
+#endif
 static bool setting(dv_config *c,char *line)
 {
     char *v=line;
@@ -79,9 +82,13 @@ static bool setting(dv_config *c,char *line)
         else if (*v>='a' && *v<='f') digit=*v-'a'+10;
         else if (*v>='A' && *v<='F') digit=*v-'A'+10;
         else return false;
-        if (digit>=base || val>(0xffffffu-digit)/base) return false;
+        if (digit>=base || val>(UINT32_MAX-digit)/base) return false;
         val=val*base+digit;
     }
+#ifdef RADIO_TX
+    if (eq(line,"tx_hz")) { tx_hz=val; return true; }
+    if (eq(line,"counts_per_khz") && val<=32767) { counts_per_khz=val; return true; }
+#endif
 #define SET(field,max) if (eq(line,#field) && val<=max) { c->field=val; return true; }
     SET(nac,4095) SET(wacn,1048575) SET(sysid,4095) SET(group,16777215)
     SET(src,16777214) SET(slot,1) SET(cc,15) SET(ran,63) SET(dgid,127) SET(narrow,1)
@@ -111,7 +118,22 @@ static bool config(dv_config *c,const char *name)
     }
     return c->mode<DV_COUNT;
 }
-#ifdef FILE_TX
+#if defined(FILE_TX) || defined(RADIO_TX)
+static int read_block(int fd,uint8_t *dst,unsigned need)
+{
+    unsigned n=0;
+    while (n<need) {
+        int k=icap_read(fd,dst+n,need-n);
+        if (k<0 || (unsigned)k>need-n) return -1;
+        if (!k) break;
+        n+=k;
+    }
+    return (int)n;
+}
+#endif
+#ifdef RADIO_TX
+#include "ptt.inc"
+#elif defined(FILE_TX)
 #include "render.inc"
 #else
 static dv_rx monitor;

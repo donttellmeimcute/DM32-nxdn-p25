@@ -39,13 +39,13 @@ test: vectors build/loop build/app-test
 	./build/loop
 	./build/app-test
 
-APPS := build/DV705.APP build/DVBENCH.APP build/DVFILE.APP
+APPS := build/DV705.APP build/DVBENCH.APP build/DVFILE.APP build/DVTX.APP
 arm: $(APPS)
-build/DV705.elf build/DVBENCH.elf build/DVFILE.elf: build/%.elf: $(SDK)/icap_start.S app/main.c app/render.inc app/p2_file.inc app/memory.c build/arm/libdv.a $(SDK)/app.ld
-	$(ARMCC) $(CPPFLAGS) $(FLAGS) $(ARMFLAGS) $(if $(findstring BENCH,$@),-DRAM_BENCH,) $(if $(findstring DVFILE,$@),-DFILE_TX,) -nostdlib -T $(SDK)/app.ld -Wl,--gc-sections,--emit-relocs,--no-dynamic-linker,-Map=$@.map $(filter-out %.ld %.inc,$^) -lgcc -o $@
+build/DV705.elf build/DVBENCH.elf build/DVFILE.elf build/DVTX.elf: build/%.elf: $(SDK)/icap_start.S app/main.c app/render.inc app/p2_file.inc app/ptt.inc app/memory.c build/arm/libdv.a $(SDK)/app.ld
+	$(ARMCC) $(CPPFLAGS) $(FLAGS) $(ARMFLAGS) $(if $(findstring BENCH,$@),-DRAM_BENCH,) $(if $(findstring DVFILE,$@),-DFILE_TX,) $(if $(findstring DVTX,$@),-DRADIO_TX,) -nostdlib -T $(SDK)/app.ld -Wl,--gc-sections,--emit-relocs,--no-dynamic-linker,-Map=$@.map $(filter-out %.ld %.inc,$^) -lgcc -o $@
 	arm-none-eabi-size $@
 build/%.APP: build/%.elf $(SDK)/mkapp.py
-	python3 $(SDK)/mkapp.py $< $@ --name $* --models 1 --abi 3 --stack 12288
+	python3 $(SDK)/mkapp.py $< $@ --name $* --models 1 --abi 3 --stack 12288 $(if $(findstring DVTX,$@),--mode DVTX:keep,)
 
 .PHONY: emulate
 emulate: arm vectors
@@ -53,11 +53,12 @@ emulate: arm vectors
 	arm-linux-gnueabihf-gcc -std=gnu11 -O2 -marm -mcpu=cortex-a9 -mfpu=neon-vfpv3 -static -Wall -Wextra -Werror -I$(SDK) tests/icap_arm.c -o build/icap-test
 	qemu-arm -cpu cortex-a9 build/icap-test
 
-build/app-test: app/main.c app/render.inc app/p2_file.inc tests/icap_arm.c tests/p2_selftest_wave.inc build/libdv.a
+build/app-test: app/main.c app/render.inc app/p2_file.inc app/ptt.inc tests/icap_arm.c tests/ptt_mock.inc tests/p2_selftest_wave.inc build/libdv.a
 	@$(CC) $(CPPFLAGS) $(FLAGS) $(CFLAGS) -Dapp_main=bench_main -DRAM_BENCH -c app/main.c -o build/bench.o
 	@$(CC) $(CPPFLAGS) $(FLAGS) $(CFLAGS) -Dapp_main=monitor_main -c app/main.c -o build/monitor.o
 	@$(CC) $(CPPFLAGS) $(FLAGS) $(CFLAGS) -Dapp_main=file_main -DFILE_TX -c app/main.c -o build/file.o
-	@$(CC) $(CPPFLAGS) $(FLAGS) $(CFLAGS) -DNATIVE_TEST tests/icap_arm.c build/bench.o build/monitor.o build/file.o build/libdv.a $(LDFLAGS) -o $@
+	@$(CC) $(CPPFLAGS) $(FLAGS) $(CFLAGS) -Dapp_main=ptt_main -DRADIO_TX -c app/main.c -o build/ptt.o
+	@$(CC) $(CPPFLAGS) $(FLAGS) $(CFLAGS) -DNATIVE_TEST tests/icap_arm.c build/ptt.o build/bench.o build/monitor.o build/file.o build/libdv.a $(LDFLAGS) -o $@
 
 build/vectors: tests/vectors.c tests/p2_selftest_wave.inc build/libdv.a
 	$(CC) $(CPPFLAGS) $(FLAGS) $(CFLAGS) $< build/libdv.a $(LDFLAGS) -o $@

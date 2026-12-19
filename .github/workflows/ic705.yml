@@ -27,13 +27,13 @@ jobs:
       - name: Verify modem and build ICAP applications
         run: |
           make -j2 test arm build/p2-relay
-          sha256sum build/*.bb > build/native.sha256
-          rm build/*.bb
+          sha256sum build/*.bb build/gated-*.s16 > build/native.sha256
+          rm build/*.bb build/gated-*.s16
           make emulate
           sha256sum -c build/native.sha256
           /usr/bin/python3 tools/interop.py
           mkdir -p build/package/IC-705/Apps build/package/bench
-          cp build/{*.bb,input.amb,words.txt,p2down.s16,p2down.txt} build/package/bench/
+          cp build/{*.bb,gated-*.s16,input.amb,words.txt,p2down.s16,p2down.txt} build/package/bench/
           cp build/*.APP sd/*.CFG build/package/IC-705/Apps/
           cp README.md LICENSE build/package/
           cp third_party/icap/LICENSE build/package/ICAP-LICENSE.txt

@@ -9,6 +9,7 @@
 #ifdef NATIVE_TEST
 int bench_main(const struct icap_svc *);
 int file_main(const struct icap_svc *);
+int ptt_main(const struct icap_svc *);
 int monitor_main(const struct icap_svc *);
 #else
 #include <sys/mman.h>
@@ -97,16 +98,21 @@ static struct icap_svc svc={
     .tick_ms=millis,.f_open=open_cfg,.f_read=read_cfg,.f_close=close_cfg,.f_write=write_out,
     .radio_state=state,.audio_rate=rate,.audio_read=audio
 };
-// No TX or network callbacks. The CI stage checks the CRC before this step.
+// The additional TX callbacks used below only capture audio into RAM.
 static void run(const char *path,const char *settings)
 {
 #ifdef NATIVE_TEST
-    icap_entry_t entry=strstr(path,"BENCH")?bench_main:strstr(path,"FILE")?file_main:monitor_main;
+    icap_entry_t entry=strstr(path,"DVTX")?ptt_main:strstr(path,"BENCH")?bench_main:strstr(path,"FILE")?file_main:monitor_main;
 #else
     struct icap_header h;
     FILE *file=fopen(path,"rb");
     assert(file && fread(&h,sizeof h,1,file)==1);
-    assert(h.magic==ICAP_MAGIC && h.hdr_size==sizeof h && h.abi_version==3);
+    assert(h.magic==ICAP_MAGIC && h.abi_version==3 && !h.flags);
+    if (strstr(path,"DVTX")) {
+        struct icap_header_ext ext;
+        assert(h.hdr_size==96 && fread(&ext,sizeof ext,1,file)==1);
+        assert(!strcmp(ext.mode[0].name,"DVTX") && ext.mode[0].radio_mode==ICAP_RMODE_KEEP);
+    } else assert(h.hdr_size==sizeof h);
     size_t len=h.load_size+h.bss_size;
     uint8_t *image=mmap(NULL,len,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
     assert(image!=MAP_FAILED && fread(image,1,h.load_size,file)==h.load_size);
@@ -126,13 +132,14 @@ static void run(const char *path,const char *settings)
     cfg=settings;
     waits=polls=ticks=pos=closes=0;
     assert(entry(&svc)==0);
-    assert(closes==(!settings?0u:strstr(path,"DVFILE")?(occupied?2u:3u):1u));
+    if (!strstr(path,"DVTX")) assert(closes==(!settings?0u:strstr(path,"DVFILE")?(occupied?2u:3u):1u));
     for (int i=0;i<8;i++) printf("%s / ",panel[i]);
     puts("STOP ok");
 #ifndef NATIVE_TEST
     assert(munmap(image,len)==0);
 #endif
 }
+#include "ptt_mock.inc"
 static void file_trials(void)
 {
     static const char *const modes[]={"DMR","N48","N96","P2","P2"};
@@ -189,6 +196,7 @@ int main(void)
         replay=false;
     }
     file_trials();
+    ptt_trials();
 #ifdef NATIVE_TEST
     puts("ICAP service test passed");
 #else

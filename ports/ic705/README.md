@@ -1,6 +1,6 @@
 # IC-705 · XE1POC DV Lab
 
-Port experimental de la capa de banda base del proyecto de lyra XE1POC para el IC‑705. Incluye tres aplicaciones para ICAP ABI 3 y el código C para ARM Cortex‑A9. **No es una actualización DAT. Ninguna aplicación activa el PTT, transmite RF ni reproduce voz en la bocina.**
+Port experimental de la capa de banda base del proyecto de lyra XE1POC para el IC‑705. Incluye cuatro aplicaciones para ICAP ABI 3 y el código C para ARM Cortex‑A9. **DVTX es un prototipo de solicitud de PTT por archivo. El paquete se entrega en diagnóstico y no se ha verificado RF.** DV705, DVBENCH y DVFILE siguen sin activar el PTT. Las aplicaciones no reproducen voz por la bocina. El paquete requiere el cargador ICAP y no reemplaza un DAT de Icom.
 
 ## Qué probar primero
 
@@ -9,6 +9,23 @@ Port experimental de la capa de banda base del proyecto de lyra XE1POC para el I
 3. Abre **MENU → SET → Apps → DVBENCH**. La prueba se ejecuta en memoria. Espera `RAM PASS / RF OFF`, con 40 bloques en DN y VW, 54 en DMR contando el silencio, 36 en N48, N96 y P1, y 18 ráfagas de subida simuladas en P2. STOP sale de la aplicación.
 
 El objetivo de referencia es SQ6EMM 20261204v17. La imagen regional, el entorno ICAP y el firmware de Icom quedan fuera del paquete. No copies estos archivos en lugar de los BIN de BI1BIF. El firmware de fábrica no ofrece este cargador. La prueba de ARM usa servicios simulados. No comprueba la memoria disponible en el equipo, el ancho de banda de su audio FM ni la calidad de la señal recibida.
+
+## DVTX · solicitud experimental de PTT en FM-D
+
+**Límite de la versión actual.** El [cargador de SQ6EMM](https://sq6emm.github.io/icom-custom-firmware/) documenta USB-D y DATA MOD en WLAN para las balizas del IC‑705. La función APRS en FM tiene su propia integración. No conocemos una versión pública que conceda a DVTX una salida de FM-D plana y calibrada. Es previsible que el cargador actual rechace la solicitud. En USB-D las muestras de desviación no generan la modulación prevista.
+
+DVTX.APP registra el modo DVTX con la opción KEEP. Lee el VFO, el permiso del cargador en `@TX` y el modo en `@RADIO`. Puedes consultar el diagnóstico desde Apps con DVTX.CFG de fábrica. Si aparece `ICAP TX gate 7`, el cargador rechaza la configuración del radio. `Need FM-D on MAIN` exige FM con DATA. `TDMA needs timed PA control` indica que se requiere temporización y control de envolvente. Ninguno de estos mensajes confirma una transmisión.
+
+El siguiente procedimiento es para desarrollo en un equipo de banco con **carga ficticia**, instrumentación y un cargador que acepte FM-D para aplicaciones, manteniendo los bloqueos del radio. Antes de considerar una antena, comprueba la desviación y el espectro de salida. La aplicación conserva la frecuencia, potencia y límites establecidos en el radio.
+
+1. Prepara un mensaje propio en `DVSEND.PCM` para VW o P1, o `DVSEND.AMB` para DN, N48 o N96. Los formatos son los de DVFILE. Se genera el mensaje entero en memoria antes de solicitar PTT. El límite de dos segundos incluye preámbulo y cierre. No toma audio en vivo, no reproduce DVOUT.BB y no usa la asignación simulada de DVFILE.
+2. En DVTX.CFG configura el modo, tus identificadores o indicativo y la frecuencia de prueba en `tx_hz`. En `counts_per_khz` se necesita el valor **medido** de unidades PCM por kHz de desviación del transmisor. Ambos campos empiezan en cero. El valor del simulador no sirve como calibración de hardware.
+3. Si el equipo informa FM-D, canal libre, reloj sincronizado y permiso del cargador, selecciona DVTX en MODE. Debe comenzar desarmado. Tras preparar el mensaje, la aplicación espera hasta 30 segundos a que el operador habilite la baliza con una pulsación larga en la ficha DVTX. El botón de micrófono cancela la transmisión de la aplicación según el [SDK de ICAP](https://github.com/sq6emm/icap-sdk). No se modifica la función del PTT físico.
+4. Al aceptar la solicitud, el cargador establece el momento de inicio. La aplicación envía audio una sola vez y llama a `icap_tx_end` también ante errores o cancelación. `Audio queued / check RF` indica que el cargador aceptó las muestras. Desarma la ficha y sal de la aplicación. La medición en el conector de antena queda pendiente.
+
+DMR y P25 Fase 2 siguen limitados a DVFILE y DVBENCH. ICAP ABI 3 carece de un servicio para programar las rampas de potencia y los intervalos sin portadora de cada ráfaga. En P25 también se requiere una asignación válida y el reloj de la estación. Dejar el PTT fijo y escribir ceros mantendría portadora en los intervalos de silencio.
+
+Para reproducir la prueba sin radio, ejecuta `make test` y luego `python3 tools/check_ptt.py --dsd /ruta/a/dsd-neo`. Con `--bench /ruta/a/bench` se usan las muestras que recibió el servicio de audio simulado al ejecutar el binario ARM. Los casos de permiso en FM-D son simulaciones. Verifican el código de la aplicación, incluidas negativas y cancelaciones. No demuestran que un cargador publicado lo permita.
 
 ## DV705 · monitor de recepción
 

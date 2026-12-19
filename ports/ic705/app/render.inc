@@ -22,17 +22,6 @@ static bool file_samples(void *unused,uint32_t pos,const int16_t *x,const uint16
     }
     return true;
 }
-static int read_block(int fd,uint8_t *dst,unsigned need)
-{
-    unsigned n=0;
-    while (n<need) {
-        int k=icap_read(fd,dst+n,need-n);
-        if (k<0 || (unsigned)k>need-n) return -1;
-        if (!k) break;
-        n+=k;
-    }
-    return (int)n;
-}
 #include "p2_file.inc"
 int app_main(const struct icap_svc *svc)
 {
