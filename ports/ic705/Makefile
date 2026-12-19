@@ -32,3 +32,16 @@ build/arm/%.o: %.c
 build/arm/libdv.a: $(ARMOBJECTS)
 	arm-none-eabi-ar rcs $@ $^
 -include $(ARMOBJECTS:.o=.d)
+
+build/loop: tests/loop.c tests/p2_selftest_wave.inc build/libdv.a
+	$(CC) $(CPPFLAGS) $(FLAGS) $(CFLAGS) $< build/libdv.a $(LDFLAGS) -o $@
+test: build/loop
+	./build/loop
+
+APPS := build/DV705.APP build/DVBENCH.APP
+arm: $(APPS)
+build/DV705.elf build/DVBENCH.elf: build/%.elf: $(SDK)/icap_start.S app/main.c app/memory.c build/arm/libdv.a $(SDK)/app.ld
+	$(ARMCC) $(CPPFLAGS) $(FLAGS) $(ARMFLAGS) $(if $(findstring BENCH,$@),-DRAM_BENCH,) -nostdlib -T $(SDK)/app.ld -Wl,--gc-sections,--emit-relocs,--no-dynamic-linker,-Map=$@.map $(filter-out %.ld,$^) -lgcc -o $@
+	arm-none-eabi-size $@
+build/%.APP: build/%.elf $(SDK)/mkapp.py
+	python3 $(SDK)/mkapp.py $< $@ --name $* --models 1 --abi 3 --stack 12288
