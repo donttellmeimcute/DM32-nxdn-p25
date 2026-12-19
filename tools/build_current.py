@@ -684,6 +684,8 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-reply-diagnostics.patch', cwd=tree)
 	# WIRES-X: byte 4 of a reply is the sender's model code; a Yaesu node's '5' means linked (a repeater's node, on air)
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-model-code.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'nxdn-scrambler-refresh.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'rename-contact.patch', cwd=tree)
 	if not args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'dm32-ysf-budget.patch', cwd=tree)
 	if args.extended_fm or args.extended_tx:
@@ -692,6 +694,7 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-tx.patch', cwd=tree)
 	if args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'pocsag-ric.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Pack the final generated UI assets, without dropping languages or visual styles.
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)
