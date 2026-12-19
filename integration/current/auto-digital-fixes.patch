@@ -1,0 +1,501 @@
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index d5ffba61..1c03763f 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -10919,8 +10919,11 @@ static void monitor_command(radio_sm_t *sm, int32_t cmd, uint32_t now_ms)
+ 	}
+ #endif
+ 	if (cmd == RADIO_MONITOR_STOP) {
+-		sm->auto_suspended = sm->view.monitor_scan.auto_digital;
++		bool was_auto = sm->view.monitor_scan.auto_digital;
+ 		(void)monitor_stop(sm, now_ms);
++		// Stopped on this frequency only: tuning away (VFO entry, a step) brings AUTO back
++		sm->auto_suspended = was_auto;
++		sm->auto_suspended_hz = sm->view.ch.rx_hz;
+ 		return;
+ 	}
+ 	struct mc_session *s = &sm->monitor_session;
+@@ -11766,7 +11769,8 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 		monitor_command(sm, req->arg, now_ms);
+ 		return;
+ 	}
+-	if (sm->monitor_session.owns_rx) {
++	// AUTO keeps the receiver through an alert or a volume change
++	if (sm->monitor_session.owns_rx && !(sm->view.monitor_scan.auto_digital && radio_auto_alert(req->type))) {
+ 		if (req->type == RREQ_MONITOR) {
+ 			monitor_listen_key(sm, req->arg == 1, now_ms);
+ 			return;
+@@ -13415,6 +13419,8 @@ void radio_sm_tick(radio_sm_t *sm, uint32_t now_ms)
+ 		monitor_tick(sm, now_ms);
+ 		return;
+ 	}
++	if (sm->auto_suspended && sm->view.ch.rx_hz != sm->auto_suspended_hz)
++		sm->auto_suspended = false;
+ 	if (sm->view.ch.mode == RADIO_MODE_AUTO && !sm->auto_suspended && !sm->view.scan &&
+ 	    !sm->standby && !sm->hotspot && !sm->ptt && monitor_auto_start(sm, now_ms, false))
+ 		return;
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index cf190d99..7d288ab7 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -249,12 +249,24 @@ static inline bool radio_auto_navigation(radio_req_type_t type)
+ 	}
+ }
+ 
++// What AUTO takes without giving up the receiver: alerts and the volume, which change nothing on air or on the
++// channel (an AUTO channel can stay selected for hours, unlike the scan tool)
++static inline bool radio_auto_alert(radio_req_type_t type)
++{
++	switch (type) {
++	case RREQ_BEEP: case RREQ_VIBRATE: case RREQ_VOLUME: case RREQ_VOLUME_OVERRIDE: case RREQ_VOLUME_HOLD:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ // What the request gate (radio_task.c send) lets through while a monitor session blocks transmitting: the session's
+ // own commands, settings, power, the Monitor key (it opens the speaker on a held signal, monitor_listen_key) and,
+-// for AUTO, navigation. A TX producer waits for Stop instead of keying the restored channel
++// for AUTO, navigation, alerts and the volume. A TX producer waits for Stop instead of keying the restored channel
+ static inline bool radio_monitor_gate_passes(radio_req_type_t type, bool auto_navigation)
+ {
+-	return (auto_navigation && radio_auto_navigation(type)) || type == RREQ_MONITOR_SCAN || type == RREQ_MONITOR ||
++	return (auto_navigation && (radio_auto_navigation(type) || radio_auto_alert(type))) || type == RREQ_MONITOR_SCAN || type == RREQ_MONITOR ||
+ 	       type == RREQ_SETTINGS || type == RREQ_POWER_OFF || type == RREQ_STANDBY;
+ }
+ #endif
+@@ -347,6 +359,7 @@ typedef struct {
+ 	uint32_t monitor_probe_ms, monitor_clock;
+ 	uint32_t monitor_hold_clear_ms;
+ 	bool auto_suspended, auto_voice_header, monitor_scan_visit;
++	uint32_t auto_suspended_hz;	// where Stop suspended AUTO: another frequency resumes it
+ 	uint32_t auto_evidence_ms, auto_control_count;
+ 	uint16_t monitor_saved_number;
+ 	uint8_t monitor_probe, monitor_fm_polls;
+diff --git a/core/ui/auto_site.inc b/core/ui/auto_site.inc
+index 85232b95..ad1fb046 100644
+--- a/core/ui/auto_site.inc
++++ b/core/ui/auto_site.inc
+@@ -68,8 +68,7 @@ static bool auto_site_key(const input_event_t *event)
+ 		return true;
+ 	}
+ 	auto_editing = false;
+-	ui_toast("RX mapping saved");
+-	AUTO_MAP_RESELECT();
++	ui_toast("RX mapping saved");	// the write and the retune follow (ui_svc_auto_map_store)
+ 	return true;
+ }
+ 
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index c17d87ed..d538e450 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -7092,6 +7092,11 @@ msgctxt "APRS_ERR_COMMENT_NOT_SAVED"
+ msgid "Comment not saved: no APRS set in the codeplug"
+ msgstr "Comentario no guardado: sin APRS en el codeplug"
+ 
++#: core/ui/ui_svc_storage.c
++msgctxt "STORE_ERR_AUTO_MAP"
++msgid "Couldn't save the RX mapping: map full"
++msgstr "No se pudo guardar el canal RX: mapa lleno"
++
+ #: core/ui/ui_svc_storage.c
+ msgctxt "STORE_ERR_CODEPLUG_WRITE"
+ msgid "Couldn't write the codeplug: not saved"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 5b6eb38a..6836dbae 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -7092,6 +7092,11 @@ msgctxt "APRS_ERR_COMMENT_NOT_SAVED"
+ msgid "Comment not saved: no APRS set in the codeplug"
+ msgstr "Commentaire non enregistré : pas d'APRS dans le codeplug"
+ 
++#: core/ui/ui_svc_storage.c
++msgctxt "STORE_ERR_AUTO_MAP"
++msgid "Couldn't save the RX mapping: map full"
++msgstr "Impossible d'enregistrer le canal RX : table pleine"
++
+ #: core/ui/ui_svc_storage.c
+ msgctxt "STORE_ERR_CODEPLUG_WRITE"
+ msgid "Couldn't write the codeplug: not saved"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index bb3a39bf..b7b58835 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -7092,6 +7092,11 @@ msgctxt "APRS_ERR_COMMENT_NOT_SAVED"
+ msgid "Comment not saved: no APRS set in the codeplug"
+ msgstr "Commento non salvato: nessun APRS nel codeplug"
+ 
++#: core/ui/ui_svc_storage.c
++msgctxt "STORE_ERR_AUTO_MAP"
++msgid "Couldn't save the RX mapping: map full"
++msgstr "Impossibile salvare il canale RX: mappa piena"
++
+ #: core/ui/ui_svc_storage.c
+ msgctxt "STORE_ERR_CODEPLUG_WRITE"
+ msgid "Couldn't write the codeplug: not saved"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 9d9f3f76..42b4851b 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -7094,6 +7094,11 @@ msgctxt "APRS_ERR_COMMENT_NOT_SAVED"
+ msgid "Comment not saved: no APRS set in the codeplug"
+ msgstr ""
+ 
++#: core/ui/ui_svc_storage.c
++msgctxt "STORE_ERR_AUTO_MAP"
++msgid "Couldn't save the RX mapping: map full"
++msgstr "无法保存接收频率：已满"
++
+ #: core/ui/ui_svc_storage.c
+ msgctxt "STORE_ERR_CODEPLUG_WRITE"
+ msgid "Couldn't write the codeplug: not saved"
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 704ba216..63c386a6 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -3510,6 +3510,10 @@ static void ced_cm_set(channel_t *c, uint8_t m)
+ 		}
+ 	}
+ #endif
++	// AUTO is receive only; stepping past it gives the channel back what it had when opened (an AUTO memory stays
++	// receive only, the RX only row changes that)
++	if (c->kind == CODEPLUG_KIND_AUTO && m != CM_AUTO)
++		c->rx_only = ced_orig.rx_only;
+ 	c->kind = CODEPLUG_KIND_NONE;
+ 	c->system = CODEPLUG_SYSTEM_NONE;
+ 	switch (m) {
+@@ -8715,7 +8719,6 @@ static void monitor_save(void)
+ }
+ 
+ #if CONFIG_MONITOR_SCAN
+-#define AUTO_MAP_RESELECT() radio_req_monitor_scan(RADIO_MONITOR_SKIP)
+ #include "ui/auto_site.inc"
+ static void auto_site_open(const radio_monitor_view_t *m)
+ {
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 0240cca9..7dce40ee 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -653,10 +653,11 @@ static const char *mode_word(const radio_view_t *v)
+ {
+ 	if (v->am_unavailable)
+ 		return "AM";
+-	if (v->ch.kind != CODEPLUG_KIND_NONE) {
++	// A saved AUTO memory shows what it locked to, as the VFO does (the kind's name, AUTO, otherwise)
++	if (v->ch.kind != CODEPLUG_KIND_NONE && v->ch.kind != CODEPLUG_KIND_AUTO) {
+ 		return codeplug_kind_name(v->ch.kind);
+ 	}
+-	#if CONFIG_MONITOR_SCAN
++#if CONFIG_MONITOR_SCAN
+ 	if (v->monitor_scan.auto_digital && v->monitor_scan.state == MC_HELD) {
+ 		const radio_monitor_view_t *m = &v->monitor_scan;
+ 		switch (m->mode) {
+@@ -672,6 +673,9 @@ static const char *mode_word(const radio_view_t *v)
+ 		}
+ 	}
+ #endif
++	if (v->ch.kind != CODEPLUG_KIND_NONE) {
++		return codeplug_kind_name(v->ch.kind);
++	}
+ 	return v->ch.mode == RADIO_MODE_FM && v->am ? "AM" : ui_mode_name(v->ch.mode);
+ }
+ 
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 8a4d4e83..ffb91ab0 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -991,6 +991,13 @@ static union {
+ 		char name[CODEPLUG_NAME_LEN + 1];	// a name field's new text, UI_NAME_* in channel
+ #if CONFIG_DMR
+ 		contact_t target;	// save_target_job's search: the stored contact found
++#endif
++#if CONFIG_MONITOR_SCAN
++		struct {
++			uint32_t control, hz;
++			uint16_t channel;
++			uint8_t protocol;
++		} map;			// auto_map_job's mapping (the record it reads is auto_map_work below)
+ #endif
+ 	};
+ 	uint32_t id;		// the talk target's, or the radio's own DMR ID
+@@ -1043,6 +1050,9 @@ static void zone_edit_job(void *ctx);
+ #if CONFIG_KEY_ASSIGN
+ static void key_write_job(void *ctx);
+ #endif
++#if CONFIG_MONITOR_SCAN
++static void auto_map_job(void *ctx);
++#endif
+ static void (*const cp_jobs[])(void *ctx) = {
+ 	save_channel_job, write_channel_job, name_job,
+ #if CONFIG_NXDN || CONFIG_P25
+@@ -1060,25 +1070,51 @@ static void (*const cp_jobs[])(void *ctx) = {
+ #if CONFIG_KEY_ASSIGN
+ 	key_write_job,
+ #endif
++#if CONFIG_MONITOR_SCAN
++	auto_map_job,
++#endif
+ };
+ 
+ static bool job_busy(void)
+ {
+ 	return storage_job_busy() || job.held != 0;
+ }
++
++
++// A codeplug write as a storage job, or held for the question
++static bool cp_post(void (*fn)(void *ctx));
++
+ #if CONFIG_MONITOR_SCAN
+-bool ui_svc_auto_map_store(uint32_t control, uint8_t protocol, uint16_t channel, uint32_t hz)
++// The mapping is written on the housekeeping task like any other codeplug write (a KV compaction there doesn't stall
++// the UI), and another firmware's codeplug asks first (cp_post)
++static void auto_map_job(void *ctx)
+ {
+-	// Only the UI submits work. Preserve any pending write, including a held foreign-codeplug decision.
+-	if (job_busy() || !board_in_band(hz, false)) return false;
++	(void)ctx;
++	// The arguments first: the record is read into the same RAM, over held too
++	uint32_t control = job.map.control, hz = job.map.hz;
++	uint16_t channel = job.map.channel;
++	uint8_t protocol = job.map.protocol;
+ 	bool saved = auto_map_write(&job.auto_map_work, control, protocol, channel, hz);
+ 	memset(&job, 0, sizeof job);
+-	return saved;
++	if (saved) {
++		radio_req_monitor_scan(RADIO_MONITOR_SKIP);	// the receiver binds the new mapping at its next tune
++	} else {
++		save_failed(TRN(STORE_ERR_AUTO_MAP, "Couldn't save the RX mapping: map full"));
++	}
+ }
+-#endif
+ 
++bool ui_svc_auto_map_store(uint32_t control, uint8_t protocol, uint16_t channel, uint32_t hz)
++{
++	// Only the UI submits work. Preserve any pending write, including a held foreign-codeplug decision.
++	if (job_busy() || !control || !board_in_band(hz, false)) return false;
++	job.map.control = control;
++	job.map.hz = hz;
++	job.map.channel = channel;
++	job.map.protocol = protocol;
++	return cp_post(auto_map_job);
++}
++#endif
+ 
+-// A codeplug write as a storage job, or held for the question
+ static bool cp_post(void (*fn)(void *ctx))
+ {
+ 	if (job.held != 0) {
+diff --git a/docs/spec/channel-modes.md b/docs/spec/channel-modes.md
+index d74d65a2..f07c3690 100644
+--- a/docs/spec/channel-modes.md
++++ b/docs/spec/channel-modes.md
+@@ -169,6 +169,12 @@ Ids are only appended and never reused. A kind and a system type that belong tog
+ | 2 | Reserved: P25 conventional system (identity and keys) | | | |
+ | 3 | P25 trunked system | P25T | `CONFIG_P25_TRUNK` | [p25-codeplug.md](p25-codeplug.md) |
+ 
++An AUTO channel or VFO keeps the receiver while it is selected. Beeps, vibration and volume requests reach the radio
++task without ending the receive session. **Stop** in Frequency Scan suspends AUTO on that frequency only: a new
++frequency (VFO entry, a step) or a channel load starts it again. On Home a saved AUTO memory shows the mode it locked
++to (for example P25T or DMR T3), as the VFO does, and AUTO while nothing is held. Stepping the channel editor's Mode
++past AUTO restores the RX only value the channel had when it was opened.
++
+ A mode claims an id by adding a row to all three in one change, with its spec: the parameter block, the type's
+ system block and channel tail, its targets' address format, its traffic keys' algorithm ids and its radio-wide
+ record. The order of work is in [Adding a mode](../dev/adding-a-mode.md).
+diff --git a/docs/spec/codeplug-settings.md b/docs/spec/codeplug-settings.md
+index 64726ed1..cb92bf79 100644
+--- a/docs/spec/codeplug-settings.md
++++ b/docs/spec/codeplug-settings.md
+@@ -383,4 +383,4 @@ radio advertises `SPLASH_COLOR`. Full CPS file exports include both records.
+ 
+ ### AUTO receive channel mappings (0x2300 through 0x23FF)
+ 
+-An optional site record starts with its control frequency in little-endian Hz, followed by up to eight eight-byte entries. An entry contains the receive frequency (u32), grant channel (u16), protocol (1 DMR, 2 P25 FDMA, 3 NXDN) and a zero reserved byte. The radio checks the full control frequency before using a record. Entries never configure transmit parameters.
++An optional site record starts with its control frequency in little-endian Hz, followed by up to eight eight-byte entries. An entry contains the receive frequency (u32), grant channel (u16), protocol (1 DMR, 2 P25 FDMA, 3 NXDN) and a zero reserved byte. The radio checks the full control frequency before using a record. Entries never configure transmit parameters. The site screen writes an entry as a storage job, like any other codeplug write: with another firmware's codeplug loaded the radio asks first, and a full record reports "Couldn't save the RX mapping". After the write the receiver tunes again and uses the new entry.
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 511336c9..3cfd908a 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -4742,6 +4742,10 @@ void radio_req_dmr_focus(uint32_t id, bool p)
+ 	req(RREQ_DMR_FOCUS, (int32_t)((id & 0xFFFFFFu) | (p ? 1u << 24 : 0)));
+ }
+ void radio_req_dmr_privacy(uint8_t type, uint16_t key) { req(RREQ_DMR_PRIVACY, (int32_t)(((uint32_t)type << 16) | key)); }
++#if CONFIG_MONITOR_SCAN
++static int monitor_skips;	// ui_svc_auto_map_store's retune after the write
++void radio_req_monitor_scan(uint8_t cmd) { monitor_skips += cmd == RADIO_MONITOR_SKIP; }
++#endif
+ static uint16_t input_long, input_repeat;
+ void input_set_timing(uint16_t l, uint16_t r) { input_long = l; input_repeat = r; }
+ static bool ptt_blocked;
+@@ -14412,6 +14416,28 @@ static void test_auto_maps(void)
+ 	auto_map_bind(&cache, control);
+ 	CHECK(auto_map_find(&cache, AUTO_MAP_DMR, 19) == other);
+ 	CHECK(!auto_map_write(&scratch, 0, AUTO_MAP_DMR, 19, voice));
++	// The UI's mapping is a storage job like any codeplug write: another firmware's codeplug asks first
++	n_ev = 0;
++	cp_foreign = true;
++	cp_accepted = false;
++	int skips = monitor_skips;
++	CHECK(ui_svc_auto_map_store(control, AUTO_MAP_NXDN, 7, voice) && n_ev == 1 &&
++	      last_ev.kind == UI_EV_CODEPLUG_FOREIGN);
++	CHECK(!ui_svc_auto_map_store(control, AUTO_MAP_NXDN, 7, voice));	// one question at a time
++	storage_job_poll();
++	auto_map_bind(&cache, control);
++	CHECK(!auto_map_find(&cache, AUTO_MAP_NXDN, 7) && monitor_skips == skips);
++	CHECK(ui_svc_codeplug_answer(UI_CP_CANCEL));
++	storage_job_poll();
++	cp_foreign = false;
++	CHECK(ui_svc_auto_map_store(control, AUTO_MAP_NXDN, 7, voice) && storage_job_busy());
++	auto_map_bind(&cache, control);
++	CHECK(!auto_map_find(&cache, AUTO_MAP_NXDN, 7));	// not on the UI task
++	storage_job_poll();
++	auto_map_bind(&cache, control);
++	CHECK(auto_map_find(&cache, AUTO_MAP_NXDN, 7) == voice && auto_map_find(&cache, AUTO_MAP_P25, 19) == other);
++	CHECK(!storage_job_busy() && monitor_skips == skips + 1);
++	CHECK(!ui_svc_auto_map_store(0, AUTO_MAP_NXDN, 7, voice) && !storage_job_busy());
+ }
+ static void test_saved_auto_grant(void)
+ {
+@@ -14536,6 +14562,40 @@ static void test_frequency_copy(void)
+ 	CHECK(!copy_searching && !copy_tones_on && !scan_hw_rx_only && hw.rx_hz == saved && !hw.audio);
+ }
+ 
++// AUTO stays selected for hours: an alert or the volume doesn't take the receiver from it, and Stop holds it off
++// only on that frequency
++static void test_auto_alerts_and_stop(void)
++{
++	setup_codeplug();
++	kv_t3_clear();
++	start();
++	req(RREQ_VFO, 1);
++	req(RREQ_VFO_SET, T3_RX_HZ);
++	hw.st.rssi_dbm = -55;
++	req(RREQ_MODE, RADIO_MODE_AUTO);
++	run(130);
++	CHECK(sm.monitor_session.owns_rx && sm.view.monitor_scan.auto_digital);
++	// The radio task's gate passes them under AUTO only
++	CHECK(radio_monitor_gate_passes(RREQ_BEEP, true) && radio_monitor_gate_passes(RREQ_VOLUME_HOLD, true) &&
++	      !radio_monitor_gate_passes(RREQ_BEEP, false) && !radio_monitor_gate_passes(RREQ_PTT, true));
++	req(RREQ_VOLUME_HOLD, 1);
++	req(RREQ_BEEP, BEEP_KEY);
++	req(RREQ_VOLUME, 3);
++	run(20);
++	CHECK(sm.monitor_session.owns_rx && sm.vol_hold && sm.vol_step == 3);
++	req(RREQ_VOLUME_HOLD, 0);
++	CHECK(!sm.vol_hold);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++	run(200);
++	CHECK(!sm.monitor_session.owns_rx && sm.auto_suspended && sm.view.ch.mode == RADIO_MODE_AUTO);
++	req(RREQ_VFO_SET, T3_RX_HZ + 25000u);
++	run(130);
++	CHECK(sm.monitor_session.owns_rx && sm.view.monitor_scan.auto_digital && !sm.auto_suspended);
++	req(RREQ_MODE, RADIO_MODE_FM);
++	run(100);
++	CHECK(!sm.monitor_session.owns_rx);
++}
++
+ static void test_auto_leaves_unsynchronized_dmr(void)
+ {
+ 	setup_codeplug();
+@@ -15160,6 +15220,7 @@ int main(int argc, char **argv)
+ #if CONFIG_DMR_TRUNK_TX
+ 	test_auto_maps();
+ 	test_saved_auto_grant();
++	test_auto_alerts_and_stop();
+ 	test_auto_digital();
+ #endif
+ 	test_monitor_control();
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 16e99b9f..73ea4668 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -1565,6 +1565,9 @@ static void changed(void)
+ 	serial++;
+ }
+ 
++// A test that wrote the view itself (a core state no token makes): published like the radio core's own change
++void sim_view_changed(void) { changed(); }
++
+ static void default_target(void)
+ {
+ 	contact_t c;
+diff --git a/tests/host/sim/ui_sim.h b/tests/host/sim/ui_sim.h
+index ec14b9d1..bd72200b 100644
+--- a/tests/host/sim/ui_sim.h
++++ b/tests/host/sim/ui_sim.h
+@@ -109,6 +109,7 @@ typedef struct {
+ } sim_record_t;
+ extern sim_record_t sim_rec;
+ const radio_view_t *sim_view(void);
++void sim_view_changed(void);
+ uint32_t sim_now(void);
+ 
+ #endif
+diff --git a/tests/host/uiSignalToolsTest.c b/tests/host/uiSignalToolsTest.c
+index b82d9712..2034d994 100644
+--- a/tests/host/uiSignalToolsTest.c
++++ b/tests/host/uiSignalToolsTest.c
+@@ -351,6 +351,51 @@ static void dtmf_power_test(const sim_geom_t *screen)
+ }
+ #endif
+ 
++// AUTO is receive only; stepping the channel editor's Mode past it gives the channel back what it had (a channel that
++// transmits keeps transmitting)
++static void channel_editor_auto_test(const sim_geom_t *screen)
++{
++	sim_reset(screen, SIM_MAP_K);
++	if (!run("down ok 5 ok down down expect:focus=Mode expect:shows=FM"))
++		return;
++	int steps = 0;
++	while (steps < 16 && sim_text_height("AUTO") == 0) {
++		run("ok");
++		steps++;
++	}
++	CHECK(sim_text_height("AUTO") > 0);
++	run("ok expect:focus=Mode expect:shows=FM expect:hides=AUTO");
++	const ui_scr_def_t *editor = ui_scr[SCR_CHANNEL];
++	bool seen = false;
++	for (uint16_t i = 0; i < editor->count(); i++) {
++		ui_item_t item = {0};
++		editor->item(i, &item);
++		if (strcmp(item.label, "RX only") == 0) {
++			seen = true;
++			CHECK(strcmp(item.value, "No") == 0);
++		}
++	}
++	CHECK(seen);
++}
++
++// A saved AUTO memory shows on Home what it locked to, as the VFO does
++static void home_auto_memory_test(const sim_geom_t *screen)
++{
++	sim_reset(screen, SIM_MAP_K);
++	radio_view_t *v = (radio_view_t *)sim_view();
++	v->ch.kind = CODEPLUG_KIND_AUTO;
++	v->ch.mode = RADIO_MODE_AUTO;
++	v->ch.rx_only = true;
++	sim_view_changed();
++	CHECK(run("wait:100 expect:screen=home expect:shows=AUTO"));
++	v->monitor_scan.auto_digital = true;
++	v->monitor_scan.state = MC_HELD;
++	v->monitor_scan.mode = MC_P25;
++	v->monitor_scan.control = true;
++	sim_view_changed();
++	CHECK(run("wait:100 expect:screen=home expect:shows=P25T expect:hides=AUTO"));
++}
++
+ int main(void)
+ {
+ 	const sim_geom_t *screen = sim_geom_find("160x128");
+@@ -367,6 +412,8 @@ int main(void)
+ 	morse_source_test(screen);
+ 	morse_test(screen);
+ 	morse_send_test(screen);
++	channel_editor_auto_test(screen);
++	home_auto_memory_test(screen);
+ 	if (failures)
+ 		return 1;
+ 	puts("Frequency Scan and Morse UI flows passed");
