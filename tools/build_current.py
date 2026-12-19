@@ -680,6 +680,10 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-room-memory.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'p25-trunk-manual-hold.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'wiresx-status-confirmation.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-directory.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-reply-diagnostics.patch', cwd=tree)
+	if not args.p25_phase2:
+		run('git', 'apply', '--binary', PATCH_DIR / 'dm32-ysf-budget.patch', cwd=tree)
 	# Spec: the codeplug keys 0x000A (zone scan), 0x000B (D-STAR suffix), 0x1E00 (zone priority) and 0x1F00 (P25 list
 	# members 33-64), so tools/check_keys.py agrees
 	run('git', 'apply', '--binary', PATCH_DIR / 'codeplug-key-docs.patch', cwd=tree)
