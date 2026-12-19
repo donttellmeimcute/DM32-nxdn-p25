@@ -60,7 +60,7 @@ jobs:
       - name: Install embedded build dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi gcc-multilib
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi gcc-multilib gperf bison flex texinfo gawk libfl-dev
       - name: Compile and test the paired Open705 ARM and SHARC images
         run: bash native/build.sh
       - uses: actions/upload-artifact@v4

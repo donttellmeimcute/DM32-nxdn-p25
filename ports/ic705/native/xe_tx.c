@@ -25,7 +25,7 @@ static bool put(void *ctx,uint32_t offset,const int16_t *x,const uint16_t *e,uns
     if (n>CAPACITY-(q.wr-q.rd)) return false;
     for (unsigned i=0;i<n;i++) {
         unsigned j=q.wr++ & (CAPACITY-1);
-        int32_t v=(int32_t)x[i]*32768/16000; // 1/4 Hz -> LINK_DEV_FULL 4000 Hz
+        int32_t v=(int32_t)x[i]*32768/24000; // 1/4 Hz -> 6000 Hz including pulse overshoot
         q.dev[j]=v>32767?32767:v< -32768?-32768:(int16_t)v;
         unsigned a=e? ((uint32_t)e[i]*63+32767)/65535 : 63;
         q.tags[j]=q.bank|a;
