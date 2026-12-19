@@ -545,17 +545,17 @@ index abbe4e7..746f104 100644
  	uint16_t talk;		// what PTT calls (the settings' tx_dst): a group, or a unit with RADIO_NXDN_TALK_UNIT
  	uint8_t trunk;		// RADIO_NXDN_TRUNK_* in force (the VFO's setting when the engine is off)
 diff --git a/core/radio/radio_p25.c b/core/radio/radio_p25.c
-index fb21279..69f5b82 100644
+index fb21279..0723eaa 100644
 --- a/core/radio/radio_p25.c
 +++ b/core/radio/radio_p25.c
-@@ -959,6 +959,7 @@ bool radio_p25_poll(radio_p25_view_t *v)
+@@ -957,6 +957,7 @@ bool radio_p25_poll(radio_p25_view_t *v)
+ 		n.flags |= RADIO_P25_UNIT;
+ 	n.tx = ev.tx;
  	n.nac = ev.rx.nac;
++	n.emergency = ev.rx_active && ev.rx.have_lc && ev.rx.lc.emergency;
  	n.src = ev.rx.have_lc ? ev.rx.lc.src : 0;
  	n.dst = unit ? ev.rx.lc.dst : ev.rx.lc.tgid;
-+	n.emergency = ev.rx_active && ev.rx.have_lc && ev.rx.lc.emergency;
  #if CONFIG_P25_TRUNK
- 	if (trunk) {
- 		n.trunk = tview.v.state;
 diff --git a/core/radio/radio_p25.h b/core/radio/radio_p25.h
 index acc8984..e9cd763 100644
 --- a/core/radio/radio_p25.h
