@@ -1,0 +1,806 @@
+diff --git a/static/js/codeplug/netdir.js b/static/js/codeplug/netdir.js
+new file mode 100644
+index 0000000..f3de1ad
+--- /dev/null
++++ b/static/js/codeplug/netdir.js
+@@ -0,0 +1,312 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The network directories' file (DM32-nxdn-p25 docs/spec/dmr-networks.md 4) at the top of the radio's open-firmware
++// area, and the NXDN ID list in it (4.1, tag NXDNID). The editor changes only that list and keeps the file's other
++// directories (talkgroup lists tools/net_write.py wrote). The CSV is read as net_write.py read_nxdn_ids reads it and the
++// bytes are its encode_dirs'. A directory: {tag, kind, strings (1 or 2), records: [[number, name bytes, line bytes]]}.
++
++import { crc32 } from "../flasher/bytes.js?v=c16ffd9bbf";
++import { FL } from "./image.js?v=c16ffd9bbf";
++
++export const PAGE = 4096;
++export const DIR_SIZE = 0x80000;		// the file's area: the last 512 KB of the image (net_dir.h NET_DIR_SIZE)
++export const DIR_FILE_MAX = DIR_SIZE - 0x20000;	// never into its top 128 KB: the repeater list's (RPT_LIST_SIZE)
++export const DIR_MAX = 32;
++export const NAME_MAX = 24;
++const PAGE_FILL = 3686;				// a record page is closed at 90 %, as the ID database's
++const ROW = 24;
++const INDEX_ENTRY = 8;
++export const NXDN_ID_TAG = "NXDNID";		// no network may use it
++export const NXDN_ID_MAX = 65535;
++
++export class DirError extends Error {
++	constructor(code, params = {}) {
++		super(code);
++		Object.assign(this, { name: "DirError", code, params });
++	}
++}
++
++// The file's base as an image address for a codeplug room ending at end, or null when the room is too small for it
++// (net_dir.c net_dir_base)
++export function dirBase(end) {
++	if (!Number.isFinite(end) || end < FL + 2 * DIR_SIZE || end % PAGE !== 0) return null;
++	return end - DIR_SIZE;
++}
++
++// Where the DMR ID database's room ends: below the directories' area when the room has one (dmr_iddb.c room_end)
++export function iddbRoomEnd(end) {
++	return dirBase(end) ?? end;
++}
++
++// --- Text (net_write.py radio_text) ---
++
++// Python's str.strip() whitespace, not JavaScript's trim() (which also takes U+FEFF and leaves U+001C-U+001F, U+0085)
++const WS = "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000";
++export function pyStrip(s) {
++	let a = 0, b = s.length;
++	while (a < b && WS.includes(s[a])) a++;
++	while (b > a && WS.includes(s[b - 1])) b--;
++	return s.slice(a, b);
++}
++
++// s in the radio's text bytes (ASCII and Latin-1 0xA0-0xFF), at most limit: a character Latin-1 lacks folded to its
++// plain form, or a space; spaces collapsed. report counts the names changed (replaced) and cut
++export function radioText(s, limit, report = null) {
++	const out = [];
++	let changed = false;
++	for (const ch of String(s).normalize("NFC")) {
++		const c = ch.codePointAt(0);
++		if ((c >= 0x20 && c < 0x7F) || (c >= 0xA0 && c <= 0xFF)) {
++			out.push(c);
++			continue;
++		}
++		changed = true;
++		const plain = [...ch.normalize("NFKD")].filter((x) => x.codePointAt(0) >= 0x20 && x.codePointAt(0) < 0x7F).join("");
++		for (const x of plain || " ") out.push(x.charCodeAt(0));
++	}
++	// bytes.split() and a join: the only whitespace byte left is the space
++	let text = String.fromCharCode(...out).split(" ").filter(Boolean).join(" ");
++	if (report && changed) report.replaced++;
++	if (text.length > limit) {
++		if (report) report.cut++;
++		text = text.slice(0, limit).replace(/ +$/, "");
++	}
++	return Uint8Array.from(text, (c) => c.charCodeAt(0));
++}
++
++export const textOf = (b) => String.fromCharCode(...b);
++
++// --- The NXDN ID list (net_write.py read_nxdn_ids) ---
++
++// Rows of a CSV text as Python's csv.reader reads it (the excel dialect): quotes doubled inside a quoted field, a
++// quote inside an unquoted field kept, characters after a closing quote kept, a blank line an empty row
++export function csvRows(text) {
++	const s = String(text);
++	const rows = [];
++	let row = [], field = "", state = "start", i = 0;
++	const endField = () => {
++		row.push(field);
++		field = "";
++	};
++	while (i < s.length) {
++		const c = s[i];
++		if (state === "quoted") {
++			if (c === '"' && s[i + 1] === '"') {
++				field += '"';
++				i += 2;
++				continue;
++			}
++			if (c === '"') state = "after";
++			else field += c;
++			i++;
++			continue;
++		}
++		if (c === "\r" || c === "\n") {
++			if (state !== "start" || row.length) endField();
++			rows.push(row);
++			row = [];
++			state = "start";
++			i += c === "\r" && s[i + 1] === "\n" ? 2 : 1;
++			continue;
++		}
++		if (c === ",") {
++			endField();
++			state = "fstart";
++		} else if (c === '"' && (state === "start" || state === "fstart")) state = "quoted";
++		else {
++			field += c;
++			state = "field";
++		}
++		i++;
++	}
++	if (state !== "start") {
++		endField();
++		rows.push(row);
++	}
++	return rows;
++}
++
++// A list's counts for its warnings: names replaced or cut, lines that begin as an ID but hold none (unread)
++export const newReport = () => ({ replaced: 0, cut: 0, unread: 0 });
++
++// [[id, name bytes, empty]] of radioid.net's NXDN list (RADIO_ID, CALLSIGN, FIRST_NAME, ...; a header line first),
++// sorted: the name is the call sign and first name. A line whose first column begins with a digit but isn't an ID of
++// 1 to 65535 is counted in report.unread, never kept; of a repeated ID the first line is kept. (An ID only in ASCII
++// digits: Python's isdigit() would also take other scripts' digits, which radioid.net never writes.)
++export function readNxdnIds(text, { report = newReport() } = {}) {
++	const out = new Map();
++	for (const row of csvRows(String(text).replace(/^\uFEFF/, ""))) {
++		if (!row.length || !pyStrip(row[0]) || pyStrip(row[0]).startsWith("#")) continue;
++		const first = pyStrip(row[0]);
++		if (!/^[0-9]+$/.test(first)) {
++			if (/^\p{Nd}/u.test(first)) report.unread++;
++			continue;			// the header line
++		}
++		const num = Number(first);
++		if (!(num > 0 && num <= NXDN_ID_MAX)) {
++			report.unread++;
++			continue;
++		}
++		if (out.has(num)) continue;
++		const words = row.slice(1, 3).map(pyStrip).filter(Boolean);
++		let name = radioText(words.join(" "), NAME_MAX, report);
++		if (!name.length) name = Uint8Array.from(String(num), (c) => c.charCodeAt(0));
++		out.set(num, [num, name, new Uint8Array(0)]);
++	}
++	return [...out.keys()].sort((a, b) => a - b).map((k) => out.get(k));
++}
++
++// --- The file (net_write.py encode_dirs, decode_dirs) ---
++
++function leb(v) {
++	const out = [];
++	for (;;) {
++		const b = v % 128;
++		v = Math.floor(v / 128);
++		out.push(b | (v ? 0x80 : 0));
++		if (!v) return out;
++	}
++}
++
++const le16 = (v) => [v & 0xFF, (v >> 8) & 0xFF];
++const le32 = (v) => [v & 0xFF, (v >>> 8) & 0xFF, (v >>> 16) & 0xFF, (v >>> 24) & 0xFF];
++const filledPage = (bytes) => {
++	const p = new Uint8Array(PAGE).fill(0xFF);
++	p.set(bytes);
++	return p;
++};
++
++// [index page, record pages...] of one directory, laid out as encode_dirs does from first (the index page's number)
++function encodePages(d, first) {
++	const pages = [null];
++	const index = [];
++	let cur = [0, 0], count = 0, prev = 0, start = 0;
++	const close = () => {
++		if (count) {
++			cur[0] = count & 0xFF;
++			cur[1] = count >> 8;
++			index.push(...le32(start), ...le16(first + pages.length), ...le16(count));
++			pages.push(filledPage(cur));
++		}
++		cur = [0, 0];
++		count = 0;
++	};
++	for (const [num, name, line] of d.records) {
++		const tail = [name.length, ...name, ...(d.strings === 2 ? [line.length, ...line] : [])];
++		let body = [...leb(count ? num - prev : num), ...tail];
++		if (count && cur.length + body.length > PAGE_FILL) {
++			close();
++			body = [...leb(num), ...tail];
++		}
++		if (!count) start = num;
++		cur.push(...body);
++		count++;
++		prev = num;
++	}
++	close();
++	if (index.length > PAGE) throw new DirError("dir_index_full", { tag: d.tag });
++	pages[0] = filledPage(index);
++	pages.entries = index.length / INDEX_ENTRY;
++	return pages;
++}
++
++// The file's bytes for dirs, the same for one build time (seconds since 1970)
++export function encodeDirs(dirs, built) {
++	if (dirs.length > DIR_MAX) throw new DirError("dir_too_many", { n: dirs.length, max: DIR_MAX });
++	const pages = [null];
++	const rows = [];
++	for (const d of dirs) {
++		const indexPage = pages.length;
++		const own = encodePages(d, indexPage);
++		pages.push(...own);
++		const entries = own.entries;
++		rows.push(...[...d.tag.padEnd(8, " ")].map((c) => c.charCodeAt(0)), d.kind, d.strings, ...le16(d.records.length),
++			...le16(indexPage), ...le16(entries), ...le16(entries ? indexPage + 1 : 0), 0, 0, 0, 0, 0, 0);
++	}
++	if (pages.length * PAGE > DIR_FILE_MAX) throw new DirError("dir_too_big", { bytes: pages.length * PAGE, max: DIR_FILE_MAX });
++	const head = [0x4E, 0x44, 0x69, 0x72, 1, dirs.length, ...le16(pages.length), ...le32(crc32(Uint8Array.from(rows))), ...le32(built >>> 0)];
++	pages[0] = filledPage([...head, ...rows]);
++	const out = new Uint8Array(pages.length * PAGE);
++	pages.forEach((p, i) => out.set(p, i * PAGE));
++	return out;
++}
++
++// The header of a file, or null when data holds none: {count, pages, crc, built}
++export function readDirHeader(data) {
++	if (!data || data.length < 16 || data[0] !== 0x4E || data[1] !== 0x44 || data[2] !== 0x69 || data[3] !== 0x72 || data[4] !== 1 || data[5] > DIR_MAX) return null;
++	const pages = data[6] | (data[7] << 8);
++	if (!pages || pages * PAGE > DIR_SIZE) return null;
++	const u32 = (a) => (data[a] | (data[a + 1] << 8) | (data[a + 2] << 16) | (data[a + 3] << 24)) >>> 0;
++	return { count: data[5], pages, crc: u32(8), built: u32(12) };
++}
++
++// {built, list: [directory]} of a file, null when it is none (or damaged: its table's CRC or its pages wrong)
++export function decodeDirs(data) {
++	const h = readDirHeader(data);
++	if (!h || data.length < PAGE || crc32(data.subarray(16, 16 + ROW * h.count)) !== h.crc || h.pages * PAGE > data.length) return null;
++	const u16 = (a) => data[a] | (data[a + 1] << 8);
++	const list = [];
++	for (let i = 0; i < h.count; i++) {
++		const r = 16 + ROW * i;
++		const tag = textOf(data.subarray(r, r + 8)).replace(/[\0\xFF ]+$/, "");
++		const kind = data[r + 8], strings = data[r + 9], ipage = u16(r + 12), entries = u16(r + 14);
++		if (strings < 1 || strings > 2 || (entries && (ipage < 1 || ipage >= h.pages))) return null;
++		const records = [];
++		for (let e = 0; e < entries; e++) {
++			const at = ipage * PAGE + e * INDEX_ENTRY, page = u16(at + 4), count = u16(at + 6);
++			if (page < 1 || page >= h.pages) return null;
++			let p = page * PAGE + 2, num = 0;
++			for (let k = 0; k < count; k++) {
++				let v = 0, mul = 1, b;
++				do {
++					b = data[p++];
++					v += (b & 0x7F) * mul;
++					mul *= 128;
++				} while (b & 0x80 && mul < 2 ** 35);
++				num = k === 0 ? v : num + v;
++				const texts = [];
++				for (let s = 0; s < strings; s++) {
++					texts.push(data.slice(p + 1, p + 1 + data[p]));
++					p += 1 + data[p];
++				}
++				if (p > (page + 1) * PAGE) return null;
++				records.push([num, texts[0], strings === 2 ? texts[1] : new Uint8Array(0)]);
++			}
++		}
++		list.push({ tag, kind, strings, records });
++	}
++	return { built: h.built, list };
++}
++
++// --- The editor's directories (model.dirs) ---
++// null: the radio's file isn't known (a codeplug file opened, a new codeplug): a write leaves it as it is.
++// {built, list, raw}: what the radio is to hold. raw: the file as read, while nothing changed, so a write sends nothing
++// for it; an edit drops it and the file is made again with a new build time
++
++// The model's directories from the radio's file (null: it holds none). A file the editor can't read (damaged, a later
++// version) is unknown, never "none": a write must not erase it
++export function dirsFrom(file) {
++	const d = file ? decodeDirs(file) : null;
++	return d ? { ...d, raw: file } : file ? null : { built: 0, list: [], raw: null };
++}
++
++// The file a write is to leave on the radio: bytes, null for none (its header page erased), undefined: leave it be
++export function dirsFile(dirs) {
++	if (!dirs) return undefined;
++	if (dirs.raw) return dirs.raw;
++	return dirs.list.length ? encodeDirs(dirs.list, dirs.built) : null;
++}
++
++// dirs with the directory of tag replaced by d, or removed when d is null; a new object, for undo. Throws DirError
++// when the file would not fit
++export function withDirectory(dirs, tag, d, built = Math.floor(Date.now() / 1000)) {
++	const list = (dirs?.list ?? []).filter((x) => x.tag !== tag);
++	if (d) {
++		const at = (dirs?.list ?? []).findIndex((x) => x.tag === tag);
++		list.splice(at < 0 ? list.length : at, 0, { ...d, tag });
++	}
++	if (list.length) encodeDirs(list, built);	// the room and the count checked now, not at the write
++	return { built, list, raw: null };
++}
++
++export const findDir = (dirs, tag) => dirs?.list.find((d) => d.tag === tag) ?? null;
+diff --git a/static/js/codeplug/netimport.js b/static/js/codeplug/netimport.js
+index 5e83830..2b545a7 100644
+--- a/static/js/codeplug/netimport.js
++++ b/static/js/codeplug/netimport.js
+@@ -214,6 +214,7 @@ export function definitionsFrom(text) {
+ 			if (!(v >= 0 && v <= NUM_MAX)) throw new ImportError(`${what}: ${v} is not a number of the network`);
+ 		const tag = n.tag ? String(n.tag) : "";
+ 		if (tag && !tagValid(tag)) throw new ImportError(`${what}: tag ${JSON.stringify(tag)}: 1 to 8 capital letters or digits`);
++		if (tag === "NXDNID") throw new ImportError(`${what}: tag NXDNID is the NXDN ID list's`);
+ 		const ownId = intOf(n.own_id ?? 0, `${what} own_id`);
+ 		if (!(ownId >= 0 && ownId <= OWN_ID_MAX)) throw new ImportError(`${what}: own_id ${ownId} is not a DMR ID`);
+ 		return newNetwork({
+diff --git a/static/js/codeplug/sources/output.js b/static/js/codeplug/sources/output.js
+index 6298097..277fad5 100644
+--- a/static/js/codeplug/sources/output.js
++++ b/static/js/codeplug/sources/output.js
+@@ -9,11 +9,14 @@ import { LIMITS } from "../records.js?v=4a6f63fa1c";
+ import { newContact } from "../model.js?v=1fd60e66a2";
+ import { format } from "./radioid.js?v=c16ffd9bbf";
+ import { foldLetters } from "../fields.js?v=c16ffd9bbf";
++import { iddbRoomEnd } from "../netdir.js";
+ 
+-// The room for the ID database: a radio's codeplug end as an image address (radios.json codeplug {base, end})
++// The room for the ID database: a radio's codeplug end as an image address (radios.json codeplug {base, end}), less
++// the network directories' area at its top when the room has one (netdir.js iddbRoomEnd, the firmware's dmr_iddb.c
++// room_end): a database written past it would run into the NXDN ID list
+ export function iddbEnd(radio) {
+ 	const cp = radio?.codeplug;
+-	return cp && cp.end > cp.base ? cp.end - cp.base : Infinity;
++	return cp && cp.end > cp.base ? iddbRoomEnd(cp.end - cp.base) : Infinity;
+ }
+ 
+ // The ID database's size for these records ([{id, text}]) and how many fit before end. Format N: textLen characters
+diff --git a/static/js/codeplug/transport.js b/static/js/codeplug/transport.js
+index 9330922..28363c5 100644
+--- a/static/js/codeplug/transport.js
++++ b/static/js/codeplug/transport.js
+@@ -18,6 +18,7 @@ import { crc32, sleep } from "../flasher/bytes.js?v=c16ffd9bbf";
+ import { encodeBlock } from "../flasher/lz4.js?v=c16ffd9bbf";
+ import { FastLink, FastError, BLOCK, REASON } from "./fastlink.js?v=d7aaac3b33";
+ import { note } from "../diag.js?v=c16ffd9bbf";
++import { dirBase, iddbRoomEnd, readDirHeader, decodeDirs, PAGE, DIR_FILE_MAX } from "./netdir.js";
+ 
+ import { BOOT_COLOR_AREA } from "./bootimage.js?v=e2482525d8";
+ 
+@@ -350,7 +351,7 @@ export class CpsSerial {
+ 
+ 	// Write the plan; throws when the radio refuses a sector
+ 	async write(want, have, { iddb = false, progress = () => {}, signal } = {}) {
+-		if (iddb && idDbEnd(want.bytes) > this.end) throw new TransportError("iddb_too_big");
++		if (iddb && idDbEnd(want.bytes) > iddbRoomEnd(this.end)) throw new TransportError("iddb_too_big");
+ 		return this.fastOr(() => this.fastWrite(want, have, { iddb, progress, signal }), () => this.cpsWrite(want, have, { iddb, progress, signal }));
+ 	}
+ 
+@@ -554,6 +555,139 @@ export class CpsSerial {
+ 		}
+ 	}
+ 
++	// --- The network directories' file (DM32-nxdn-p25 docs/spec/dmr-networks.md 4, netdir.js): the NXDN ID list's ---
++	// Its own 4 KB pages at the top of the radio's room, apart from the codeplug image: read and written page by page,
++	// never past the file's 384 KB, so never into the repeater list above it
++
++	// The file's first image address on this radio, or null when its room has none
++	get dirBase() {
++		return dirBase(this.end);
++	}
++
++	// Pages of the file's area, as image addresses: checked before any is read or written
++	dirPage(i) {
++		const base = this.dirBase;
++		if (base === null || !Number.isInteger(i) || i < 0 || (i + 1) * PAGE > DIR_FILE_MAX) throw new TransportError("dir_range", { page: i });
++		return base + i * PAGE;
++	}
++
++	// One page's bytes: blank or matching cache (the file as last read) without reading it again over the fast protocol
++	async dirGet(i, { cache = null, sums = null } = {}) {
++		const a = this.dirPage(i);
++		if (this.fast) {
++			const s = sums?.get(a) ?? (await this.fastSums([a])).get(a);
++			if (s.blank) return new Uint8Array(PAGE).fill(0xFF);
++			const c = cache?.length >= (i + 1) * PAGE ? cache.subarray(i * PAGE, (i + 1) * PAGE) : null;
++			if (c && crc32(c) === s.crc) return c.slice();
++			this.moved += PAGE;
++			return this.fl.read(a);
++		}
++		const r = await this.link.cpsDump(1, this.base + a, PAGE, { chunk: this.chunk });
++		if (!r.complete) throw new TransportError("read_refused", { addr: a });
++		this.moved += PAGE;
++		return r.data;
++	}
++
++	// The radio's directory file: {file} with its pages in use (the header says how many), file null when it holds
++	// none (no header, or a damaged one), or null when this radio's room has no area for it
++	async readDirs({ cache = null, signal, progress = () => {} } = {}) {
++		if (this.dirBase === null) return null;
++		const head = await this.dirGet(0, { cache });
++		const h = readDirHeader(head);
++		if (!h || h.pages * PAGE > DIR_FILE_MAX) return { file: null };
++		const file = new Uint8Array(h.pages * PAGE);
++		file.set(head);
++		const sums = this.fast && h.pages > 1 ? await this.fastSums(Array.from({ length: h.pages - 1 }, (_, k) => this.dirPage(k + 1))) : null;
++		progress(1, h.pages);
++		for (let i = 1; i < h.pages; i++) {
++			if (signal?.aborted) throw new TransportError("stopped");
++			file.set(await this.dirGet(i, { cache, sums }), i * PAGE);
++			progress(i + 1, h.pages);
++		}
++		return { file: decodeDirs(file) ? file : null };
++	}
++
++	// What leaving want on the radio takes: [[page, bytes]] of the pages that differ (want null: the header page
++	// erased, so no file). have: the file as last read from this radio, trusted over the CPS only while the radio's
++	// header page is still its header page. The fast protocol compares every page by its CRC
++	async planDirs(want, have = null) {
++		if (this.dirBase === null) throw new TransportError("dir_no_room");
++		const blank = new Uint8Array(PAGE).fill(0xFF);
++		const pages = want ? Array.from({ length: want.length / PAGE }, (_, i) => want.subarray(i * PAGE, (i + 1) * PAGE)) : [blank];
++		if (pages.length * PAGE > DIR_FILE_MAX || want?.length % PAGE) throw new TransportError("dir_range", { page: pages.length });
++		let differs;
++		if (this.fast) {
++			const sums = await this.fastSums(pages.map((_, i) => this.dirPage(i)));
++			differs = pages.map((p, i) => crc32(p) !== sums.get(this.dirPage(i)).crc);
++		} else {
++			const head = await this.dirGet(0);
++			const same = (a, b) => a.length === b.length && a.every((x, k) => x === b[k]);
++			if (same(head, pages[0])) differs = pages.map(() => false);
++			else {
++				const known = have && have.length >= PAGE && same(head, have.subarray(0, PAGE));
++				differs = pages.map((p, i) => i === 0 || !known || have.length < (i + 1) * PAGE || !same(p, have.subarray(i * PAGE, (i + 1) * PAGE)));
++			}
++		}
++		// the header page goes whenever anything does: it is erased first and written again last
++		if (differs.some(Boolean)) differs[0] = true;
++		const plan = pages.map((p, i) => [i, p]).filter((_, i) => differs[i]);
++		// what goes over the line: LZ4 streams with the fast protocol, the pages themselves with the CPS (the header
++		// page twice: erased, then written)
++		const size = (b) => (b.every((x) => x === 0xFF) ? 0 : this.fast ? encodedSize(b) : PAGE);
++		return { plan, pages: plan.length, bytes: plan.reduce((n, [, b]) => n + size(b), 0) + (plan.length && !this.fast ? PAGE : 0) };
++	}
++
++	// Write a planDirs() plan in the radio's safe order (dmr-networks.md 4): the header page erased first, the other
++	// pages, the header page last, so a write cut short leaves no file rather than a new header over old pages. Then
++	// each page is checked on the radio. Returns the pages written
++	async writeDirs({ plan }, { signal, progress = () => {} } = {}) {
++		if (!plan.length) return 0;
++		const blank = new Uint8Array(PAGE).fill(0xFF);
++		const head = plan.find(([i]) => i === 0)?.[1] ?? null;
++		const order = [[0, blank], ...plan.filter(([i]) => i !== 0)];
++		if (head && head.some((x) => x !== 0xFF)) order.push([0, head]);
++		const blocks = order.map(([i, b]) => [this.dirPage(i), b]);
++		let done = 0;
++		const step = () => progress(++done, blocks.length);
++		if (this.fast) {
++			try {
++				await this.fl.begin(false);
++			} catch (e) {
++				// a session another tool left open: ended, and begun again
++				if (!(e instanceof FastError && e.reason === REASON.STATE)) throw e;
++				await this.fl.abort();
++				await this.fl.begin(false);
++			}
++			try {
++				for (const [a, b] of blocks) {
++					if (signal?.aborted) throw new TransportError("stopped");
++					await this.fl.write(a, b);
++					step();
++				}
++				await this.fl.commit();
++			} catch (e) {
++				await this.fl.abort();
++				if (e instanceof FastError) throw new TransportError(e.status === "no answer" ? "write_no_answer" : "write_refused", { addr: 0, step: `directories ${e.what} (${e.message})` });
++				throw e;
++			}
++		} else {
++			for (const [a, b] of blocks) {
++				if (signal?.aborted) throw new TransportError("stopped");
++				await this.writeSector(a, [[a, b]]);
++				step();
++			}
++		}
++		// what the radio holds now, against what was written last at each page
++		const last = new Map(blocks);
++		const sums = this.fast ? await this.fastSums([...last.keys()].sort((x, y) => x - y)) : null;
++		for (const [a, b] of last) {
++			const got = sums ? null : await this.link.cpsDump(1, this.base + a, PAGE, { chunk: this.chunk });
++			const ok = sums ? sums.get(a).crc === crc32(b) : got.complete && got.data.every((x, k) => x === b[k]);
++			if (!ok) throw new TransportError("verify_failed", { addr: a });
++		}
++		return blocks.length;
++	}
++
+ 	// End the session: the radio reloads the codeplug (C 5) and shows the new channels without a restart
+ 	async finish() {
+ 		await this.link.cpsClose();
+diff --git a/static/js/editor/app.js b/static/js/editor/app.js
+index bc34214..22f6be2 100644
+--- a/static/js/editor/app.js
++++ b/static/js/editor/app.js
+@@ -14,7 +14,7 @@ import { CodeplugImage, IDDB_HEADER, EDITOR_REGIONS } from "../codeplug/image.js
+ import { decode, encode, empty, remove, validate, newChannel, newContact, numberAll, assignNumbers } from "../codeplug/model.js?v=1fd60e66a2";
+ import { LIMITS, decodeGeneral } from "../codeplug/records.js?v=4a6f63fa1c";
+ import { BOOT_IMAGE_EDGE, packBootImage, BOOT_COLOR_EDGE, packBootColor, bootColorForWrite } from "../codeplug/bootimage.js?v=e2482525d8";
+-import { CpsSerial, TransportError, estimate, keepIdentity, IDENTITY, iddbRanges } from "../codeplug/transport.js?v=c646c8ea83";
++import { CpsSerial, TransportError, estimate, keepIdentity, IDENTITY, iddbRanges, idDbEnd } from "../codeplug/transport.js?v=c646c8ea83";
+ import { FastError } from "../codeplug/fastlink.js?v=d7aaac3b33";
+ import { KEYS, RECORD_KEYS, SIG_STEPS, SIG_HZ_MAX, SIG_HZ_UNIT, SIG_MS_MAX, recordValid, sameRecord } from "../codeplug/kv.js?v=ad0b2d983d";
+ import { convert as convertDb, readHeader as dbHeader } from "../codeplug/iddb.js?v=c16ffd9bbf";
+@@ -28,6 +28,8 @@ import { systemsTab, systemsShown, modeSettingsPart, keyringPart } from "./modes
+ import { networkForm, blankNetwork, importDefinitions, importDmrGateway } from "./networksview.js";
+ import { NET_MAX } from "../codeplug/networks.js";
+ import { CHANNEL_TABS, shownTabs, inTab, tabById, tabColumns, newChannelOfTab } from "./channeltabs.js";
++import { nxdnSection } from "./nxdnview.js";
++import { dirsFrom, dirsFile } from "../codeplug/netdir.js";
+ import { drawBootPreview, BOOT_PREVIEW_WIDTH, BOOT_PREVIEW_HEIGHT } from "./bootpreview.js?v=e2482525d8";
+ import { syncModes, withoutSecrets } from "../codeplug/channelmodes.js?v=dfce712279";
+ import { openFile, saveBytes, secretFreeBytes, settingsForWrite, isRestrictedSnapshot, writeBaseline, tftpBytes, datedName, FileError, imageFrom, saveDraft, loadDraft, clearDraft } from "./files.js?v=4cdafb8752";
+@@ -196,7 +198,7 @@ function renderToolbar(errors) {
+ function renderView(p) {
+ 	const tab = S.tab;
+ 	if (tab === "radio") return view.replaceChildren(radioTab());
+-	if (tab === "iddb") return view.replaceChildren(extensions.iddbTab(api()));
++	if (tab === "iddb") return view.replaceChildren(extensions.iddbTab(api()), nxdnSection(api()));
+ 	if (tab === "systems") return view.replaceChildren(systemsTab(api(), features()));
+ 	if (tab === "problems") return view.replaceChildren(problemsTab(p));
+ 	// the Channels tab: All, or one mode's channels with its own columns (channeltabs.js)
+@@ -901,7 +903,8 @@ async function connect() {
+ 		// #sim-compact: firmware that reads a format C ID database; &release=vYY.M: a radio that runs that release;
+ 		// &git_time=N: a build of a commit from that time (Unix seconds)
+ 		const hash = location.hash;
+-		S.fake = S.fake || new FakeCpsRadio({ board: "DM-32UV", image: CodeplugImage.blank().bytes, foreign: hash === "#sim-foreign",
++		// the DM-32UV's flash map (codeplug at 0x700000, its room to 0xF00000), so the directory file sits where the radio has it
++		S.fake = S.fake || new FakeCpsRadio({ board: "DM-32UV", base: 0x700000, end: 0xF00000, image: CodeplugImage.blank().bytes, foreign: hash === "#sim-foreign",
+ 			// #sim-modes: firmware that runs every channel mode the editor knows (modes.js)
+ 			features: hash.startsWith("#sim-compact") ? "FM,DMR,SPLASH_COLOR,IDDB_COMPACT,SIG_TONES" : hash.startsWith("#sim-modes") ? "FM,DMR,SPLASH_COLOR,DMR_TRUNK,P25,P25_TRUNK,NXDN,SIG_TONES" : "FM,DMR,SPLASH_COLOR,SIG_TONES", release: hash.match(/[#&]release=([\w.]+)/)?.[1],
+ 			gitTime: Number(hash.match(/[#&]git_time=(\d+)/)?.[1]) || 0 });
+@@ -1159,8 +1162,19 @@ async function readRadio() {
+ 			const readDb = dbBytes > 0 && (seconds < IDDB_ASK || await askIddb(c, db, dbBytes, seconds));
+ 			const t0 = performance.now(), moved = c.transport.moved;
+ 			// the header just read serves as the cache for its own block on a first read
+-			const img = await withProgress(t("editor.reading", { radio: c.radio.name }), (bar, signal) =>
+-				c.transport.read({ iddb: readDb, signal, cache: c.image || head, progress: (n, total) => bar.set(n, total) }));
++			let dirs = null;
++			const img = await withProgress(t("editor.reading", { radio: c.radio.name }), async (bar, signal) => {
++				const r = await c.transport.read({ iddb: readDb, signal, cache: c.image || head, progress: (n, total) => bar.set(n, total) });
++				// the network directories' file (the NXDN ID list's): only its pages in use. A radio that refuses the area
++				// leaves it unknown, so a write leaves it be
++				try {
++					dirs = await c.transport.readDirs({ cache: c.dirFile, signal, progress: (n, total) => bar.set(n, total, t("editor.nxdn.reading")) });
++				} catch (e) {
++					if (signal?.aborted || c.transport.lost || !(e instanceof FastError || e?.code === "read_refused")) throw e;
++					diag.note("directories not read", { error: e.message });
++				}
++				return r;
++			});
+ 			// how fast this radio and cable read, for the next estimate (a read from the cache says nothing): by the bytes
+ 			// that crossed the link, not the progress, which also counts blank blocks the fast protocol skips. A read of a
+ 			// few blocks is mostly round trips: too few to tell
+@@ -1174,6 +1188,10 @@ async function readRadio() {
+ 				img.bytes.fill(0xFF, IDDB_HEADER[0], IDDB_HEADER[1]);
+ 			}
+ 			load(decode(img), `${c.radio.id}-codeplug`, { fromRadio: true, restricted });
++			// what the radio holds (null: this radio has no room for the file, so the editor doesn't know it)
++			c.dirFile = dirs?.file ?? null;
++			S.model.dirs = dirs ? dirsFrom(dirs.file) : null;
++			refresh();
+ 			c.dbKnown = !db || readDb;
+ 			S.iddbSkipped = db && !readDb ? { count: db.count, bytes: dbBytes, seconds } : null;
+ 			if (S.iddbSkipped) refresh();
+@@ -1238,6 +1256,24 @@ async function offerUpdate(c) {
+ 	}, () => {}, { cancel: t("editor.update.later") });
+ }
+ 
++// What a write does to the radio's network directories' file (dmr-networks.md 4): null when nothing (the model doesn't
++// know it, or the radio has no room: said), else {want, plan}. Not over a DMR ID database that runs into its area
++async function planDirs(c, file, iddb) {
++	const want = dirsFile(S.model.dirs);
++	if (want === undefined) return null;
++	const base = c.transport.dirBase;
++	if (base === null) {
++		if (want) say(t("editor.nxdn.no_room", { radio: c.radio.name }), "warn");
++		return null;
++	}
++	const top = iddb ? idDbEnd(file.bytes) : dbHeader(c.image.bytes) ? idDbEnd(c.image.bytes) : 0;
++	if (top > base) {
++		say(t("editor.nxdn.iddb_overlap"), "warn");
++		return null;
++	}
++	return { want, plan: await c.transport.planDirs(want, c.dirFile ?? null) };
++}
++
+ function writeRadio() {
+ 	return exclusive(planWrite);
+ }
+@@ -1283,18 +1319,21 @@ async function planWrite() {
+ 		const kept = keepIdentity(file, c.image);
+ 		const differs = IDENTITY.some(([a, b]) => kept.bytes.subarray(a, b).some((x, i) => x !== file.bytes[a + i]));
+ 		const plans = { file: await c.transport.plan(file, c.image, { iddb }) };
++		stage = "plan directories";
++		const dirs = await planDirs(c, file, iddb);
+ 		plans.kept = differs ? await c.transport.plan(kept, c.image, { iddb }) : plans.file;
+ 		let keep = keepPref() && differs;
+ 		const choice = () => (keep ? { want: kept, ...plans.kept } : { want: file, ...plans.file });
+-		diag.note("write plan", { bytes: choice().bytes, sectors: choice().plan.length, iddb, keep });
++		diag.note("write plan", { bytes: choice().bytes, sectors: choice().plan.length, iddb, keep, dirPages: dirs?.plan.pages ?? null });
+ 		const prepared = c.prepared ? `${t("editor.storage.done", { radio: c.radio.name })} ` : "";
+ 		c.prepared = false;
+ 		// by the plan, not its bytes: a block written blank counts no bytes
+-		if (!choice().plan.length) return say(prepared + t("editor.write_nothing", { radio: c.radio.name }), "ok");
++		if (!choice().plan.length && !dirs?.plan.pages) return say(prepared + t("editor.write_nothing", { radio: c.radio.name }), "ok");
+ 		const summary = h("p", {});
+ 		const summarize = () => {
+-			const { bytes } = choice();
+-			const text = [t("editor.write_summary", { radio: c.radio.name, bytes: fmtNum(bytes), seconds: estimate(bytes, c.cable, choice().blocks) })];
++			const bytes = choice().bytes + (dirs?.plan.bytes || 0);
++			const text = [t("editor.write_summary", { radio: c.radio.name, bytes: fmtNum(bytes), seconds: estimate(bytes, c.cable, (choice().blocks || 0) + (dirs?.plan.pages || 0)) })];
++			if (dirs?.plan.pages) text.push(t("editor.nxdn.write_summary", { n: dirs.plan.pages }));
+ 			if (iddb) text.push(t(c.transport.fast ? "editor.write_iddb_fast" : "editor.write_iddb", { n: dbHeader(file.bytes)?.count ?? 0 }));
+ 			if (older) text.push(t("editor.write_iddb_older"));
+ 			if (older?.dropped) text.push(t("editor.write_iddb_cut", { dropped: fmtNum(older.dropped) }));
+@@ -1315,7 +1354,7 @@ async function planWrite() {
+ 		}
+ 		dialog(t("editor.write"), body, t("editor.write"), (close) => {
+ 			close();
+-			writeChosen(c, choice(), iddb, prepared, editBase);
++			writeChosen(c, choice(), iddb, prepared, editBase, dirs);
+ 		});
+ 	} catch (e) {
+ 		await fail(stage, e);
+@@ -1346,7 +1385,7 @@ function keepPref(v) {
+ 	return !!v;
+ }
+ 
+-function writeChosen(c, { want }, iddb, prepared, editBase) {
++function writeChosen(c, { want }, iddb, prepared, editBase, dirs = null) {
+ 	return exclusive(async () => {
+ 		let step = "write codeplug";
+ 		try {
+@@ -1355,6 +1394,11 @@ function writeChosen(c, { want }, iddb, prepared, editBase) {
+ 				const r = await c.transport.write(want, iddb && !c.transport.fast ? null : c.image, { iddb, signal, progress: (n, total) => bar.set(n, total, t("editor.progress.write")) });
+ 				step = "verify codeplug";
+ 				await c.transport.verify(want, r.plan, { progress: (n, total) => bar.set(n, total, t("editor.progress.verify")) });
++				// the directories before the radio reloads the codeplug, so it reads the new file
++				if (dirs?.plan.pages) {
++					step = "write directories";
++					await c.transport.writeDirs(dirs.plan, { signal, progress: (n, total) => bar.set(n, total, t("editor.nxdn.writing")) });
++				}
+ 				step = "finish write";
+ 				await c.transport.finish();
+ 				return r;
+@@ -1362,13 +1406,18 @@ function writeChosen(c, { want }, iddb, prepared, editBase) {
+ 			diag.note("write done", { bytes: res.bytes, sectors: res.sectors });
+ 			c.image = want.clone();
+ 			if (iddb) c.dbKnown = true;
++			if (dirs) {
++				// the file now on the radio: the next write compares it as read, and sends nothing for it
++				c.dirFile = dirs.want;
++				if (S.model.dirs) S.model.dirs = { ...S.model.dirs, raw: dirs.want };
++			}
+ 			S.iddbChanged = false;
+ 			S.model.base = editBase ?? want;
+ 			S.areaSource = c;
+ 			S.model.iddb = dbHeader(want.bytes);	// format N when it went to a radio that reads only that
+ 			S.dirty = false;
+ 			refresh();
+-			say(prepared + t("editor.write_done", { radio: c.radio.name, bytes: fmtNum(res.bytes) }), "ok", { offerSupport: true });
++			say(prepared + t("editor.write_done", { radio: c.radio.name, bytes: fmtNum(res.bytes + (dirs?.plan.bytes || 0)) }), "ok", { offerSupport: true });
+ 		} catch (e) {
+ 			await fail(step, e);
+ 		}
+diff --git a/static/js/editor/networksview.js b/static/js/editor/networksview.js
+index 70588de..86865ba 100644
+--- a/static/js/editor/networksview.js
++++ b/static/js/editor/networksview.js
+@@ -26,6 +26,7 @@ const netName = (t) => (r, k, v) => {
+ const tag = (t) => (r, k, v) => {
+ 	v = String(v ?? "").trim().toUpperCase();
+ 	if (v && !tagValid(v)) return t("editor.net.err_tag");
++	if (v === "NXDNID") return t("editor.nxdn.tag_reserved");
+ 	r[k] = v;
+ };
+ const favorites = (t) => (r, k, v) => {
+diff --git a/static/js/editor/nxdnview.js b/static/js/editor/nxdnview.js
+new file mode 100644
+index 0000000..ab17be5
+--- /dev/null
++++ b/static/js/editor/nxdnview.js
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// The codeplug editor's NXDN ID list (DM32-nxdn-p25 docs/spec/dmr-networks.md 4.1), on the ID databases tab under the
++// DMR ID database: names for NXDN callers from radioid.net's NXDN list (nxdn.csv), a file the user chooses. NXDN unit
++// IDs (1-65535) are numbered apart from DMR IDs, so the list is a directory of its own (tag NXDNID) in the network
++// directories' file (netdir.js), which the firmware built with --extension networks reads. It goes to the radio with
++// a write; a codeplug file doesn't carry it.
++
++import { readNxdnIds, newReport, withDirectory, findDir, textOf, DirError, NXDN_ID_TAG } from "../codeplug/netdir.js";
++
++function pickFile(then) {
++	const input = document.createElement("input");
++	input.type = "file";
++	input.accept = ".csv,.txt";
++	input.addEventListener("change", async () => {
++		const f = input.files?.[0];
++		if (f) then(f.name, await f.text());
++	});
++	input.click();
++}
++
++// The first IDs as the radio shows them: "1001 QX1ABC Ann, 1002 …"
++const preview = (records, n = 3) => records.slice(0, n).map(([id, name]) => `${id} ${textOf(name)}`).join(", ") + (records.length > n ? ", …" : "");
++
++// Put (or with records null, take out) the list as one undoable change
++function apply(api, label, records) {
++	const { t, change, say, model: m } = api;
++	let next;
++	try {
++		next = withDirectory(m.dirs, NXDN_ID_TAG, records && { kind: 0, strings: 1, records });
++	} catch (e) {
++		if (!(e instanceof DirError)) throw e;
++		return say(t(`editor.nxdn.err.${e.code}`, e.params), "bad");
++	}
++	change(label, () => {
++		m.dirs = next;
++	});
++}
++
++export function nxdnSection(api) {
++	const { t, h, button, dialog, model: m } = api;
++	const d = findDir(m.dirs, NXDN_ID_TAG);
++	const pick = () => pickFile((fileName, text) => {
++		const report = newReport();
++		const records = readNxdnIds(text, { report });
++		if (!records.length)
++			return dialog(t("editor.nxdn.title"), [h("p", { class: "notice bad" }, t("editor.nxdn.no_ids", { file: fileName }))], t("editor.close"), (close) => close());
++		const body = [
++			h("p", {}, t("editor.nxdn.summary", { file: fileName, n: records.length })),
++			h("p", { class: "small" }, preview(records, 5)),
++			report.unread ? t("editor.nxdn.unread", { n: report.unread }) : null,
++			report.cut ? t("editor.nxdn.cut", { n: report.cut }) : null,
++			report.replaced ? t("editor.nxdn.replaced", { n: report.replaced }) : null,
++			d ? h("p", { class: "small muted" }, t("editor.nxdn.replace", { n: d.records.length })) : null,
++			m.dirs ? null : t("editor.nxdn.unknown"),
++		].filter(Boolean).map((x) => (typeof x === "string" ? h("p", { class: "notice warn small" }, x) : x));
++		dialog(t("editor.nxdn.title"), body, t("editor.net.import"), (close) => {
++			close();
++			apply(api, t("editor.nxdn.undo_import"), records);
++		});
++	});
++	return h("section", { class: "ed-nxdn" },
++		h("h3", {}, t("editor.nxdn.title")),
++		h("p", { class: "small" }, t("editor.nxdn.lead")),
++		h("p", {}, d ? t("editor.nxdn.count", { n: d.records.length }) : h("span", { class: "muted" }, t("editor.nxdn.none")),
++			d ? h("span", { class: "small muted" }, ` · ${preview(d.records)}`) : null),
++		h("div", { class: "rid-row" },
++			button(t("editor.nxdn.choose"), pick),
++			d ? button(t("editor.nxdn.remove"), () => apply(api, t("editor.nxdn.undo_remove"), null), { quiet: true, danger: true }) : null),
++		m.dirs ? null : h("p", { class: "notice warn small" }, t("editor.nxdn.unknown")));
++}
+diff --git a/static/js/editor/undo.js b/static/js/editor/undo.js
+index a9c58db..2eec9ea 100644
+--- a/static/js/editor/undo.js
++++ b/static/js/editor/undo.js
+@@ -4,7 +4,7 @@
+ // a shallow copy of every record. Records hold plain values and references to other records (never shared arrays),
+ // so restoring the copies into the same objects brings back the codeplug exactly, references included. The image
+ // under the model (base, which holds the DMR ID database) is kept by reference: a change to it puts a new image in
+-// place, never edits the old one.
++// place, never edits the old one. The network directories (dirs, netdir.js) likewise: an edit puts a new object in place.
+ 
+ const TABLES = ["channels", "zones", "contacts", "rxLists", "dtmfContacts", "aprs", "systems", "networks"];
+ const LIMIT = 100;
+@@ -17,7 +17,7 @@ function snapshot(m) {
+ 		for (const r of tables[t]) objects.set(r, copy(r));
+ 	}
+ 	for (const v of m.vfo) if (v) objects.set(v, copy(v));
+-	return { tables, objects, general: { ...m.general }, modeSettings: { ...m.modeSettings }, base: m.base, iddb: m.iddb };
++	return { tables, objects, general: { ...m.general }, modeSettings: { ...m.modeSettings }, base: m.base, iddb: m.iddb, dirs: m.dirs };
+ }
+ 
+ function copy(r) {
+@@ -36,6 +36,7 @@ function restore(m, s) {
+ 	m.modeSettings = { ...s.modeSettings };
+ 	m.base = s.base;
+ 	m.iddb = s.iddb;
++	m.dirs = s.dirs;
+ }
+ 
+ export class History {
