@@ -680,6 +680,10 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-room-memory.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'p25-trunk-manual-hold.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'wiresx-status-confirmation.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-directory.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-reply-diagnostics.patch', cwd=tree)
+	if not args.p25_phase2:
+		run('git', 'apply', '--binary', PATCH_DIR / 'dm32-ysf-budget.patch', cwd=tree)
 	# Host UI simulator: uiSim --live (a script a line, the screen after each) and uiSimAll, every mode in the Bubble UI,
 	# for tools/ui_live.py
 	run('git', 'apply', '--binary', PATCH_DIR / 'sim-live.patch', cwd=tree)
