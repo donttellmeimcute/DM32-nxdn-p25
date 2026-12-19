@@ -19,7 +19,8 @@ static char panel[8][40];
 static unsigned pos, polls, ticks, waits, closes;
 static const char *cfg;
 static uint8_t inbuf[36*320];
-static uint8_t outbuf[100000];
+static uint8_t outbuf[256000];
+static unsigned input_size=sizeof inbuf;
 static unsigned input_n,output_n;
 #include <stdbool.h>
 static bool replay,occupied;
@@ -32,14 +33,14 @@ static int open_cfg(const char *name,int flags)
         return 3;
     }
     assert(flags==ICAP_O_READ);
-    if (!strcmp(name,"DVIN.PCM")) { input_n=0; return 2; }
+    if (!strcmp(name,"DVIN.PCM") || !strcmp(name,"DVIN.AMB")) { input_n=0; return 2; }
     assert(!strcmp(name,"DV705.CFG") || !strcmp(name,"DVFILE.CFG"));
     return 1;
 }
 static int read_cfg(int fd,void *p,uint32_t size)
 {
     if (fd==2) {
-        unsigned n=sizeof inbuf-input_n;
+        unsigned n=input_size-input_n;
         if (n>size) n=size;
         memcpy(p,inbuf+input_n,n);
         input_n+=n;
@@ -132,6 +133,35 @@ static void run(const char *path,const char *settings)
     assert(munmap(image,len)==0);
 #endif
 }
+static void file_trials(void)
+{
+    static const char *const modes[]={"DMR","N48","N96","P2","P2"};
+    static const unsigned lengths[]={1,12,18,60,73,180};
+    for (unsigned m=0;m<5;m++) {
+        char settings[160];
+        unsigned slot=m==4;
+        snprintf(settings,sizeof settings,"mode=%s\nsrc=4321\ngroup=1234\ncc=1\nran=1\n"
+                 "slot=%u\nwacn=0xBEE00\nsysid=0x3A5\nnac=0x293\n",modes[m],slot);
+        for (unsigned k=0;k<sizeof lengths/sizeof lengths[0];k++) {
+            unsigned words=lengths[k];
+            input_size=words*9;
+            FILE *in=fopen("build/input.amb","rb");
+            assert(in && !fseek(in,words==60?0:60*9,SEEK_SET));
+            assert(fread(inbuf,1,input_size,in)==input_size && !fclose(in));
+            run("build/DVFILE.APP",settings);
+            assert(!strcmp(panel[4],"DVOUT.BB ready") && output_n && output_n%4==0);
+            if (m>=3) assert(output_n%960==0);
+            if (!m) assert(output_n==1920u*(4+6*((words+6+17)/18)));
+            char path[80];
+            snprintf(path,sizeof path,"build/%s-%u-%u.bb",modes[m],slot,words);
+            FILE *f=fopen(path,"wb");
+            assert(f && fwrite(outbuf,1,output_n,f)==output_n && !fclose(f));
+        }
+        input_size=10;
+        run("build/DVFILE.APP",settings);
+        assert(!strcmp(panel[4],"Incomplete - discard file"));
+    }
+}
 int main(void)
 {
     setbuf(stdout,NULL);
@@ -158,6 +188,7 @@ int main(void)
         assert(!strcmp(panel[2],test?"Voice blocks 40":"Voice blocks 36"));
         replay=false;
     }
+    file_trials();
 #ifdef NATIVE_TEST
     puts("ICAP service test passed");
 #else

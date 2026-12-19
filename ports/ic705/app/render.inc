@@ -33,6 +33,7 @@ static int read_block(int fd,uint8_t *dst,unsigned need)
     }
     return (int)n;
 }
+#include "p2_file.inc"
 int app_main(const struct icap_svc *svc)
 {
     icap_use(svc);
@@ -40,8 +41,8 @@ int app_main(const struct icap_svc *svc)
     icap_clear();
     icap_set_line(0,"XE1POC TX FILE / RF OFF");
     dv_config c={.mode=DV_COUNT};
-    if (!config(&c,"DVFILE.CFG") || c.mode>=P2) {
-        icap_set_line(1,"Check DVFILE.CFG (no P2)"); return stay();
+    if (!config(&c,"DVFILE.CFG")) {
+        icap_set_line(1,"Check DVFILE.CFG"); return stay();
     }
     bool full=c.mode==P1 || c.mode==VW;
     int exists=icap_open("DVOUT.BB",ICAP_O_READ);
@@ -55,8 +56,9 @@ int app_main(const struct icap_svc *svc)
     used=0;
     unsigned count=0;
     dv_imbe_init(&imbe);
-    bool ok=dv_begin(&tx,&c,file_samples,NULL);
-    while (ok) {
+    tx.total=0;
+    bool ok=c.mode==P2?p2_file(&c,input,&count):dv_begin(&tx,&c,file_samples,NULL);
+    while (ok && c.mode!=P2) {
         int16_t pcm[160]={0};
         uint8_t word[11];
         if (icap_should_stop()) { ok=false; break; }
@@ -68,7 +70,7 @@ int app_main(const struct icap_svc *svc)
         if (++count%25==0) metric(2,"Input blocks",count);
         icap_yield();
     }
-    ok=ok && count && dv_end(&tx) && flush_file();
+    ok=ok && count && (c.mode==P2 || dv_end(&tx)) && flush_file();
     if (icap_close(input)<0) ok=false;
     if (icap_close(output)<0) ok=false;
     metric(2,"Input blocks",count);

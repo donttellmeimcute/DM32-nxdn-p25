@@ -21,21 +21,26 @@ jobs:
       - name: Install the GNU Arm bare-metal compiler
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user python3-scipy
       - name: Build host and Cortex-A9 libraries
         run: make -j2 all build/arm/libdv.a
       - name: Verify modem and build ICAP applications
         run: |
-          make -j2 test arm
+          make -j2 test arm build/p2-relay
+          sha256sum build/*.bb > build/native.sha256
+          rm build/*.bb
           make emulate
-          mkdir -p build/package/IC-705/Apps
+          sha256sum -c build/native.sha256
+          /usr/bin/python3 tools/interop.py
+          mkdir -p build/package/IC-705/Apps build/package/bench
+          cp build/{*.bb,input.amb,words.txt,p2down.s16,p2down.txt} build/package/bench/
           cp build/*.APP sd/*.CFG build/package/IC-705/Apps/
           cp README.md LICENSE build/package/
           cp third_party/icap/LICENSE build/package/ICAP-LICENSE.txt
           cp third_party/radiofoundry/LICENSE build/package/MIT.txt
           cp third_party/radiofoundry/{AUTHORS,CONTRIBUTORS,LICENSES/ISC.txt} build/package/
           python3 tools/package.py
-          cd build/package && sha256sum IC-705/Apps/* source.zip > SHA256SUMS
+          cd build/package && sha256sum IC-705/Apps/* source.zip bench/* > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: IC705-XE1POC-lab

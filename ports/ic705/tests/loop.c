@@ -17,8 +17,11 @@ static void receive(void *ctx,const uint8_t *w,unsigned n,uint8_t errors)
 {
     (void)ctx;
     if (r.c.mode==P2) return;
-    if (received<60) {
-        uint8_t expected[11]; memcpy(expected,words[received],n);
+    unsigned start=r.c.mode==DMR?6:0;
+    if (r.c.mode==DMR && (received<start || received>=start+60)) {
+        assert(n==9 && !memcmp(w,p2_silence_vcw,9));
+    } else if (received<start+60) {
+        uint8_t expected[11]; memcpy(expected,words[received-start],n);
         if (r.c.mode==P1) expected[10]=(expected[10]&254u)|(received&1u);
         if (memcmp(w,expected,n)) mismatch++;
     }
@@ -67,9 +70,9 @@ static void loop(dv_mode mode,unsigned scale)
     assert(dv_end(&t));
     int16_t tail[160]={0};
     dv_samples(&r,tail,160,t.total*125u);
-    assert(received==(mode==P1?63u:60u) && !mismatch && !r.gaps);
+    assert(received==(mode==P1?63u:mode==DMR?72u:60u) && !mismatch && !r.gaps);
     if (size==11) assert(nonzero>0);
-    if (mode==DMR) assert(r.frames==24 && !r.rejected);
+    if (mode==DMR) assert(r.frames==28 && !r.rejected);
     if (mode==DN || mode==VW) assert(!memcmp(r.call,"XE1POC",6));
     else assert(r.src==c.src && r.group==c.group);
     printf("%s scale=%u samples=%u metadata=%u voice=%u delta=%u src=%u group=%u call=%s nonzero=%u rejected=%u\n",
@@ -102,7 +105,7 @@ int main(void)
     phase2rx();
     for (int i=DN;i<P2;i++) {
         unsigned got=bench_loop((dv_mode)i,NULL);
-        assert(got==(i<=VW?40u:36u));
+        assert(got==(i<=VW?40u:i==DMR?54u:36u));
     }
     for (unsigned i=0;i<2;i++) {
         unsigned bursts=bench_p2(i,NULL);

@@ -33,7 +33,7 @@ int app_main(const struct icap_svc *svc)
     for (int i=0;i<P2;i++) {
         if (poll()) return 0;
         unsigned words=bench_loop((dv_mode)i,poll);
-        if (words!=(i<=VW?40u:36u)) ok=false;
+        if (words!=(i<=VW?40u:i==DMR?54u:36u)) ok=false;
         metric(i+1,names[i],words);
     }
     unsigned a=bench_p2(0,poll);

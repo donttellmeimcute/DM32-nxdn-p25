@@ -131,6 +131,9 @@ bool dv_begin(dv_tx *t,const dv_config *c,dv_sink sink,void *ctx)
             if (!emit(t,z,muted,240)) return false;
         }
         for (unsigned i=0;i<3;i++) if (!dslot(t,true,false)) return false;
+        // Give a receiver two bursts (A and B) to qualify the colour code
+        // before the first user word. Keep the normal embedded LC cycle.
+        for (unsigned i=0;i<6;i++) if (!dv_push(t,p2_silence_vcw,9)) return false;
         return true;
     }
     if (c->group>65535) return false;
@@ -152,6 +155,17 @@ bool dv_begin(dv_tx *t,const dv_config *c,dv_sink sink,void *ctx)
         uint8_t lead[36];
         memset(lead,0x5f,sizeof lead);
         if (!modulate(t,lead,0,144,false)) return false;
+    } else {
+        // First send the preamble, then repeat the complete SACCH/VCALL
+        // header without restarting the pulse shaper. drain() sends the
+        // second copy and hands off to the first voice superframe.
+        uint16_t first, n=nxdn_call_tx_ready(&t->n,&first);
+        if (n!=NXDN_PREAMBLE_SYMS ||
+            !modulate(t,nxdn_call_tx_syms(&t->n),first,n,false)) return false;
+        nxdn_call_tx_sent(&t->n,n);
+        n=nxdn_call_tx_ready(&t->n,&first);
+        if (n!=NXDN_FRAME_SYMS ||
+            !modulate(t,nxdn_call_tx_syms(&t->n),first,n,false)) return false;
     }
     return drain(t);
 }
@@ -185,7 +199,9 @@ bool dv_end(dv_tx *t)
         else nxdn_call_tx_end(&t->n,p2_silence_vcw);
         ok=drain(t) && (m==P1?p25_call_tx_done(&t->p):nxdn_call_tx_done(&t->n));
     } else {
-        while (t->count && ok)
+        // Finish A..F before the terminator so it cannot be mistaken for
+        // another burst of voice. Pad only with valid AMBE+2 silence.
+        while (ok && (t->count || (m==DMR && t->phase)))
             ok=m==VW?dv_push(t,imbe_silence,11):dv_push(t,p2_silence_vcw,9);
         if (m==DMR) ok=ok && dslot(t,true,true);
         else ok=ok && yframe(t,ysf_tx_total_frames(&t->y)-1);

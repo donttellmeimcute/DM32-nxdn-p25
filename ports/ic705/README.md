@@ -6,7 +6,7 @@ Port experimental de la capa de banda base del proyecto de lyra XE1POC para el I
 
 1. En una computadora, descomprime `source.zip`. Dentro de `XE1POC-705`, ejecuta `make test` en Linux con GCC y Make. No necesitas radio, conexión a una red ni hardware SDR.
 2. En un IC‑705 que **ya tenga** el [firmware de SQ6EMM compatible con ICAP](https://sq6emm.github.io/icom-custom-firmware/) y su paquete de aplicaciones de la misma versión y región, respalda la tarjeta y agrega el contenido de `IC-705/Apps/` a la carpeta homónima. Conserva los archivos existentes del entorno. No mezcles archivos de E y J.
-3. Abre **MENU → SET → Apps → DVBENCH**. La prueba se ejecuta en memoria. Espera `RAM PASS / RF OFF`, con 40 bloques en DN y VW, 36 en DMR, N48, N96 y P1, y 18 ráfagas de subida simuladas en P2. STOP sale de la aplicación.
+3. Abre **MENU → SET → Apps → DVBENCH**. La prueba se ejecuta en memoria. Espera `RAM PASS / RF OFF`, con 40 bloques en DN y VW, 54 en DMR contando el silencio, 36 en N48, N96 y P1, y 18 ráfagas de subida simuladas en P2. STOP sale de la aplicación.
 
 El objetivo de referencia es SQ6EMM 20261204v17. La imagen regional, el entorno ICAP y el firmware de Icom quedan fuera del paquete. No copies estos archivos en lugar de los BIN de BI1BIF. El firmware de fábrica no ofrece este cargador. La prueba de ARM usa servicios simulados. No comprueba la memoria disponible en el equipo, el ancho de banda de su audio FM ni la calidad de la señal recibida.
 
@@ -33,13 +33,37 @@ Esta aplicación permite verificar un mensaje propio. Haz la prueba con la tarje
 | Modo | Entrada |
 | --- | --- |
 | P1, VW | `DVIN.PCM` de voz mono a 8 kHz, entero de 16 bits con signo, little-endian, sin cabecera. El codificador IMBE se ejecuta dentro de la aplicación. |
-| DN, DMR, N48, N96 | `DVIN.AMB` con bloques AMBE+2 de 9 bytes en orden de aire DMR, 20 ms cada uno, ya codificados y con FEC. |
+| DN, DMR, N48, N96, P2 | `DVIN.AMB` con bloques AMBE+2 de 9 bytes en orden de aire DMR, 20 ms cada uno, ya codificados y con FEC. |
 
 Para preparar voz desde un WAV con FFmpeg usa `ffmpeg -i voz.wav -ac 1 -ar 8000 -f s16le DVIN.PCM`. Usa un archivo corto. El límite de la prueba es de 30 000 bloques. Ajusta el indicativo y los identificadores del archivo de configuración para tu banco. Los identificadores incluidos son de ejemplo.
 
 Abre **DVFILE**. Produce `DVOUT.BB` con pares little-endian a 8 kHz. Cada par contiene desviación instantánea en cuartos de Hz (int16) y envolvente de amplitud (uint16 de 0 a 65535). El resultado son datos para instrumentación. No es audio de micrófono, un archivo para flashear ni una entrada calibrada para el transmisor. Retira el resultado antes de repetir. Si se interrumpe la prueba descarta el archivo parcial. La envolvente DMR representa las guardas de un modelo de laboratorio.
 
-P2 no se genera desde un archivo sin temporización. `src/phase2.c` integra la sesión del proyecto DM32 con la concesión de canal, el destino, la identidad y el reloj de ranura. La prueba en RAM proporciona estado sintético de una asignación, evalúa ambos canales, verifica las guardas y comprueba que una concesión cifrada, una sintonía incorrecta o un reloj vencido no produzcan salida. No hay registro ni afiliación a redes reales.
+En DMR se envían dos ráfagas de silencio AMBE+2 para que el receptor confirme el código de color. La última supertrama se completa hasta F antes del terminador. Este silencio ocupa tiempo adicional. En NXDN48 y NXDN96 se repite la cabecera VCALL completa sin repetir el preámbulo ni reiniciar el modulador.
+
+Al seleccionar `mode=P2` en DVFILE, usa `DVIN.AMB`, elige `slot=0` o `slot=1` y conserva los campos de ejemplo de DVFILE.CFG para el banco. El archivo de salida comienza en la ranura física cero. Incluye los tiempos sin emisión, las rampas, señalización y voz H-CPM de subida. El reloj, la asignación y los acuses de la estación son simulados y solo existen en el generador de archivos. La prueba en RAM sigue verificando los rechazos por reloj vencido, sintonía incorrecta y concesión cifrada. No hay afiliación a una red real.
+
+## Validación con DSD-neo
+
+En Linux, con GCC, Make, Python 3, NumPy y SciPy, ejecuta desde la raíz del código extraído de source.zip lo siguiente.
+
+```sh
+make -j2 test build/p2-relay
+python3 tools/interop.py --dsd /ruta/a/dsd-neo
+```
+
+Con el paquete de Actions puedes añadir `--bb /ruta/a/bench` para probar las salidas de DVFILE.APP ejecutado por QEMU. La prueba sin `--dsd` comprueba la forma de onda de subida en memoria. Los registros y WAV se escriben en `build/interop`. Cada ejecución usa seis longitudes de 1, 12, 18, 60, 73 y 180 bloques. La de 60 repite el patrón inicial. Las demás usan una secuencia distinta de parámetros de voz sintéticos. Se comprueban los bloques de usuario y el silencio de relleno por separado. La prueba mide datos, sin medir inteligibilidad.
+
+| Caso | Opciones ensayadas en DSD-neo 2.14.1, revisión 6d2f612 |
+| --- | --- |
+| DMR directo | `-fr -l` |
+| NXDN48 | `-fi -l` |
+| NXDN96 | `-fn -m4 -l` activa la búsqueda de temporización. También funciona `-fa -l`. Con `-fn -l` sin búsqueda el vector de control no sincronizó. |
+| P25 Fase 2 | `-f2 -X BEE003A5293 -mc -l` para el discriminador de prueba |
+
+- **Bajada P2**. Se conserva intacto el vector de 8 kHz. Al convertir a 48 kHz se suaviza el WAV con el filtro simétrico [1, 0, 2, 0, 1] / 4. La comparación de los 80 bloques de la llamada del grupo 1234 se hace también sin ese filtro. Se registran por separado los bloques que DSD-neo genera después de MAC_END_PTT en el slot 1 al llegar al final del archivo.
+- **Subida P2**. Se conserva el intento directo y se registra su resultado incluso cuando DSD-neo no sincroniza. El verificador local recupera los símbolos de las muestras de frecuencia con temporización conocida, comprueba la envolvente, los pilotos, DUID, CRC, paridad de señalización, identificadores y los bloques AMBE+2 completos. Comparte rutinas de protocolo con el proyecto. La segunda prueba entrega únicamente los símbolos recuperados a un simulador de sitio que genera una bajada digital con ISCH. DSD-neo recibe esa bajada. Los archivos `direct` y `relay` son pruebas distintas. La segunda es indirecta y no certifica la recepción de H-CPM por una estación real.
+- **Actions**. Compara los archivos BB generados en la computadora y en ARM emulado, y prueba la subida local. DSD-neo se ejecuta por separado. El ejecutable del decodificador se obtiene del [proyecto original](https://github.com/arancormonk/dsd-neo).
 
 ## Compilación y límites
 
