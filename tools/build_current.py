@@ -680,6 +680,10 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-room-memory.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'p25-trunk-manual-hold.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'wiresx-status-confirmation.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-directory.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-reply-diagnostics.patch', cwd=tree)
+	if not args.p25_phase2:
+		run('git', 'apply', '--binary', PATCH_DIR / 'dm32-ysf-budget.patch', cwd=tree)
 	# Recent on every digital mode (CONFIG_RECENT_ALL_MODES, on by default): P25, NXDN, YSF, D-STAR and M17 calls heard
 	# and our own calls in the one Recent list, and Home's last calls on tall screens
 	run('git', 'apply', '--binary', PATCH_DIR / 'recent-all-modes.patch', cwd=tree)
