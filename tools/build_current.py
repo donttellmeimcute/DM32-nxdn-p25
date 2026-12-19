@@ -684,6 +684,9 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-reply-diagnostics.patch', cwd=tree)
 	if not args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'dm32-ysf-budget.patch', cwd=tree)
+	# DM-32 start task: room for what LTO inlines into it (the full image had 0 bytes past stack-check's margin, the DMR
+	# and FM preset with --lto 44 bytes short)
+	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-lto-start-stack.patch', cwd=tree)
 	if args.extended_fm or args.extended_tx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)
 	if args.extended_tx:
