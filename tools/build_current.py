@@ -680,6 +680,10 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-room-memory.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'p25-trunk-manual-hold.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'wiresx-status-confirmation.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-directory.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-wiresx-reply-diagnostics.patch', cwd=tree)
+	if not args.p25_phase2:
+		run('git', 'apply', '--binary', PATCH_DIR / 'dm32-ysf-budget.patch', cwd=tree)
 	# Bubble UI: lists with a body or a header (Find, Roaming, My radio, messages, questions) as bubbles too; a
 	# smaller face for characters the large faces lack; scroll marks clear of the title; values only the room labels leave
 	run('git', 'apply', '--binary', PATCH_DIR / 'ui-bubble-lists.patch', cwd=tree)
