@@ -1,24 +1,50 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 lyra XE1POC
-// QEMU-only ICAP test harness for the two applications built by this checkout.
+// QEMU-only ICAP test harness for the applications built by this checkout.
 #include "icap.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef NATIVE_TEST
+int bench_main(const struct icap_svc *);
+int file_main(const struct icap_svc *);
+int monitor_main(const struct icap_svc *);
+#else
 #include <sys/mman.h>
+#endif
 #include "p2_selftest_wave.inc"
 
 static char panel[8][40];
 static unsigned pos, polls, ticks, waits, closes;
 static const char *cfg;
+static uint8_t inbuf[36*320];
+static uint8_t outbuf[100000];
+static unsigned input_n,output_n;
+#include <stdbool.h>
+static bool replay,occupied;
 static int open_cfg(const char *name,int flags)
 {
-    assert(!strcmp(name,"DV705.CFG") && flags==ICAP_O_READ);
+    if (!strcmp(name,"DVOUT.BB")) {
+        if (flags==ICAP_O_READ) return occupied?4:ICAP_E_IO;
+        assert(flags==ICAP_O_WRITE && !occupied);
+        output_n=0;
+        return 3;
+    }
+    assert(flags==ICAP_O_READ);
+    if (!strcmp(name,"DVIN.PCM")) { input_n=0; return 2; }
+    assert(!strcmp(name,"DV705.CFG") || !strcmp(name,"DVFILE.CFG"));
     return 1;
 }
 static int read_cfg(int fd,void *p,uint32_t size)
 {
+    if (fd==2) {
+        unsigned n=sizeof inbuf-input_n;
+        if (n>size) n=size;
+        memcpy(p,inbuf+input_n,n);
+        input_n+=n;
+        return n;
+    }
     assert(fd==1);
     unsigned n=strlen(cfg);
     if (n>size) n=size;
@@ -26,7 +52,13 @@ static int read_cfg(int fd,void *p,uint32_t size)
     memcpy(p,cfg,n); cfg+=n;
     return n;
 }
-static int close_cfg(int fd) { assert(fd==1); closes++; return 0; }
+static int close_cfg(int fd) { assert(fd>=1 && fd<=4); closes++; return 0; }
+static int write_out(int fd,const void *p,uint32_t n)
+{
+    assert(fd==3 && output_n+n<=sizeof outbuf);
+    memcpy(outbuf+output_n,p,n); output_n+=n;
+    return n;
+}
 static void line(int i,const char *s)
 {
     assert(i>=0 && i<8 && strlen(s)<sizeof panel[i]);
@@ -42,6 +74,15 @@ static int rate(void) { return 8000; }
 static int audio(int16_t *out,int n)
 {
     if (!pos && ticks==0) { ticks++; return ICAP_E_OVERRUN; }
+    if (replay) {
+        if (pos>=output_n/4+320) { ticks+=300; return 0; }
+        for (int j=0;j<n;j++,pos++) {
+            out[j]=0;
+            if (pos>=160 && pos-160<output_n/4) memcpy(out+j,outbuf+4*(pos-160),2);
+        }
+        ticks+=n/8;
+        return n;
+    }
     if (pos==sizeof p2_fixture) { ticks+=300; return 0; }
     if (n>36) n=36;
     if ((unsigned)n>sizeof p2_fixture-pos) n=sizeof p2_fixture-pos;
@@ -52,12 +93,15 @@ static int audio(int16_t *out,int n)
 static struct icap_svc svc={
     .abi_version=3,.radio_id=ICAP_RADIO_IC705,.size=sizeof svc,
     .set_line=line,.clear=clear,.should_stop=stop,.sleep_ms=pause_ms,.yield=yield_now,
-    .tick_ms=millis,.f_open=open_cfg,.f_read=read_cfg,.f_close=close_cfg,
+    .tick_ms=millis,.f_open=open_cfg,.f_read=read_cfg,.f_close=close_cfg,.f_write=write_out,
     .radio_state=state,.audio_rate=rate,.audio_read=audio
 };
 // No TX or network callbacks. The CI stage checks the CRC before this step.
 static void run(const char *path,const char *settings)
 {
+#ifdef NATIVE_TEST
+    icap_entry_t entry=strstr(path,"BENCH")?bench_main:strstr(path,"FILE")?file_main:monitor_main;
+#else
     struct icap_header h;
     FILE *file=fopen(path,"rb");
     assert(file && fread(&h,sizeof h,1,file)==1);
@@ -74,16 +118,19 @@ static void run(const char *path,const char *settings)
     }
     assert(fgetc(file)==EOF);
     fclose(file);
-    cfg=settings;
-    waits=polls=ticks=pos=closes=0;
     __builtin___clear_cache((char *)image,(char *)image+h.load_size);
     assert(h.entry_off<h.load_size);
     icap_entry_t entry=(icap_entry_t)(image+h.entry_off);
+#endif
+    cfg=settings;
+    waits=polls=ticks=pos=closes=0;
     assert(entry(&svc)==0);
-    assert(closes==(settings?1u:0u));
+    assert(closes==(!settings?0u:strstr(path,"DVFILE")?(occupied?2u:3u):1u));
     for (int i=0;i<8;i++) printf("%s / ",panel[i]);
     puts("STOP ok");
+#ifndef NATIVE_TEST
     assert(munmap(image,len)==0);
+#endif
 }
 int main(void)
 {
@@ -94,5 +141,26 @@ int main(void)
     assert(!strcmp(panel[2],"Voice blocks 80") && !strcmp(panel[6],"Last group/dest 1234"));
     run("build/DV705.APP","mode=P2\nslot=2");
     assert(!strcmp(panel[1],"Check DV705.CFG"));
+    for (unsigned i=0;i<sizeof inbuf;i+=2) {
+        int16_t sample=(int)((i*317u)%11000u)-5500;
+        memcpy(inbuf+i,&sample,2);
+    }
+    for (int test=0;test<2;test++) {
+        const char *settings=test?"mode=VW\ncallsign=XE1POC\n":"mode=P1\nsrc=4321\ngroup=1234\nnac=0x293\n";
+        run("build/DVFILE.APP",settings);
+        assert(!strcmp(panel[4],"DVOUT.BB ready") && output_n && output_n%4==0);
+        occupied=true;
+        run("build/DVFILE.APP",settings);
+        assert(!strcmp(panel[1],"DVOUT.BB already exists"));
+        occupied=false;
+        replay=true;
+        run("build/DV705.APP",settings);
+        assert(!strcmp(panel[2],test?"Voice blocks 40":"Voice blocks 36"));
+        replay=false;
+    }
+#ifdef NATIVE_TEST
+    puts("ICAP service test passed");
+#else
     puts("ICAP ARM test passed");
+#endif
 }

@@ -65,7 +65,9 @@ p2_session_result dv_p2_poll(p2_uplink_session *, const p2_slot_clock *,
 typedef void (*dv_voice)(void *, const uint8_t *, unsigned size, uint8_t errors);
 typedef struct {
     uint8_t history[132], seq;
-    unsigned pos, valid, wait;
+    unsigned pos, valid, wait, age;
+    int16_t audio[512];
+    unsigned write,filled;
     uint64_t sync;
     bool armed, voice;
 } dv_dmr;

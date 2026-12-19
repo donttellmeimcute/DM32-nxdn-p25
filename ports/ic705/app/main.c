@@ -44,7 +44,7 @@ int app_main(const struct icap_svc *svc)
     return stay();
 }
 #else
-static dv_rx monitor;
+
 static bool eq(const char *s,const char *t)
 {
     while (*s && *s==*t) { s++; t++; }
@@ -61,6 +61,15 @@ static bool setting(dv_config *c,char *line)
         for (int i=0;i<DV_COUNT;i++) if (eq(v,names[i])) { c->mode=(dv_mode)i; return true; }
         return false;
     }
+    if (eq(line,"callsign")) {
+        unsigned i=0;
+        while (v[i]) {
+            if (i>=10 || v[i]<33 || v[i]>126) return false;
+            c->callsign[i]=v[i]; i++;
+        }
+        c->callsign[i]=0;
+        return i!=0;
+    }
     unsigned base=10,val=0;
     if (*v=='0' && v[1]=='x') { base=16; v+=2; }
     if (!*v) return false;
@@ -75,14 +84,14 @@ static bool setting(dv_config *c,char *line)
     }
 #define SET(field,max) if (eq(line,#field) && val<=max) { c->field=val; return true; }
     SET(nac,4095) SET(wacn,1048575) SET(sysid,4095) SET(group,16777215)
-    SET(slot,1) SET(cc,15) SET(ran,63) SET(dgid,127) SET(narrow,1)
+    SET(src,16777214) SET(slot,1) SET(cc,15) SET(ran,63) SET(dgid,127) SET(narrow,1)
 #undef SET
     return false;
 }
-static bool config(dv_config *c)
+static bool config(dv_config *c,const char *name)
 {
     char buf[512];
-    int fd=icap_open("DV705.CFG",ICAP_O_READ);
+    int fd=icap_open(name,ICAP_O_READ);
     if (fd<0) return false;
     int n=0;
     while ((unsigned)n<sizeof buf) {
@@ -102,6 +111,10 @@ static bool config(dv_config *c)
     }
     return c->mode<DV_COUNT;
 }
+#ifdef FILE_TX
+#include "render.inc"
+#else
+static dv_rx monitor;
 static void display(void)
 {
     dv_rx *r=&monitor;
@@ -130,13 +143,14 @@ int app_main(const struct icap_svc *svc)
     dv_config c={.mode=DV_COUNT,.nac=P25_NAC_ANY};
     struct icap_radio state={0};
     uint32_t ts=0,last=icap_ticks()-250;
+    bool initialized=false;
     int16_t x[96];
     icap_clear();
     icap_set_line(0,"XE1POC MONITOR / RF TX OFF");
     if (icap_audio_rate()!=8000 || !ICAP_HAS(audio_read)) {
         icap_set_line(1,"8 kHz input unavailable"); return stay();
     }
-    if (!config(&c) || !dv_listen(&monitor,&c,0,NULL,NULL)) {
+    if (!config(&c,"DV705.CFG") || !dv_listen(&monitor,&c,0,NULL,NULL)) {
         icap_set_line(1,"Check DV705.CFG"); return stay();
     }
     icap_set_line(1,names[c.mode]);
@@ -145,9 +159,9 @@ int app_main(const struct icap_svc *svc)
         if (now-last>=250) {
             struct icap_radio current={0};
             if (icap_radio_state(&current)>=0) {
-                if (state.freq_hz!=current.freq_hz || state.mode!=current.mode || state.is_tx!=current.is_tx)
+                if (initialized && (state.freq_hz!=current.freq_hz || state.mode!=current.mode || state.is_tx!=current.is_tx))
                     dv_gap(&monitor);
-                state=current;
+                initialized=true; state=current;
             }
             display(); last=now;
         }
@@ -161,4 +175,5 @@ int app_main(const struct icap_svc *svc)
     }
     return 0;
 }
+#endif
 #endif

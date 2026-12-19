@@ -107,6 +107,8 @@ bool dv_listen(dv_rx *r,const dv_config *c,uint16_t scale,dv_voice out,void *ctx
     air_framer_init(&r->fr,mode,engine,r->hard,r->soft,P25_UNIT_SYMS_MAX);
     if (!air_softmodem_rx_open(&r->modem,&mode->profile,8000,scale,chunk,r)) return false;
     if (c->mode==DN || c->mode==VW) {
+        // The 8 kHz YSF tap already smooths the pulse. Extra averaging
+        // here costs the unprotected DN bits on back-to-back transitions.
         r->modem.gain*=r->modem.box;
         r->modem.box=1;
     }
@@ -124,8 +126,22 @@ void dv_gap(dv_rx *r)
 void dv_samples(dv_rx *r,const int16_t *x,uint16_t n,uint32_t ts)
 {
     if (!r || !x || !n) return;
+    if (r->c.mode==DMR && n>96) {
+        while (n) {
+            uint16_t k=n>96?96:n;
+            dv_samples(r,x,k,ts); ts+=125u*k; x+=k; n-=k;
+        }
+        return;
+    }
     if (r->running && r->next_us!=ts) dv_gap(r);
     r->running=true; r->next_us=ts+n*125u;
+    if (r->c.mode==DMR) {
+        for (uint16_t i=0;i<n;i++) r->d.audio[r->d.write++ & 511u]=x[i];
+        if (r->d.filled<512) {
+            r->d.filled+=n;
+            if (r->d.filled>512) r->d.filled=512;
+        }
+    }
     if (r->c.mode==P2) {
         p2_pcm_push(&r->p2,x,n,ts);
         if (!r->p2.rx.locked) r->clear=false;

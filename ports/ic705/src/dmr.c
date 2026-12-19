@@ -49,7 +49,42 @@ void dv_dmr_voice(uint8_t frame[33], const uint8_t words[5][11], uint8_t cc,
     }
     middle(frame,m);
 }
-static void burst(dv_rx *r)
+// The first 54 symbols precede the midpoint sync, farther back than the
+// regular demodulator's delay line. Retry a failed LC using the sync timing
+// and level over the saved discriminator samples. Both parity checks still apply.
+static bool reacquire(dv_dmr *d,uint32_t back,uint8_t *cc,uint8_t *kind,uint8_t *lc)
+{
+    if (back>25000u) return false;
+    int center=(int)((back*12u+62u)/125u);
+    for (int shift=-18;shift<=18;shift+=2) {
+        int last=center+shift;
+        if (last<12 || last+131*20+12>12*(int)d->filled) continue;
+        int level[132],sum[2]={0},num[2]={0};
+        for (int i=0;i<132;i++) {
+            unsigned t=last+(131-i)*20;
+            unsigned a=d->write-t/12, rem=t%12;
+            level[i]=((12-(int)rem)*d->audio[a&511]+(int)rem*d->audio[(a-1)&511])/12;
+            if (i>=54 && i<78) {
+                unsigned sign=(DATA_SYNC>>(47-2*(i-54)))&1;
+                sum[sign]+=level[i]; num[sign]++;
+            }
+        }
+        if (!num[0] || !num[1]) return false;
+        int hi=sum[0]/num[0],lo=sum[1]/num[1],mid=(hi+lo)/2,threshold=(hi-lo)/3;
+        if (threshold<1) continue;
+        uint8_t trial[33]={0};
+        unsigned errors=0;
+        for (int i=0;i<132;i++) {
+            int x=level[i]-mid;
+            uint8_t v=(x<0?2:0)|((x>threshold || x< -threshold)?1:0);
+            if (i>=54 && i<78 && v!=((DATA_SYNC>>(46-2*(i-54)))&3)) errors++;
+            air_sym_put(trial,i,v);
+        }
+        if (errors<=2 && dv_dmr_data(trial,cc,kind,lc)) return true;
+    }
+    return false;
+}
+static void burst(dv_rx *r,uint32_t last_us)
 {
     dv_dmr *d=&r->d;
     uint8_t b[33]={0}, lc[9], cc, kind;
@@ -57,7 +92,8 @@ static void burst(dv_rx *r)
     if (!d->voice) {
         dmr_lc_t call;
         r->clear=false;
-        if (!dv_dmr_data(b,&cc,&kind,lc) || cc!=r->c.cc) { r->rejected++; return; }
+        if ((!dv_dmr_data(b,&cc,&kind,lc) &&
+             !reacquire(d,r->next_us-last_us,&cc,&kind,lc)) || cc!=r->c.cc) { r->rejected++; return; }
         dmr_lc_unpack(lc,&call);
         r->frames++; r->code=cc; r->src=call.src; r->group=call.dst;
         r->clear=kind==1 && !call.pf && !(call.svc & DMR_SVC_PRIVACY) &&
@@ -87,13 +123,17 @@ static void burst(dv_rx *r)
 void dv_dmr_feed(dv_rx *r, const air_chunk_t *c)
 {
     dv_dmr *d=&r->d;
-    if (c->flags&AIR_CHUNK_GAP) { memset(d,0,sizeof *d); r->clear=false; }
+    if (c->flags&AIR_CHUNK_GAP) { d->valid=d->wait=0; d->sync=0; d->armed=false; r->clear=false; }
     for (unsigned i=0;i<c->nsyms;i++) {
         uint8_t v=air_sym_get(c->hard,i);
         d->history[d->pos]=v; d->pos=(d->pos+1)%132;
         if (d->valid<132) d->valid++;
         d->sync=((d->sync<<2)|v)&UINT64_C(0xffffffffffff);
-        if (d->armed && --d->wait==0) { d->armed=false; if (d->valid==132) burst(r); }
+        if (r->clear && ++d->age>300) r->clear=false;
+        if (d->armed && --d->wait==0) {
+            d->armed=false; d->age=0;
+            if (d->valid==132) burst(r,c->t_us+(i*1000000u+2400u)/4800u);
+        }
         if (d->sync==DATA_SYNC || d->sync==VOICE_SYNC) {
             d->seq=0; d->voice=d->sync==VOICE_SYNC;
             d->armed=true; d->wait=54;

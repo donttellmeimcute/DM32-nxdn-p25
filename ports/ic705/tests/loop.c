@@ -43,12 +43,12 @@ static bool feed(void *ctx,uint32_t offset,const int16_t *x,const uint16_t *env,
     }
     return true;
 }
-static void loop(dv_mode mode)
+static void loop(dv_mode mode,unsigned scale)
 {
     dv_config c=fixture; c.mode=mode;
     mismatch=received=nonzero=0;
     dv_imbe_init(&codec);
-    assert(dv_listen(&r,&c,4000,receive,NULL));
+    assert(dv_listen(&r,&c,scale,receive,NULL));
     int16_t lead[160]={0}; dv_samples(&r,lead,160,0u-160u*125u);
     assert(dv_begin(&t,&c,feed,NULL));
     unsigned size=mode==P1||mode==VW?11:9;
@@ -69,10 +69,11 @@ static void loop(dv_mode mode)
     dv_samples(&r,tail,160,t.total*125u);
     assert(received==(mode==P1?63u:60u) && !mismatch && !r.gaps);
     if (size==11) assert(nonzero>0);
+    if (mode==DMR) assert(r.frames==24 && !r.rejected);
     if (mode==DN || mode==VW) assert(!memcmp(r.call,"XE1POC",6));
     else assert(r.src==c.src && r.group==c.group);
-    printf("%s samples=%u metadata=%u voice=%u delta=%u src=%u group=%u call=%s nonzero=%u rejected=%u\n",
-           ((const char *[]){"DN","VW","DMR","N48","N96","P1"})[mode],t.total,r.frames,
+    printf("%s scale=%u samples=%u metadata=%u voice=%u delta=%u src=%u group=%u call=%s nonzero=%u rejected=%u\n",
+           ((const char *[]){"DN","VW","DMR","N48","N96","P1"})[mode],scale,t.total,r.frames,
            r.words,mismatch,r.src,r.group,r.call,nonzero,r.rejected);
 }
 static void phase2rx(void)
@@ -94,7 +95,10 @@ static void phase2rx(void)
 }
 int main(void)
 {
-    for (int i=DN;i<P2;i++) loop((dv_mode)i);
+    for (int i=DN;i<P2;i++) {
+        loop((dv_mode)i,4000);
+        loop((dv_mode)i,0);
+    }
     phase2rx();
     for (int i=DN;i<P2;i++) {
         unsigned got=bench_loop((dv_mode)i,NULL);

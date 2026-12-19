@@ -115,7 +115,9 @@ bool dv_begin(dv_tx *t,const dv_config *c,dv_sink sink,void *ctx)
         for (unsigned i=0;i<10 && c->callsign[i];i++) t->y.src[i]=c->callsign[i];
         memcpy(t->y.dest,"ALL",3);
         t->live=true;
-        return yframe(t,0);
+        uint8_t lead[36];
+        memset(lead,0x77,sizeof lead);
+        return modulate(t,lead,0,144,false) && yframe(t,0);
     }
     if (!c->src || c->src>=0xffffffu || !c->group || c->group>0xffffffu) return false;
     if (c->mode==DMR) {
@@ -146,6 +148,11 @@ bool dv_begin(dv_tx *t,const dv_config *c,dv_sink sink,void *ctx)
         nxdn_call_tx_begin(&t->n,&v,c->ran,NXDN_DIR_INBOUND,fast);
     }
     t->live=true;
+    if (c->mode==P1) {
+        uint8_t lead[36];
+        memset(lead,0x5f,sizeof lead);
+        if (!modulate(t,lead,0,144,false)) return false;
+    }
     return drain(t);
 }
 bool dv_push(dv_tx *t,const uint8_t *word,unsigned size)
