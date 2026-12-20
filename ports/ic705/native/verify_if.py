@@ -85,3 +85,20 @@ for ch in (0,1):
     if exe:
         stream=np.repeat(LEVELS[np.frombuffer(cp.stdout,dtype="u1")],8).astype(float)
         decode(f"P2-{ch}-simulated-site",P2,stream,ch)
+
+# Independent test of the grant-driven scheduler output in RAM. The relay
+# only sees the recovered dibits and slot indices, never microphone input.
+from interop import read_bb, recover
+for ch in (0,1):
+    x,env=read_bb(d/f"granted-{ch}.bb")
+    dest=d/f"granted-{ch}.amb"
+    cp=subprocess.run(["build/p2-relay",str(ch),str(dest),"--granted"],
+        input=recover(x,env),stdout=subprocess.PIPE,check=True)
+    assert dest.read_bytes()==(d/"mic.amb").read_bytes()[:36*9]
+    print(f"P2 granted {ch}: 36/36 full AMBE codewords from scheduled H-CPM")
+    if exe:
+        stream=np.repeat(LEVELS[np.frombuffer(cp.stdout,dtype="u1")],8).astype(float)
+        words,log,events=run_cli(exe,d,f"granted-{ch}-site",stream,P2,ch)
+        assert words[:36]==reference[:36] and "Total audio errors: 0" in log
+        assert "Total irrecoverable header errors: 0" in log
+        print(f"P2 granted {ch}: DSD-neo simulated site downlink 36/36, no audio errors")

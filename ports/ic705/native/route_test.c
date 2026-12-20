@@ -10,6 +10,12 @@
 #include "settings.h"
 #include "modes.h"
 #include "xe_tx.h"
+#include "xe_trunk.h"
+void (*dv_voice)(int,const uint8_t *,int);
+volatile uint32_t radio_want_hz;
+volatile unsigned radio_want_seq;
+void radio_request(uint32_t hz,int mode) { assert(mode==RADIO_P25); radio_want_hz=hz; radio_want_seq++; }
+int radio_mode_ok(int mode,uint32_t hz) { return mode==RADIO_P25 && hz>0; }
 #define TICKS_PER_MS 1u
 #define SCOPE_TAG_RX 0x1d
 #define PPR(port) 32
@@ -103,4 +109,42 @@ void check_routes(void)
     assert(lab_edge(1) && radio_p2_lab);
     now_ms+=15001; assert(lab_edge(-1) && !radio_p2_lab && !radio_tx.on);
     puts("PTT routes, lab isolation, TX release and loss checks passed");
+}
+
+static unsigned p2_heard_count;
+static void test_voice(int codec,const uint8_t *w,int n)
+{
+    assert(codec==1 && w && n==9);
+    p2_heard_count++;
+}
+void test_radio_input(int tag,int16_t x) { link_sample(tag,x); }
+void test_radio_tick(void)
+{
+    now_ms++;
+    link_run();
+    assert(!radio_tx.on && !radio_p2_lab && !radio_tx_hold);
+}
+void test_radio_init(void)
+{
+    cfg=(struct settings){.p25_id=1001,.xe_p25tg=1234,.xe_p25=4};
+    assert(menu_ui_tx_missing(RADIO_P25) && !xe_lab_selected());
+    p2_heard_count=0;
+    radio.mode=RADIO_P25; radio.rx=1;
+    radio.hz=radio_want_hz=438000000;
+    radio_want_tx=-1;
+    dv_voice=test_voice;
+    for (int i=0;i<40;i++) test_radio_tick();
+}
+void test_radio_tune(uint32_t hz)
+{
+    for (int i=0;i<5;i++) test_radio_tick();
+    assert(radio_want_hz==hz);
+    radio.hz=hz;
+    for (int i=0;i<40;i++) test_radio_tick();
+    if (hz==438000000) {
+        assert(p2_heard_count>=60);
+        cfg.xe_p25=0;
+        test_radio_tick();
+        assert(xe_net_state()==XE_OFF);
+    }
 }

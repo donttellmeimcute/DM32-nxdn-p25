@@ -126,8 +126,10 @@ static void refs(void)
 int main(void)
 {
     extern void check_routes(void);
-    check_routes();
+    extern void check_trunk(void);
     refs();
+    check_trunk();
+    check_routes();
     for (int k=0;k<7;k++) {
         if (k==XE_P2_LAB) continue;
         for (int n=0;n<500;n++) assert(!sample(modes[k],8000,255,NULL));

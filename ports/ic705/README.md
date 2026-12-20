@@ -1,6 +1,6 @@
 # IC-705 · XE1POC DV Lab
 
-Para uso autónomo con micrófono y PTT del equipo, consulta [el puerto nativo sobre Open705](native/README.md). Requiere su pareja ARM y SHARC. DMR directo incluye control de amplitud. P25 Fase 2 permanece en bucle interno sin RF. Las limitaciones de ICAP descritas abajo corresponden a las cuatro aplicaciones anteriores.
+Para uso autónomo con micrófono y PTT del equipo, consulta [el puerto nativo sobre Open705](native/README.md). Requiere su pareja ARM y SHARC. DMR directo incluye control de amplitud. P25 Fase 2 incluye seguimiento troncal en recepción y prueba interna de TX sin RF. Las limitaciones de ICAP descritas abajo corresponden a las cuatro aplicaciones anteriores.
 
 Port experimental de la capa de banda base del proyecto de lyra XE1POC para el IC‑705. Incluye cuatro aplicaciones para ICAP ABI 3 y el código C para ARM Cortex‑A9. **DVTX es un prototipo de solicitud de PTT por archivo. El paquete se entrega en diagnóstico y no se ha verificado RF.** DV705, DVBENCH y DVFILE siguen sin activar el PTT. Las aplicaciones no reproducen voz por la bocina. El paquete requiere el cargador ICAP y no reemplaza un DAT de Icom.
 

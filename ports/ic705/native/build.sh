@@ -18,14 +18,14 @@ test "$(git -C "$op" rev-parse HEAD)" = "$rev"
 if ! git -C "$op" apply --reverse --check "$root/native/open705.patch" 2>/dev/null; then
     git -C "$op" apply "$root/native/open705.patch"
 fi
-cp native/xe_{codec.c,tx.h} "$op/src/app/"
+cp native/xe_{codec.c,tx.h,trunk.h} "$op/src/app/"
 bash native/check.sh "$op"
 make -s build/p2-relay
 python3 native/verify_if.py
 # The ICAP library is hard-float. Open705 uses AAPCS base (softfp).
 # Recompile separately and keep the Open705 and RadioFoundry names apart.
 defs="-Dimbe_dec_init=rf_imbe_dec_init -Dimbe_dec_frame=rf_imbe_dec_frame -Dimbe_enc_init=rf_imbe_enc_init -Dimbe_enc_frame=rf_imbe_enc_frame -Dnxdn_rx_init=rf_nxdn_rx_init -Dp25_rx_init=rf_p25_rx_init -Dysf_rx_init=rf_ysf_rx_init"
-sed 's@build/arm/@build/native/arm/@g; s@^CODE :=@CODE := native/xe_tx.c @' Makefile > "$out/arm.mk"
+sed 's@build/arm/@build/native/arm/@g; s@^CODE :=@CODE := native/xe_tx.c native/xe_trunk.c @' Makefile > "$out/arm.mk"
 make -s -f "$out/arm.mk" -j2 build/native/arm/libdv.a \
     ARMFLAGS="-mcpu=cortex-a9 -marm -mfloat-abi=soft -ffreestanding -mno-unaligned-access -fno-tree-loop-distribute-patterns $defs"
 cd "$op"
@@ -41,7 +41,7 @@ make -s -j2 -C src XE_LIB="$out/arm/libdv.a" all
 make -s -C src test
 arm-none-eabi-size src/build/app/APP.elf src/build/BOOT.elf
 arm-none-eabi-nm src/build/app/APP.elf > "$out/arm-symbols.txt"
-for symbol in xe_start xe_tick xe_encode p2_uplink_slot dv_begin dv_dmr_build play_xe_put; do
+for symbol in xe_net_input xe_net_tick p25_follow_unit xe_start xe_tick xe_encode p2_uplink_slot dv_begin dv_dmr_build play_xe_put; do
     grep -E " [Tt] $symbol$" "$out/arm-symbols.txt"
 done
 dest=$out/package

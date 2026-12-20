@@ -21,9 +21,44 @@ En MENU → SET → My Station, las filas numéricas abren el teclado. Toca YSF 
 | YSF | My Call Sign, YSF TX en DN o VW | C4FM de grupo, DG-ID 0. VW se aplica a TX |
 | P25 | P25 Unit ID, P25 Group, P25 TX en P1 RF | Fase 1 convencional con NAC 293 hexadecimal. Al inicio P25 TX está en OFF |
 | P25 | P25 TX en P2 LAB A o P2 LAB B | Prueba interna por PTT de cada canal lógico. Sin salida RF |
+| P25 | P25 Group, P25 TX en P2 TRACK, RIT apagado | Seguimiento de asignaciones de grupo y recepción de voz clara en Fase 2. PTT y RF de subida inhibidos |
 | DV / M17 | My Call Sign | Rutas originales de Open705 sin cambios de protocolo. Sin validación propia de estos dos modos |
 
-En P2 LAB el PTT se intercepta antes de activar el transmisor. P2 TEST indica que se inició la prueba. P2 IF indica que volvió una marca de energía del modulador SHARC. Esto no prueba una llamada. Se cortan las dos componentes de salida hacia la FPGA y la prueba termina al soltar el PTT y vaciar la cola o al llegar a 15 segundos. Usa identificadores, reloj y respuesta de sitio locales. No se envían solicitudes a una red. Para Fase 2 por antena faltan la integración del acceso troncal, asignaciones reales, reloj ISCH con marcas de tiempo del ADC, conmutación RX/TX medida y seguimiento de órdenes de la estación durante la llamada. El DSP del proyecto base suspende la recepción durante TX digital. No hay un modo simplex de Fase 2 en este paquete.
+En P2 LAB el PTT se intercepta antes de activar el transmisor. P2 TEST indica que se inició la prueba. P2 IF indica que volvió una marca de energía del modulador SHARC. Esto no prueba una llamada. Se cortan las dos componentes de salida hacia la FPGA y la prueba termina al soltar el PTT y vaciar la cola o al llegar a 15 segundos. Usa identificadores, reloj y respuesta de sitio locales. No se envían solicitudes a una red. El modo de laboratorio sigue separado de la red.
+
+## P2 TRACK en el propio radio
+
+Sintoniza el canal de control de tu red de pruebas, selecciona P25, desactiva RIT y configura el grupo en My Station. Elige **P2 TRACK** en P25 TX. Una sintonización manual establece otro canal de control. La opción es pasiva. El PTT local y las solicitudes de TX remoto quedan inhibidos. Para probar el audio de subida sin emitir usa P2 LAB A o B.
+
+| Pantalla | Interpretación |
+|---|---|
+| P2 FIND / P2 TDMA | Búsqueda del control FDMA y después del control TDMA si no se detecta FDMA |
+| P2 CC / P2 LCCH | Control adquirido. La prueba de señal completa cubre FDMA. En LCCH solo se comprobó la entrada en búsqueda |
+| P2 TUNE | El programa solicitó el cambio de frecuencia y espera confirmación del VFO. Descarta el audio anterior y espera 30 ms tras el cambio. Falta medir ese margen |
+| P2 A / P2 B | Se asignó un canal lógico de voz. El receptor busca el reloj de la portadora de tráfico |
+| LOCK A / LOCK B | Sincronía ISCH reciente para el canal indicado. La marca por sí sola no da permiso de transmisión |
+| P2 LOSS | Pérdida de muestras o discontinuidad de reloj. Se descarta la sincronía hasta readquirirla |
+| P2 OFF | Revisa el grupo, el modo y el RIT |
+
+El SHARC inserta la marca 0x16 tras cada bloque de 24 muestras de discriminador. El contador avanza a 48 kHz e incluye los saltos de DMA que notifica el DSP. El ARM valida el intervalo entre marcas, reduce de 24 a 8 kHz y compensa el retardo del FIR de 37 coeficientes. El origen local se restablece tras cada sintonización. No se usa la hora de llegada a la tarea para deducir la fase de una ranura. El control FDMA se procesa como TSDU, con comprobaciones de NID, CRC, NAC, identificación de red, plan de canales y grupo. El receptor vuelve al control tras el fin de la llamada o la pérdida de voz. No admite asignaciones multibloque ni voz FDMA en P2 TRACK.
+
+### Qué queda para transmitir
+
+El puerto temporal de xe_trunk.h procesa registro, afiliación, solicitud de voz y concesión propia con control FDMA. Solo el banco de software implementa ese puerto. En el radio, el argumento del puerto es nulo. El firmware no envía solicitudes de acceso al sitio. No hay acceso de subida LCCH. P2 LAB tampoco utiliza una concesión de red.
+
+En esta revisión de Open705, tx_on y tx_off en src/drivers/radio.c incluyen esperas fijas mínimas de 51 ms y 9 ms respectivamente en VHF/UHF. El código de src/dsp/main.c suspende la recepción digital durante TX. No se puede alternar la cadena actual en el intervalo libre ordinario de 30 ms. Son tiempos de software, sin medir el hardware. Para conectar el puerto hacen falta control de acceso real, transmisión con instante de inicio y cancelación en el reloj de muestras, y una forma verificada de recibir la señalización durante la llamada. La prueba física debe medir conmutación, retardo completo ADC a RF, rampas y fuga entre intervalos en carga artificial. No se han acortado esperas del amplificador.
+
+### Pruebas reproducibles
+
+En un árbol ya preparado con native/build.sh, ejecuta desde ports/ic705 las siguientes órdenes.
+
+```sh
+bash native/check.sh build/native/Open705
+make -s build/p2-relay
+python3 native/verify_if.py --dsd /ruta/a/dsd-neo
+```
+
+La prueba de native/trunk_test.c genera control C4FM, atraviesa las marcas del SHARC, la sintonización simulada y la entrada del módem. En recepción recuperó 80 palabras AMBE+2 del grupo de referencia. En el banco activo cada canal completó registro, afiliación, solicitud, asignación, voz y cierre. En cada prueba se programaron 15 ráfagas en memoria y se recuperaron las 36 palabras originales. La prueba comprueba también CRC incorrecto, NAC y grupo ajenos, llamadas protegidas, PTT liberado, pérdida de reloj, conflicto de interlocutor y rechazo de la cola. El reloj y la señal de control se simulan. DSD-neo validó 36 de 36 tramas por canal en la bajada regenerada por el simulador. El banco no mide la etapa de RF.
 
 ## Integración y validación
 

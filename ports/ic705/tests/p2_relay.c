@@ -85,7 +85,8 @@ static void burst(const uint8_t *d,unsigned slot)
 int main(int argc,char **argv)
 {
     int lab=argc==4 && !strcmp(argv[3],"--open705-loop");
-    assert((argc==3 || lab) && (!strcmp(argv[1],"0") || !strcmp(argv[1],"1")));
+    int grant=argc==4 && !strcmp(argv[3],"--granted");
+    assert((argc==3 || lab || grant) && (!strcmp(argv[1],"0") || !strcmp(argv[1],"1")));
     unsigned ch=argv[1][0]-'0';
     p2_uplink_mask(0xbee00,0x3a5,0x293,mask);
     int index,last=-1;
@@ -94,6 +95,7 @@ int main(int argc,char **argv)
         unsigned slot=index%12;
         assert(index>last && (slot<10?(slot&1u)!=ch:slot==10+ch));
         if (slot<10) {
+            if (grant && last<0) next=(unsigned)index;
             assert((unsigned)index==next);
             next+=2;
             if (next%12>=10) next+=2;
@@ -104,7 +106,7 @@ int main(int argc,char **argv)
         for (unsigned i=0;i<sizeof d;i++) assert(d[i]<=3);
         burst(d,slot);
     }
-    assert(!ferror(stdin) && src==(lab?1:4321) && group==(lab?1:1234) && ptt==2 && end==2 && count);
+    assert(!ferror(stdin) && src==(lab?1:grant?1001+ch:4321) && group==(lab?1:(grant && ch)?4321:1234) && ptt==2 && end==2 && count);
     FILE *f=fopen(argv[2],"wb");
     assert(f && fwrite(words,9,count,f)==count && !fclose(f));
     fprintf(stderr,"H-CPM ch=%u src=%u group=%u PTT=%u ACTIVE=%u END=%u AMBE=%u\n",
