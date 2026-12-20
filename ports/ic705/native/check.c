@@ -127,7 +127,9 @@ int main(void)
 {
     extern void check_routes(void);
     extern void check_trunk(void);
+    extern void check_lcch(void);
     refs();
+    check_lcch();
     check_trunk();
     check_routes();
     for (int k=0;k<7;k++) {

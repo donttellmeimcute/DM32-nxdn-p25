@@ -33,7 +33,7 @@ Sintoniza el canal de control de tu red de pruebas, selecciona P25, desactiva RI
 | Pantalla | Interpretación |
 |---|---|
 | P2 FIND / P2 TDMA | Búsqueda del control FDMA y después del control TDMA si no se detecta FDMA |
-| P2 CC / P2 LCCH | Control adquirido. La prueba de señal completa cubre FDMA. En LCCH solo se comprobó la entrada en búsqueda |
+| P2 CC / P2 LCCH | Control adquirido. Se probaron la detección de identidad, la tabla de canales y la asignación de voz con señales sintéticas FDMA y LCCH |
 | P2 TUNE | El programa solicitó el cambio de frecuencia y espera confirmación del VFO. Descarta el audio anterior y espera 30 ms tras el cambio. Falta medir ese margen |
 | P2 A / P2 B | Se asignó un canal lógico de voz. El receptor busca el reloj de la portadora de tráfico |
 | LOCK A / LOCK B | Sincronía ISCH reciente para el canal indicado. La marca por sí sola no da permiso de transmisión |
@@ -58,7 +58,7 @@ make -s build/p2-relay
 python3 native/verify_if.py --dsd /ruta/a/dsd-neo
 ```
 
-La prueba de native/trunk_test.c genera control C4FM, atraviesa las marcas del SHARC, la sintonización simulada y la entrada del módem. En recepción recuperó 80 palabras AMBE+2 del grupo de referencia. En el banco activo cada canal completó registro, afiliación, solicitud, asignación, voz y cierre. En cada prueba se programaron 15 ráfagas en memoria y se recuperaron las 36 palabras originales. La prueba comprueba también CRC incorrecto, NAC y grupo ajenos, llamadas protegidas, PTT liberado, pérdida de reloj, conflicto de interlocutor y rechazo de la cola. El reloj y la señal de control se simulan. DSD-neo validó 36 de 36 tramas por canal en la bajada regenerada por el simulador. El banco no mide la etapa de RF.
+La prueba de native/trunk_test.c genera control C4FM, atraviesa las marcas del SHARC, la sintonización simulada y la entrada del módem. En recepción recuperó 80 palabras AMBE+2 del grupo de referencia. En el banco activo cada canal completó registro, afiliación, solicitud, asignación, voz y cierre. En cada prueba se programaron 15 ráfagas en memoria y se recuperaron las 36 palabras originales. La prueba comprueba también CRC incorrecto, NAC y grupo ajenos, llamadas protegidas, PTT liberado antes y después de una asignación, sintonización tardía, pérdida de reloj, conflicto de interlocutor y rechazo de la cola. El reloj y la señal de control se simulan. DSD-neo validó 36 de 36 tramas por canal en la bajada regenerada por el simulador. El banco no mide la etapa de RF.
 
 ## Integración y validación
 

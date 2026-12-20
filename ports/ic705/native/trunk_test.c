@@ -216,6 +216,12 @@ void check_trunk(void)
         capture=microphone=NULL;
     }
     uid=ID; group=TG;
+    begin(1); grant(ID,TG,0,0,0);
+    assert(xe_net_target()==VOICE && !xe_net_settled(VOICE,ms+1000));
+    assert(cancels && !sent && xe_net_target()==CC);
+    begin(1); grant(ID,TG,0,0,0);
+    assert(xe_net_target()==VOICE && xe_net_ptt(0) && !xe_net_settled(VOICE,ms));
+    assert(cancels && !sent && xe_net_target()==CC);
     begin(1); assign(0); refuse=1;
     samples(8000);
     assert(sent==1 && cancels && xe_net_target()==CC);

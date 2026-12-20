@@ -20,7 +20,7 @@ static struct {
     dmr_voice_source_t mic;
     const struct xe_timed_port *port;
     void (*voice)(const uint8_t *);
-    uint32_t ms, last_ms, end_us, target, tuned, source;
+    uint32_t ms, last_ms, grant_ms, end_us, target, tuned, source;
     uint16_t stamp;
     int16_t x[BLOCK], delay[TAPS];
     unsigned used, head;
@@ -39,6 +39,7 @@ static void tune(uint32_t hz,uint8_t what,uint32_t id,void *ctx)
 {
     (void)ctx; (void)id;
     if (net.tx.open) revoke();
+    if (what==P25_FOLLOW_TUNE_TALK) net.grant_ms=net.ms;
     net.kind=what;
     net.target=hz;
     net.tuned=0;
@@ -152,6 +153,14 @@ int xe_net_settled(uint32_t hz,uint32_t ms)
 {
     p25_follow_view_t *v=&net.f.view;
     if (!net.active || !hz || hz!=net.target || !net.f.tuning) return 0;
+    if (v->req==P25_REQ_TALK && (!net.down || ms-net.grant_ms>=GRANT_LOCK_MS)) {
+        // p25_follow_retuned starts a new receiver dwell. Never let that
+        // extend an outstanding grant or resurrect a released PTT.
+        revoke();
+        if (net.down) xe_net_ptt(0);
+        p25_follow_talk_end(&net.f,ms);
+        return 0;
+    }
     net.ms=net.last_ms=ms;
     net.anchored=net.clear=net.pending_end=net.failed=net.blocked=false;
     net.used=net.head=0;
@@ -220,7 +229,7 @@ static void uplink(void)
         !p->allowed(v->talk_hz) || net.tuned!=v->voice_hz || !v->voice_tdma ||
         v->src!=p->unit || v->tg!=net.cfg.talk_group || v->nac!=p->nac) goto end;
     if (!net.tx.open) {
-        if (!net.down || net.ms-net.f.t_call>=GRANT_LOCK_MS) goto end;
+        if (!net.down || net.ms-net.grant_ms>=GRANT_LOCK_MS) goto end;
         if (!synced()) return;
         if (!dv_p2_begin(&net.tx,&net.f,&net.pcm.clock,net.end_us,net.tuned,&net.mic)) goto end;
     }
@@ -243,7 +252,7 @@ void xe_net_tick(uint32_t ms)
     net.ms=ms;
     if (net.anchored && ms-net.last_ms>=MAX_STALL_MS) xe_net_gap();
     if (net.f.view.req==P25_REQ_TALK && (net.blocked ||
-        (!net.tx.open && (!net.down || ms-net.f.t_call>=GRANT_LOCK_MS)))) uplink();
+        (!net.tx.open && (!net.down || ms-net.grant_ms>=GRANT_LOCK_MS)))) uplink();
     if (net.f.tuning) return;
     p25_follow_tick(&net.f,ms);
     if (net.f.tuning) return;
