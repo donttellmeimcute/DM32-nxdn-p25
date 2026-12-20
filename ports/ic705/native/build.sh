@@ -19,6 +19,8 @@ if ! git -C "$op" apply --reverse --check "$root/native/open705.patch" 2>/dev/nu
     git -C "$op" apply "$root/native/open705.patch"
 fi
 cp native/xe_{codec.c,tx.h,trunk.h} "$op/src/app/"
+cp native/xe_slot.h "$op/src/app/"
+cp native/xe_slot.h "$op/src/dsp/"
 bash native/check.sh "$op"
 make -s build/p2-relay
 python3 native/verify_if.py

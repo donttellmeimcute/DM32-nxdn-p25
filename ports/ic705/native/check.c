@@ -128,9 +128,11 @@ int main(void)
     extern void check_routes(void);
     extern void check_trunk(void);
     extern void check_lcch(void);
+    extern void check_slots(void);
     refs();
     check_lcch();
     check_trunk();
+    check_slots();
     check_routes();
     for (int k=0;k<7;k++) {
         if (k==XE_P2_LAB) continue;

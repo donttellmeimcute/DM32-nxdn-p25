@@ -102,3 +102,28 @@ for ch in (0,1):
         assert words[:36]==reference[:36] and "Total audio errors: 0" in log
         assert "Total irrecoverable header errors: 0" in log
         print(f"P2 granted {ch}: DSD-neo simulated site downlink 36/36, no audio errors")
+
+# Check *after* variable delivery times, the 16-bit timer and 48 kHz IF.
+# The input words of the PTT session never enter the demodulator.
+for ch in (0,1):
+    x,env=read_bb(d/f"granted-{ch}.bb")
+    s=discriminator("timed",ch).reshape(-1,1440)
+    idx=np.flatnonzero(env.reshape(-1,240).any(axis=1))
+    assert np.array_equal(idx,np.flatnonzero(np.any(abs(s)>0.001,axis=1)))
+    levels=s[idx][:,times]@inv.T
+    dibits=np.argmin(abs(levels[:,:,None]-LEVELS),axis=2)
+    assert np.max(abs(LEVELS[dibits]-levels))<0.05
+    data=np.column_stack([idx,dibits]).astype("u1").tobytes()
+    assert data==recover(x,env)
+    dest=d/f"timed-{ch}.amb"
+    cp=subprocess.run(["build/p2-relay",str(ch),str(dest),"--granted"],
+        input=data,stdout=subprocess.PIPE,check=True)
+    assert dest.read_bytes()==(d/"mic.amb").read_bytes()[:36*9]
+    print(f"Timed P2 channel {ch}: 15 bursts at assigned positions, 36/36 recovered from IF")
+    if exe:
+        stream=np.repeat(LEVELS[np.frombuffer(cp.stdout,dtype="u1")],8).astype(float)
+        words,log,events=run_cli(exe,d,f"timed-{ch}-site",stream,P2,ch)
+        assert words==reference[:36] and "Total audio errors: 0" in log
+        assert "Total header errors: 0" in log and "Total irrecoverable header errors: 0" in log
+        assert f"Slot {ch+1}" in events
+        print(f"Timed P2 channel {ch}: DSD-neo simulated site downlink 36/36, zero header and audio errors")

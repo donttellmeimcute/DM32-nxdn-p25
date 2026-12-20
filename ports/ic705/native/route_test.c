@@ -23,7 +23,9 @@ int radio_mode_ok(int mode,uint32_t hz) { return mode==RADIO_P25 && hz>0; }
 struct radio_state radio;
 struct radio_tx_state radio_tx;
 struct play_stats play_stats;
-volatile unsigned xe_epoch, radio_lab_bursts;
+volatile unsigned xe_epoch, radio_lab_bursts, radio_lab_error;
+#define XE_SLOT_SENDER
+#include "xe_slot.h"
 volatile int radio_tx_end, radio_tx_hold, radio_p2_lab, radio_want_tx;
 static struct settings cfg;
 static unsigned now_ms,cmd_last,words;
@@ -49,6 +51,11 @@ int play_xe_put(const int16_t *x,const uint8_t *tags,int n)
     }
     return n;
 }
+int play_xe_packet(const int16_t *x,const uint8_t *tags)
+{
+    assert(tags[0]==XE_START && tags[241]==XE_SEAL);
+    return play_xe_put(x+1,tags+1,XE_SAMPLES)==XE_SAMPLES;
+}
 #include "routing.inc"
 int (*radio_p2_selected)(void)=xe_lab_selected;
 static int lab_edge(int ptt)
@@ -62,6 +69,7 @@ static void feed(void)
 {
     for (int i=0;i<80;i++) link_sample(0x1e,i*60-2400);
     now_ms+=10;
+    if (radio_p2_lab) link_sample(0x15,(int16_t)(48u*now_ms));
     link_run();
 }
 

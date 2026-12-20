@@ -26,6 +26,12 @@ En MENU → SET → My Station, las filas numéricas abren el teclado. Toca YSF 
 
 En P2 LAB el PTT se intercepta antes de activar el transmisor. P2 TEST indica que se inició la prueba. P2 IF indica que volvió una marca de energía del modulador SHARC. Esto no prueba una llamada. Se cortan las dos componentes de salida hacia la FPGA y la prueba termina al soltar el PTT y vaciar la cola o al llegar a 15 segundos. Usa identificadores, reloj y respuesta de sitio locales. No se envían solicitudes a una red. El modo de laboratorio sigue separado de la red.
 
+### P2 LAB con reloj del SHARC
+
+En P2 LAB el ARM envía bloques de 240 muestras, con un instante de inicio y una suma de comprobación. El reloj del DSP avanza a 48 kHz. El DSP espera a tener la ráfaga completa y compensa las 48 muestras de retardo del interpolador. Cada intervalo ocupa 1440 pulsos del reloj, aunque la cola de audio entregue los datos con adelantos diferentes. Si llega una orden tarde, falla la comprobación o se interrumpe el contador, se descarta la cola. P2 LATE indica el fallo. Suelta el PTT antes de repetir la prueba. El bucle interno mantiene en cero la salida I/Q hacia la FPGA.
+
+La consola registra el tiempo que tardan las funciones de preparación de TX y RX durante transmisiones normales. Esos valores miden las rutinas del controlador, sin incluir la respuesta analógica de la antena, la salida del amplificador o la recuperación de la sensibilidad.
+
 ## P2 TRACK en el propio radio
 
 Sintoniza el canal de control de tu red de pruebas, selecciona P25, desactiva RIT y configura el grupo en My Station. Elige **P2 TRACK** en P25 TX. Una sintonización manual establece otro canal de control. La opción es pasiva. El PTT local y las solicitudes de TX remoto quedan inhibidos. Para probar el audio de subida sin emitir usa P2 LAB A o B.
@@ -58,7 +64,7 @@ make -s build/p2-relay
 python3 native/verify_if.py --dsd /ruta/a/dsd-neo
 ```
 
-La prueba de native/trunk_test.c genera control C4FM, atraviesa las marcas del SHARC, la sintonización simulada y la entrada del módem. En recepción recuperó 80 palabras AMBE+2 del grupo de referencia. En el banco activo cada canal completó registro, afiliación, solicitud, asignación, voz y cierre. En cada prueba se programaron 15 ráfagas en memoria y se recuperaron las 36 palabras originales. La prueba comprueba también CRC incorrecto, NAC y grupo ajenos, llamadas protegidas, PTT liberado antes y después de una asignación, sintonización tardía, pérdida de reloj, conflicto de interlocutor y rechazo de la cola. El reloj y la señal de control se simulan. DSD-neo validó 36 de 36 tramas por canal en la bajada regenerada por el simulador. El banco no mide la etapa de RF.
+La prueba de native/trunk_test.c genera control C4FM, atraviesa las marcas del SHARC, la sintonización simulada y la entrada del módem. En recepción recuperó 80 palabras AMBE+2 del grupo de referencia. En el banco activo cada canal completó registro, afiliación, solicitud, asignación, voz y cierre. En cada prueba se programaron 15 ráfagas en memoria y se recuperaron las 36 palabras originales. El ensayo slot_test.c repite esas ráfagas en el código C del SHARC con entregas de duración variable y desbordamiento del contador. Se comprueban todas las posiciones y se recuperan las palabras desde la IF. Las tramas incompletas, alteradas y fuera de tiempo se rechazan. La prueba comprueba también CRC incorrecto, NAC y grupo ajenos, llamadas protegidas, PTT liberado antes y después de una asignación, sintonización tardía, pérdida de reloj, conflicto de interlocutor y rechazo de la cola. El reloj y la señal de control se simulan. DSD-neo validó 36 de 36 tramas por canal en la bajada regenerada por el simulador. El banco no mide la etapa de RF.
 
 ## Integración y validación
 
