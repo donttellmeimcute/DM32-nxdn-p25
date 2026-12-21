@@ -1,0 +1,331 @@
+diff --git a/core/radio/radio_ysf.c b/core/radio/radio_ysf.c
+--- a/core/radio/radio_ysf.c
++++ b/core/radio/radio_ysf.c
+@@ -388,7 +388,8 @@ static void wx_rejected(uint8_t reason)
+ 	const uint8_t *d = wx_rx.data;
+ 	uint32_t prefix = ((uint32_t)d[1] << 24) | ((uint32_t)d[2] << 16) |
+ 			  ((uint32_t)d[3] << 8) | d[4];
+-	uint8_t state = wx.reply.end > 35 ? d[35] : 0;
++	unsigned at = ysf_wx_state_at(d[2]);
++	uint8_t state = wx.reply.end > at ? d[at] : 0;
+ 	uint32_t detail = ((uint32_t)reason << 28) | ((uint32_t)d[0] << 20) |
+ 			  ((uint32_t)state << 12) | wx.reply.end;
+ 	__atomic_store_n(&wx_reply_prefix, prefix, __ATOMIC_RELAXED);
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -11419,7 +11419,7 @@
+ 		unsigned end = info.reply_detail & 0xfffu;
+ 		sb_hex(&b, info.reply_detail >> 20, 2);
+ 		sb_chr(&b, '/');
+-		if (end > 35)
++		if (end > ysf_wx_state_at((uint8_t)(info.reply_prefix >> 16)))
+ 			sb_hex(&b, info.reply_detail >> 12, 2);
+ 		else
+ 			sb_str(&b, "--");
+diff --git a/core/ysf/ysf_wiresx.c b/core/ysf/ysf_wiresx.c
+--- a/core/ysf/ysf_wiresx.c
++++ b/core/ysf/ysf_wiresx.c
+@@ -162,11 +162,14 @@ static bool read_reply(const uint8_t *data, unsigned len, ysf_wx_reply_t *reply)
+ {
+ 	if (data[1] != 0x5d || data[3] != 0x5f)
+ 		return false;
+-	bool dx = data[2] == 0x51;
++	// The long status and link replies (0x52, 0x42) are the short ones (0x51, 0x41) with the node's position (12 bytes) and
++	// 6 more ahead of its ID (radiofoundry.org/docs/spec/ysf-app 5.2)
++	bool dx = data[2] == 0x51 || data[2] == 0x52;
++	bool ack = data[2] == 0x41 || data[2] == 0x42;
+ 	bool list = data[2] == 0x46;
+ 	// Byte 4 is the sender's model code, not part of the command: YSFGateway sends 0x26, Yaesu nodes their radio's
+ 	// (0x29 and '1' seen on the air)
+-	if (!dx && !list && data[2] != 0x41)
++	if (!dx && !list && !ack)
+ 		return false;
+ 
+ 	// ETX can itself be the checksum. Only zero or space padding may follow.
+@@ -183,28 +186,33 @@ static bool read_reply(const uint8_t *data, unsigned len, ysf_wx_reply_t *reply)
+ 	if (list)
+ 		return read_directory(data, end, reply);
+ 	reply->command = dx ? YSF_WX_DX : YSF_WX_LINK;
+-	// A Yaesu node says '5' when it is in a room (YSFGateway '3'), whatever its model code; the room id follows.
+-	bool yaesu = data[35] == '5';
+ 	reply->end = (uint16_t)end;
+-	if (end < 36 || (dx && data[4] != 0x26 && end != 127))
++	unsigned state_at = ysf_wx_state_at(data[2]);
++	if (end <= state_at || (data[2] == 0x51 && data[4] != 0x26 && end != 127)) {
+ 		reply->reject = YSF_WX_REJECT_LAYOUT;
+-	else if (!yaesu && (data[35] < '0' || data[35] > '3'))
++		return true;
++	}
++
++	// All remaining fields have the same offsets relative to the node ID.
++	const uint8_t *node = data + (state_at - 30);
++	uint8_t state = data[state_at];
++	if (state != '5' && (state < '0' || state > '3'))
+ 		reply->reject = YSF_WX_REJECT_STATE;
+-	else if (!read_id(data + 5, &reply->node_id))
++	else if (!read_id(node, &reply->node_id))
+ 		reply->reject = YSF_WX_REJECT_NODE_ID;
+-	else if (dx && !valid_node_call(data + 10))
++	else if (dx && !valid_node_call(node + 5))
+ 		reply->reject = YSF_WX_REJECT_CALL;
+ 	if (reply->reject)
+ 		return true;
+-	reply->status = yaesu ? YSF_WX_LINKED : (uint8_t)(data[35] - '0');
++	reply->status = state == '5' ? YSF_WX_LINKED : (uint8_t)(state - '0');
+ 	if (reply->status == YSF_WX_LINKED) {
+-		if (end < 57 || !read_id(data + 36, &reply->room)) {
+-			reply->reject = end < 57 ? YSF_WX_REJECT_LAYOUT : YSF_WX_REJECT_ROOM;
++		if (end < state_at + 22 || !read_id(data + state_at + 1, &reply->room)) {
++			reply->reject = end < state_at + 22 ? YSF_WX_REJECT_LAYOUT : YSF_WX_REJECT_ROOM;
+ 			return true;
+ 		}
+-		read_text(reply->name, data + 41, sizeof(reply->name) - 1);
++		read_text(reply->name, data + state_at + 6, sizeof(reply->name) - 1);
+ 	}
+-	read_text(reply->node, data + 10, sizeof(reply->node) - 1);
++	read_text(reply->node, node + 5, sizeof(reply->node) - 1);
+ 	return true;
+ }
+ 
+diff --git a/core/ysf/ysf_wiresx.h b/core/ysf/ysf_wiresx.h
+--- a/core/ysf/ysf_wiresx.h
++++ b/core/ysf/ysf_wiresx.h
+@@ -43,6 +43,12 @@ typedef struct {
+ 	uint8_t next, count, dgid, block, last;
+ } ysf_wx_rx_t;
+ 
++// Offset of the raw state in DX and ACK messages, including the position for 52/42.
++static inline unsigned ysf_wx_state_at(uint8_t code)
++{
++	return code == 0x52 || code == 0x42 ? 53u : 35u;
++}
++
+ bool ysf_wx_request(uint8_t command, uint32_t room, uint8_t serial, uint8_t out[YSF_WX_UNIT]);
+ bool ysf_wx_directory(uint16_t start, const char *query, uint8_t serial, uint8_t out[YSF_WX_REQ_MAX]);
+ // Only read entries below reply.rooms, before reusing the receiver.
+diff --git a/docs/spec/ysf.md b/docs/spec/ysf.md
+--- a/docs/spec/ysf.md
++++ b/docs/spec/ysf.md
+@@ -238,6 +238,9 @@ ID must follow. The node ID and call sign must be valid, as must the room ID
+ when linked. Unknown checksum-valid DX formats leave the request open until
+ a supported reply arrives or the timeout displays "Unsupported reply format".
+ Connect and Disconnect recognize `5D 41 5F` with any fourth command byte.
++The long forms of both replies, `5D 52 5F` and `5D 42 5F`
++([ysf-app](https://radiofoundry.org/docs/spec/ysf-app) 5.2), carry the node's position and 6 more bytes
++ahead of its ID: every field after the model code sits 18 bytes later.
+ The checksum, request type and expected room or link state must still match.
+ 
+ For a checksum-valid but unusable DX or acknowledgment, the receiver records
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -13604,6 +13604,50 @@
+ 	wx_deliver_message(msg, len, 0x29, false);
+ 	CHECK(sm.view.ysf.wx_state == RADIO_WX_BUSY);
+ 
++	// Synthetic long DX, including an unrelated transmission, a bad checksum and a diagnostic.
++	memset(msg, ' ', 143);
++	msg[0] = 5;
++	memcpy(msg + 1, "\x5d\x52\x5f", 3);
++	memcpy(msg + 23, "01234GB7PM-ND  ", 15);
++	memcpy(msg + 52, "15" "88688SOUTHERN ENGLAND", 23);
++	msg[143] = 3;
++	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz));
++	run(1500);
++	msg[2] = 0x42;
++	wx_deliver_message(msg, 145, 0x29, false);
++	msg[2] = 0x52;
++	wx_deliver_message(msg, 145, 0x29, true);
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
++	msg[53] = '8';
++	wx_deliver_message(msg, 145, 0x29, false);
++	run(6100);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_UNSUPPORTED && wx.reply_prefix == 0x5d525f29u &&
++	      wx.reply_detail >> 28 == YSF_WX_REJECT_STATE && (uint8_t)(wx.reply_detail >> 12) == '8' &&
++	      (wx.reply_detail & 0xfffu) == 143);
++	msg[53] = '5';
++	CHECK(radio_req_ysf_wx(YSF_WX_DX, 0, hz));
++	run(1500);
++	wx_deliver_message(msg, 145, 0x29, false);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_LINKED && wx.node_id == 1234 && !strcmp(wx.node, "GB7PM-ND") &&
++	      wx.room == 88688 && !strcmp(wx.name, "SOUTHERN ENGLAND") && !wx.reply_detail);
++	CHECK(radio_req_ysf_wx(YSF_WX_LINK, 14, hz));
++	run(1500);
++	msg[2] = 0x42;
++	wx_deliver_message(msg, 145, 0x29, false);
++	CHECK(sm.view.ysf.wx_state == RADIO_WX_WAITING);
++	memcpy(msg + 54, "00014", 5);
++	wx_deliver_message(msg, 145, 0x29, false);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_LINKED && wx.room == 14);
++	CHECK(radio_req_ysf_wx(YSF_WX_UNLINK, 0, hz));
++	run(1500);
++	msg[53] = '2';
++	wx_deliver_message(msg, 145, 0x29, false);
++	radio_get_ysf_wx(&wx);
++	CHECK(wx.state == RADIO_WX_UNLINKED && !wx.room && !wx.name[0]);
++
+ 	int before = hw.tx_calls;
+ 	CHECK(ui_svc_ysf_rooms(21, NULL, hz));
+ 	run(1600);
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -4145,10 +4145,12 @@
+ 		return true;
+ 	}
+ #if CONFIG_YSF
+-	if ((!strcmp(t, "wxreject") || !strcmp(t, "wxshort")) && view.ysf.wx_state == RADIO_WX_WAITING) {
+-		wx_info.reply_prefix = 0x5d415fabu;
+-		wx_info.reply_detail = !strcmp(t, "wxshort") ?
+-			((uint32_t)YSF_WX_REJECT_LAYOUT << 28) | (5u << 20) | 12u :
++	if ((!strcmp(t, "wxreject") || !strcmp(t, "wxshort") || !strcmp(t, "wxcutlong")) &&
++	    view.ysf.wx_state == RADIO_WX_WAITING) {
++		bool cut_long = !strcmp(t, "wxcutlong");
++		wx_info.reply_prefix = cut_long ? 0x5d525f29u : 0x5d415fabu;
++		wx_info.reply_detail = cut_long || !strcmp(t, "wxshort") ?
++			((uint32_t)YSF_WX_REJECT_LAYOUT << 28) | (5u << 20) | (cut_long ? 50u : 12u) :
+ 			((uint32_t)YSF_WX_REJECT_OTHER_ROOM << 28) | (0xc2u << 20) | (0x33u << 12) | 89u;
+ 		wx_timeout_due = 0;
+ 		view.ysf.wx_state = RADIO_WX_UNSUPPORTED;
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -141,6 +141,8 @@
+ 	  "screen=wiresx shows=Wrong_room shows=5D_41_5F_AB shows=C2/33/89 hides=Waiting_for_node", 13, false },
+ 	{ "YSF WIRES-X: missing raw state", "vfokey quick 4 4 back wait:4000",
+ 	  "quick 9 ok wait:2000 wxshort up", "screen=wiresx shows=Layout shows=05/--/12", 4, false },
++	{ "YSF WIRES-X: long reply cut before state", "vfokey quick 4 4 back wait:4000",
++	  "quick 9 ok wait:2000 wxcutlong up", "screen=wiresx shows=Layout shows=05/--/50", 4, false },
+ 	{ "YSF WIRES-X: incomplete reply", "vfokey quick 4 4 back wait:4000", "quick 9 ok wait:2000 wxpartial wait:5800",
+ 	  "screen=wiresx shows=No_reply shows=Data_FR_1/4", 3, false },
+ 	{ "YSF Quick: destination", "dlmode:ysf", "quick 8 back back back back back back ok",
+diff --git a/tests/host/ysfEngineTest.c b/tests/host/ysfEngineTest.c
+--- a/tests/host/ysfEngineTest.c
++++ b/tests/host/ysfEngineTest.c
+@@ -633,6 +633,82 @@ static void testVW(bool narrow)
+ 
+ #include "wxNode.h"
+ 
++// Send one unfragmented block through the same frame assembler used by the radio.
++// Construct each unit here, independently of wx_node_frame and the firmware TX.
++static bool wxBlock(const uint8_t *msg, unsigned len, ysf_wx_reply_t *reply)
++{
++	ysf_wx_rx_t rx = {0};
++	ysf_rx_frame_t f = { .dch_len = 20, .dch2_valid = true };
++	f.fich.dt = YSF_DT_DATA_FR;
++	f.fich.fi = YSF_FI_COMMUNICATION;
++	f.fich.ft = 1 + (len > 20 ? (len - 20 + 39) / 40 : 0);
++	for (unsigned n = 1; n <= f.fich.ft; n++) {
++		f.fich.fn = n;
++		if (n > 1)
++			memcpy(f.dch, msg + (40 * n - 60), 20);
++		memcpy(f.dch2, msg + (40 * n - 40), 20);
++		if (ysf_wx_rx_frame(&rx, &f, reply))
++			return n == f.fich.ft;
++	}
++	return false;
++}
++
++static void testWxLayouts(void)
++{
++	static const uint8_t codes[] = { 0x51, 0x41, 0x52, 0x42 };
++	static const uint8_t states[] = { '0', '1', '2', '3', '5', '8' };
++	for (unsigned i = 0; i < sizeof codes; i++) {
++		uint8_t msg[180];
++		bool dx = i == 0 || i == 2;
++		unsigned at = i < 2 ? 35 : 53;
++		unsigned end = i < 2 ? (dx ? 127 : 89) : 143;
++		ysf_wx_reply_t reply;
++		memset(msg, ' ', sizeof msg);
++		msg[0] = 0xfe;
++		msg[1] = 0x5d;
++		msg[2] = codes[i];
++		msg[3] = 0x5f;
++		memcpy(msg + (i < 2 ? 5 : 23), "01234NODE-1    ", 15);
++		msg[at - 1] = '1';
++		memcpy(msg + at + 1, "00014ABCDEFGHIJKLMNOP", 21);
++		msg[end] = 3;
++		for (unsigned m = 0; m <= 255; m++) {
++			msg[4] = m;
++			for (unsigned k = 0; k < sizeof states; k++) {
++				uint8_t st = states[k];
++				bool linked = st == '3' || st == '5';
++				msg[at] = st;
++				msg[end + 1] = wx_node_sum(msg, end + 1);
++				CHECK(wxBlock(msg, end + 2, &reply) && reply.end == end &&
++				      reply.command == (dx ? YSF_WX_DX : YSF_WX_LINK) &&
++				      (st == '8' ? reply.reject == YSF_WX_REJECT_STATE :
++				       !reply.reject && reply.node_id == 1234 && !strcmp(reply.node, "NODE-1") &&
++				       reply.status == (linked ? YSF_WX_LINKED : st - '0') &&
++				       reply.room == (linked ? 14u : 0u) &&
++				       !strcmp(reply.name, linked ? "ABCDEFGHIJKLMNOP" : "")),
++				      "WX code %02x model %02x state %c", codes[i], m, st);
++			}
++		}
++		msg[4] = 0x26;
++		msg[at] = '5';
++		msg[end + 1] = wx_node_sum(msg, end + 1);
++		for (unsigned j = 0; j < end + 2; j++) {
++			msg[j] ^= 1;
++			CHECK(!wxBlock(msg, end + 2, &reply), "WX %02x corrupt byte %u", codes[i], j);
++			msg[j] ^= 1;
++		}
++		// Even with a fresh checksum, a cut state, room ID or name cannot confirm a link.
++		for (unsigned j = 5; j < at + 22; j++) {
++			uint8_t cut[sizeof msg] = {0};
++			memcpy(cut, msg, j);
++			cut[j] = 3;
++			cut[j + 1] = wx_node_sum(cut, j + 1);
++			CHECK(wxBlock(cut, j + 2, &reply) && reply.reject == YSF_WX_REJECT_LAYOUT &&
++			      reply.end == j, "WX %02x cut at %u", codes[i], j);
++		}
++	}
++}
++
+ static void testDirectory(void)
+ {
+ 	uint8_t data[YSF_WX_REQ_MAX];
+@@ -826,6 +902,31 @@ static void testWiresX(void)
+ 		CHECK(delivered == 1 && reply.reject == cases[c].reason && reply.end == end,
+ 		      "diagnose only a complete ACK, case %u", c);
+ 	}
++	// The long replies: 18 bytes (a position, then 6 more) ahead of the node's ID, "12" in no room, "15" in one
++	for (unsigned c = 0; c < 5; c++) {
++		uint8_t msg[200], air[YSF_FRAME_BYTES];
++		bool dx = c & 1, in_room = c & 2, cut = c == 4;
++		unsigned end = cut ? 50 : 143, delivered = 0;
++		memset(msg, ' ', sizeof msg);
++		msg[0] = 1;
++		memcpy(msg + 1, dx ? "\x5d\x52\x5f\x26" : "\x5d\x42\x5f\x26", 4);
++		memcpy(msg + 5, "52R340\x1c\x20\x1c\x20\x1c\x20" "0W", 14);
++		memcpy(msg + 23, "01234NODE-1    ", 15);
++		memcpy(msg + 52, in_room ? "15" "00014GB-HUBNET" : "12", in_room ? 16 : 2);
++		msg[end] = 3;
++		msg[end + 1] = wx_node_sum(msg, end + 1);
++		for (unsigned n = 0; wx_node_frame(msg, end + 2, n, air); n++) {
++			ysf_rx_frame_t fr = { .dch_len = 20, .dch2_valid = true };
++			CHECK(ysf_frame_decode(air, &fr.fich, fr.dch, fr.dch2, NULL), "long reply frame decodes");
++			delivered += ysf_wx_rx_frame(&rx, &fr, &reply);
++		}
++		CHECK(delivered == 1 && reply.command == (dx ? YSF_WX_DX : YSF_WX_LINK) && reply.end == end &&
++		      reply.reject == (cut ? YSF_WX_REJECT_LAYOUT : YSF_WX_REJECT_NONE), "long reply %u", c);
++		if (!cut)
++			CHECK(reply.node_id == 1234 && !strcmp(reply.node, "NODE-1") &&
++			      (reply.status == YSF_WX_LINKED) == in_room && reply.room == (in_room ? 14 : 0) &&
++			      !strcmp(reply.name, in_room ? "GB-HUBNET" : ""), "long reply %u fields", c);
++	}
+ 	payload[90] ^= 1;
+ 	for (unsigned i = 1; i <= 3; i++) {
+ 		f.fich.fn = (uint8_t)i;
+@@ -884,6 +985,7 @@ int main(int argc, char **argv)
+ 	testVW(false);
+ 	testVW(true);
+ 	testWiresX();
++	testWxLayouts();
+ 	testDirectory();
+ 	printf("ysfEngineTest: %d checks, %d failed\n", checks, failures);
+ 	return failures ? 1 : 0;
