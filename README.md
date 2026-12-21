@@ -357,7 +357,10 @@ en **Destino**, pásalo a **Sala WIRES-X**. **Destino** es el indicativo de voz 
 del nombre. Usa **Página siguiente** o **Página anterior** para recorrer los resultados. Al pulsar **OK**
 sobre una sala, el radio solicita la conexión. Espera a que aparezca **Conectado** antes de usar el PTT.
 
-**Buscar nodo** reconoce la respuesta de 127 bytes con subcódigo `1` y estado `5` como una sala enlazada.
+**Buscar nodo**, **Conectar** y **Desconectar** reconocen respuestas cortas y largas con posición.
+Los estados `3` y `5` indican enlace con una sala cuyo ID debe ser válido. El código de modelo
+del nodo puede variar. Una conexión solo se confirma si coincide el ID de la sala solicitada.
+Gracias a **jeffgus** por la compatibilidad con distintos modelos y a **ea1nk** por el formato largo.
 Si el nodo responde en un formato desconocido y no llega otra respuesta válida antes de que termine la espera,
 el radio muestra **Formato de respuesta no compatible**. Las listas incompletas o con suma de verificación
 incorrecta se descartan. Gracias a **9V1BF** por los cambios de compatibilidad, las capturas SDR y las pruebas
