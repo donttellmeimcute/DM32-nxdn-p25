@@ -709,6 +709,9 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'dm32-ysf-budget.patch', cwd=tree)
 	# NXDN and dPMR: the receive filter their standards give (root raised cosine and inverse sinc) in the soft modem
 	run('git', 'apply', '--binary', PATCH_DIR / 'nxdn-rx-filter.patch', cwd=tree)
+	# NXDN: our position after the voice, as Icom radios send it (a data call carrying an NMEA RMC sentence), when
+	# Settings > Location > Send in NXDN calls is on. MMDVM hotspots pass it on to NXDN gateways and their APRS gates
+	run('git', 'apply', '--binary', PATCH_DIR / 'nxdn-gps-tx.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'dstar-rfb-bt55.patch', cwd=tree)
 	if args.extended_fm or args.extended_tx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)

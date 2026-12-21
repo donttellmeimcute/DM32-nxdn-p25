@@ -284,6 +284,7 @@ La release instalable más reciente está en [Releases](../../releases); el flas
 | NXDN96 en el aire | DSD+ sincroniza y decodifica llamadas NXDN96 de este firmware (18 nov, 13:45: TG 91, RID 321, RAN 22, tramas de voz fluyendo) |
 | NXDN48/NXDN96 troncal (Type-C) | **Nuevo** (`nxdn-trunking.patch`). Un canal NXDN con *Troncal* (o el VFO NXDN) acampa en el canal de control (su frecuencia de RX), decodifica el CAC y sigue las asignaciones `VCALL_ASSGN` de su grupo, las llamadas a todos y las de su ID de unidad (o todos los grupos). **Con TX**: se registra (`REG_REQ`) y con PTT pide canal de voz (`VCALL_REQ`, Long CAC por la frecuencia de TX del canal); al asignarse transmite en RTCH en la frecuencia de entrada del canal de voz. Frecuencias por DFA (`SITE_INFO`, OFN/IFN) o por un plan lineal base + número × separación. **Radio**: fila *Troncal* (Off/Grupo/Todos los grupos) en el editor de canal y mosaico 9 *Tronc* en el menú rápido del VFO NXDN (`?` sin registro, `*` en canal de voz). **CPS web**: Troncal, Todos los grupos, base y separación del plan. Pruebas host (CAC y Long CAC, registro, petición, cola, rechazo, concesión, flujos de UI). Codificación del CAC idéntica a DSD-FME; Long CAC y mensajes según SDRTrunk. **Sin probar contra un sitio NEXEDGE/Type-C real**: úsalo solo en un sistema autorizado. Detalles en `docs/spec/nxdn-trunking.md` del parche |
 | NXDN TX | El monitor de servicio de KN4SWB midió FSK error 19,3 % y desviación de símbolo 993 Hz (nominal 1050 Hz) en 441,1125 MHz. **All-call portado:** un canal sin talkgroup ya transmite destino all-call (`e6c105f`, `fix_dst()` en el engine NXDN, con test host). **40 Hz no portable:** el fix candidato (`d30230a`, `.flat_tx_hpf_hz = 40` en el tap de audio plano de la serie vieja) no tiene equivalente en este build — el TX NXDN va por el engine 4FSK nativo del HR_C7000 y la TX RAM lleva símbolos, no audio, así que no hay high-pass que pre-compensar (`3e83541`, documentado en `docs/spec/nxdn.md`). No se toca el gain ni la desviación. Re-medición de KN4SWB pendiente |
+| Posición GPS en NXDN | **Nuevo** (`nxdn-gps-tx.patch`). Con **Ajustes › Ubicación › Enviar en llamadas NXDN** activado y una posición válida, al soltar PTT la radio envía su posición como las Icom: una llamada de datos (DCALL_HDR, bloques DCALL y TX_REL en UDCH) con una frase NMEA `$GPRMC`. Solo en NXDN48 convencional sin cifrado ni scrambler. Probado en host contra el decodificador UDCH de MMDVMHost y el GPSHandler de NXDNGateway, y en el aire (21 dic): DM-32UV → hotspot MMDVM_HS (MMDVMHost: `received RF data header ... 4 blocks`) → NXDNGateway → reflector, posición en el mapa. El hotspot debe estar bien ajustado: con BER > 2 % pierde la cabecera, el final y la llamada de datos (la voz sí pasa) |
 | Modo por canal | Fila **Modo** en cada canal con FM, AM, DMR, P25, NXDN 4800, NXDN 9600, YSF, M17 y D-STAR. |
 | AM | Tipo de canal AM propio, solo RX, en cualquier frecuencia que sintonice el receptor (p. ej. banda aérea) |
 | Recepción ampliada | Activada por defecto. Solo RX fuera de las bandas de TX |
@@ -561,6 +562,14 @@ DMR AES-256 group calls were verified over the air in both directions with stock
 DMR AES protects the voice payload. SMS/TMS and LRRP data are transmitted in the clear. Source and destination IDs, including the talkgroup, and location sent as GPS Info remain visible in DMR signaling. [Packet data encryption tracking](../../issues/70).
 
 GPL-3.0-or-later, RadioFoundry code MIT.
+
+**NXDN position:** with **Settings → Location → Send in NXDN calls** on and a position available, the radio sends
+it after each NXDN48 voice transmission the way Icom radios do: a data call (DCALL_HDR, DCALL blocks and TX_REL in
+UDCH frames) carrying an NMEA `$GPRMC` sentence. MMDVM hotspots forward it, and NXDNGateway or other APRS gates can
+place it on the map. It is never sent after an encrypted, scrambled, trunked or NXDN96 call. Patch
+`integration/current/nxdn-gps-tx.patch`; off by default. Checked on air through an MMDVM_HS hotspot and
+NXDNGateway. The hotspot needs a good frequency offset: at 2-3 % BER it loses the header, the end and the data call
+while the voice still gets through.
 
 **MDC-1200 ID on FM channels:** an FM channel can send its 4-digit hex unit ID when a transmission starts,
 ends or both, and can decode the IDs it receives (shown under the signal meter, then as the last ID heard). The settings
