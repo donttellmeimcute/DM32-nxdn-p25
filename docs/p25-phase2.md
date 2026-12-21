@@ -116,7 +116,10 @@ dsd-fme (`p25p2_frame.c`, `p25p2_xcch.c`, `p25p2_vpdu.c`). The code is new.
 | Receiver (`p2_rx`) | Finds S-ISCH (up to 4 bit errors), takes the burst number from the I-ISCH, then descrambles, decodes and hands out MAC PDUs and code words with the encrypted flag. |
 
 Encryption: MAC_PTT's algorithm ID, the ESS, or the encrypted bit of the voice channel user message marks a call
-encrypted. The receiver reports it and the radio would mute it. Nothing is decrypted, and there is no key input.
+encrypted. AES-256 (ALGID 0x84) Phase 2 voice is supported in the `--p25-phase2` build using the channel's selected
+traffic key slot: RX decrypts 4V/2V frames with AES-256 OFB after ESS/MAC_PTT sync, and TX encrypts queued AMBE+2
+air frames when the channel explicitly enables `P25_TCH_TX_KEY` (authorized systems only). Calls with a missing or
+mismatched key, or another algorithm, remain muted; clear ALGID 0x80 is unchanged. See [aes256.md](aes256.md).
 
 ### Initial simulator inbound bursts (radio to site)
 
