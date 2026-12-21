@@ -1,5 +1,7 @@
 # DM32-nxdn-p25 — NXDN-P25-DM32 multimodo para el Baofeng DM-32UV
 
+**[TETRA RX · DM-32UV y DM-1801 Pro](docs/tetra-rx.md)** · Perfil experimental TMO/DMO, solo recepción. Incluye TMO y DMO en el VFO, canales de memoria, CPS y voz en claro con las tablas de ETSI que añade el usuario en el flasher.
+
 [![Regálame un radio en Throne](https://img.shields.io/badge/Throne-Reg%C3%A1lame%20un%20radio-ff69b4?style=for-the-badge)](https://throne.com/lyraarsgoetia) [![Apóyame en Ko-fi](https://img.shields.io/badge/Ko--fi-Ap%C3%B3yame-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/lyraarsgoetia)
 
 **¿Quieres firmware para tu radio?** Regálamelo desde mi lista de deseos y lo porto: **<https://throne.com/lyraarsgoetia>** · *Want firmware for your radio? Gift it from my wishlist and I'll port it.*
@@ -35,6 +37,17 @@ El editor reutiliza la ficha de **DMR Tier III** para guardar un sistema **Capac
 Se han probado tramas sintéticas, audio simulado, selección del slot y bloqueo de PTT. Quedan fuera de esta versión Linked Capacity Plus, acceso restringido RAS, llamadas privadas, datos, emergencia y entrada por PTT a una llamada en curso. Conserva una copia del codeplug y usa un firmware y un editor compatibles.
 
 
+## Fijar un grupo en P25T
+
+En la pantalla principal, mantén pulsado **9** mientras escuchas una llamada de grupo P25T.
+Verás **HOLD TG** y el número del grupo. El escaneo de zona se pausa y la radio sigue las respuestas
+del grupo aunque el sistema le asigne otra frecuencia de voz. Funciona también sin escaneo de zona.
+
+Mantén pulsado **9** de nuevo, incluso entre llamadas, para soltar el grupo y reanudar el escaneo si
+estaba activo. Cambiar de canal también borra la selección. Es un ajuste temporal de recepción.
+El destino del PTT, la afiliación y el codeplug se mantienen. **Sin TG activo** indica que necesitas
+esperar a una llamada de grupo para fijarla.
+
 ## Recepción P25 en redes simulcast
 
 La compensación experimental de ecos viene activada en el receptor P25 Fase 1, tanto en canales convencionales como en el canal de control y la voz FDMA de sistemas troncales. No requiere editar el codeplug. El módem estima el efecto de los símbolos vecinos durante la sincronización y solo aplica la corrección si reduce el error. Al perder la sincronización o cambiar de frecuencia descarta esos coeficientes.
@@ -42,6 +55,15 @@ La compensación experimental de ecos viene activada en el receptor P25 Fase 1, 
 Se probó con audio de discriminador a 8 kHz y ecos simulados. La entrada del módem carece de muestras I/Q, así que esta mejora tiene límites frente a distorsión LSM intensa. Falta validarla en redes reales. La transmisión no cambia.
 
 En la imagen experimental `-p25p2`, el receptor de voz TDMA también puede sincronizarse desde cualquiera de las dos cabeceras de una pareja fuerte. Sigue verificando la ranura, el grupo y el estado de cifrado antes de abrir el audio.
+
+Si el receptor no sincroniza, consulta [cómo comparar el canal de control con el VFO](docs/p25-phase2.md#when-a-control-channel-does-not-lock).
+
+## Corregir el nombre de un contacto
+
+En **Contactos**, selecciona el contacto, pulsa **#** y elige **Renombrar**.
+Corrige el nombre y confirma con **OK**. Se conserva el número de contacto,
+el ID, el tipo y la ranura. Las listas RX siguen apuntando al mismo registro.
+Para borrar contactos o cambiar la composición de una lista RX, usa el CPS.
 
 ## Modos digitales
 
@@ -103,6 +125,18 @@ Descarga [dm32-codeplug-editor.zip](https://github.com/donttellmeimcute/DM32-nxd
 **Nivel de recepción digital.** Abre **Settings → Sound → Digital RX level → Auto level**
 para compensar voces fuertes y débiles en DMR, P25, NXDN, YSF, M17 y D-STAR. El ajuste inicial es **Off (0 dB)**.
 
+### Audio de transmisión en M17 y D-STAR
+
+En el DM32-UV, activa **Settings → Talk & listen → Mic AGC** para que el radio ajuste el nivel del micrófono
+al hablar y limite los picos antes de codificar. M17 también realza las consonantes mediante preénfasis.
+D-STAR conserva el tono seleccionado. El ajuste se comparte con DMR y se aplica al iniciar la siguiente
+transmisión. Si ya estaba activo, se usará también en M17 y D-STAR. Apágalo para volver a la ganancia manual.
+
+**English.** Enable **Settings → Talk & listen → Mic AGC** to level M17 and D-STAR transmit audio and limit peaks.
+M17 adds pre-emphasis. D-STAR keeps your selected tone. The switch is shared with DMR and takes effect
+at the next PTT. If it was already on, it now covers both modes. Turn it off to restore manual gain.
+See [audio tests and limitations](docs/voice-agc.md).
+
 ### Tono de transmisión D-STAR y tema negro/naranja
 
 En **Settings → Talk & listen → D-STAR TX tone**, **Treble (Agudos)** reduce los graves profundos y
@@ -111,7 +145,7 @@ para desactivar la ecualización. **Low cut** y **Bright** conservan su ajuste. 
 se aplica en la siguiente pulsación de PTT.
 
 Adaptación del [audio D-STAR de Jeff Gustafson (jeffgus)](https://github.com/jeffgus/DM32-nxdn-p25/releases/tag/v2026.12.13-b50da3a8).
-El preamplificador digital de D-STAR usa +30 dB con limitador de picos. **Mic gain** sigue ajustando el nivel.
+Con **Mic AGC** apagado, D-STAR usa el preamplificador de +30 dB con limitador de picos y el ajuste **Mic gain**.
 El codificador realza los armónicos de la voz cuando distingue el habla del ruido de fondo.
 La calidad de este cambio queda pendiente de escucha en un receptor físico.
 
@@ -125,7 +159,7 @@ los colores personalizados para cuando selecciones otro tema.
 
 **English.** **Settings → Talk & listen → D-STAR TX tone** defaults to **Treble**. Select **Normal**
 again after updating to bypass the tone filter. **Low cut** and **Bright** keep their previous responses.
-All four settings use the new D-STAR preamp and block peak limiter. Select **Settings → Display → Theme → Black/orange** for orange
+With **Mic AGC** off, all four settings use the fixed D-STAR preamp and block peak limiter. Select **Settings → Display → Theme → Black/orange** for orange
 text and numbers on a black background across Home and the menus.
 
 ### Copiar ajustes entre dos DM-32UV
@@ -297,11 +331,60 @@ los temas junto con el estado de conexión y la indicación para salir. La panta
 la dibuja la versión instalada, así que el cambio se verá al volver a entrar en
 PC Loader después de instalar esta versión. El cargador de fábrica queda intacto.
 
+### FM fuera de banda nominal en la imagen experimental
+
+Para transmitir en **todos los modos disponibles** en 200–350 MHz, usa
+`python3 tools/build_current.py --extended-tx`. La imagen **-xtx** permite FM, DMR, P25, NXDN,
+YSF, M17 y D-STAR en el VFO y en memorias con TX autorizado. Conserva los límites de
+excitación del amplificador durante las ráfagas digitales. Los canales de solo recepción,
+AM y AUTO siguen sin transmitir. Esta opción es experimental y requiere validación de RF en banco.
+
+La opción `python3 tools/build_current.py --extended-fm` genera una imagen separada con el sufijo
+`-xfm`. Habilita 200–350 MHz para recepción y PTT manual en FM estrecha (12,5 kHz), incluso con
+**RX past bands** desactivado. Elige FM en el VFO o una memoria autorizada para TX. Se conservan los bloqueos
+de los canales de solo recepción, de los modos digitales y del hotspot en ese intervalo. La compilación
+normal conserva sus límites anteriores.
+
+El equipo requiere datos de calibración válidos y limita la excitación del amplificador. La potencia indicada
+en pantalla no es una medida de salida en este intervalo. La sensibilidad, la potencia y las emisiones
+espurias están pendientes de medición. Verifica el equipo en banco con carga de 50 Ω y analizador antes
+de usar una antena. Transmite únicamente en las frecuencias y condiciones autorizadas.
+
 ### WIRES-X desde el DM-32UV
 
 En un canal o VFO YSF, abre **Menú rápido › 9 WX**. **Buscar nodo** consulta qué nodo responde y muestra la sala
 enlazada. Para cambiarla, selecciona **Conectar por ID**, teclea los cinco dígitos y pulsa **OK**. **Desconectar**
 solicita cerrar el enlace. Espera el estado que confirma el nodo antes de hablar con PTT.
+
+**Guardar una sala por canal.** En una memoria YSF, usa **Conectar por ID** y, cuando responda el nodo,
+vuelve a la pantalla principal y mantén pulsado **OK**. Se guardarán la sala y los demás cambios temporales
+del canal. También puedes escribir los cinco dígitos en **Sala WIRES-X** en el editor del canal o en el CPS,
+sin transmitir. Para quitar la sala, deja ese campo vacío y guarda. En CSV usa la columna `YSF Room ID`
+y conserva los ceros iniciales, por ejemplo `00014`.
+
+**Conectar desde memoria.** Selecciona el canal y mantén pulsado **9** en la pantalla principal. Espera
+la confirmación del nodo. Cambiar de canal o escanear no transmite. **Conectar por ID** también muestra
+la sala guardada y permite escribir otra. **Desconectar** conserva la memoria. Si habías puesto el número
+en **Destino**, pásalo a **Sala WIRES-X**. **Destino** es el indicativo de voz y **DG-ID** controla el grupo de radio.
+
+**Salas** pide al nodo una página de hasta 20 salas. **Buscar salas** permite escribir hasta 16 caracteres
+del nombre. Usa **Página siguiente** o **Página anterior** para recorrer los resultados. Al pulsar **OK**
+sobre una sala, el radio solicita la conexión. Espera a que aparezca **Conectado** antes de usar el PTT.
+
+**Buscar nodo** admite las respuestas WIRES-X de distintos modelos y las que incluyen la posición del nodo.
+Los estados `3` y `5` requieren un ID de sala válido. Gracias a jeffgus (#547) y ea1nk (#554) por las correcciones.
+Si el nodo responde en un formato desconocido y no llega otra respuesta válida antes de que termine la espera,
+el radio muestra **Formato de respuesta no compatible**. Las listas incompletas o con suma de verificación
+incorrecta se descartan. Gracias a **9V1BF** por los cambios de compatibilidad, las capturas SDR y las pruebas
+por radio de la versión aportada, y a **Jeff Gustafson** por la implementación de referencia del directorio.
+
+**Conectar** y **Desconectar** aceptan el prefijo `5D 41 5F` con cualquier cuarto byte.
+Si la respuesta pasa la suma de verificación y no confirma lo solicitado, baja hasta **Motivo**,
+**Bytes de resp.** y **Sec/Est/ETX** en **9 WX**. La secuencia y el estado se muestran en hexadecimal
+y la posición de ETX en decimal. `--` indica que faltaba el estado. Si ves **Sin confirmar**,
+**Sala incorrecta** indica que el nodo informó otra sala y **Sigue conectado** indica que el enlace
+seguía activo tras pedir la desconexión.
+El radio puede consultar el estado una vez antes de mostrar el diagnóstico, sin repetir la orden.
 
 Si el radio indica **RX** y después aparece **Sin respuesta**, revisa la fila **RX**.
 **Data FR 1/4** indica que llegó en orden el primer fragmento de los cuatro esperados.
@@ -310,8 +393,13 @@ Con **4/4**, aún se exige que la respuesta corresponda a la consulta y pase la 
 El receptor vuelve a decodificar los bloques dañados usando el nivel de cada símbolo y conserva
 las comprobaciones de CRC. Esta segunda pasada se realiza en recepción, sin volver a transmitir.
 
-Cada comando se envía una sola vez. El radio da al nodo unos 600 ms adicionales para sincronizarse y espera
-la respuesta hasta seis segundos después de terminar la transmisión. Si aparece **Desconectado** junto con el
+El equipo envía la orden de conectar o desconectar una vez. Acepta el acuse del nodo o un informe
+de estado que confirme la sala solicitada o la desconexión. Si a los seis segundos de terminar la transmisión
+falta la confirmación y el equipo sigue libre en la misma frecuencia, envía una sola consulta **Buscar nodo**.
+**Sin confirmar** significa que el nodo pudo aplicar la orden, pero el equipo no recibió una confirmación válida.
+**Sin respuesta** queda reservado para una consulta manual sin respuesta válida.
+
+Si aparece **Desconectado** junto con el
 nombre del nodo, la consulta tuvo éxito y el nodo está libre. Si aparece **Sin respuesta**, verifica el indicativo
 YSF, las frecuencias y la desviación del nodo. El DG-ID de recepción 00 acepta respuestas de cualquier DG-ID.
 
@@ -425,6 +513,8 @@ Apoyar en Ko-fi o regalar un radio es apoyar mi tiempo de desarrollo. El firmwar
 - **RadioFoundry**: The RadioFoundry Authors (MIT; avisos conservados en el parche).
 - Fila de modo con AM, recepción ampliada, DMon en P25/NXDN, AES-256 en DMR/P25/NXDN, tonos de permiso estilo Motorola y la
   serie anterior: **lyra XE1POC**.
+- **[ea1nk](https://github.com/ea1nk)**: filtro de recepción RRC de 31 coeficientes y compensación inversa sinc para mejorar la sensibilidad de NXDN48, NXDN96 y dPMR ([PR #551](https://github.com/donttellmeimcute/DM32-nxdn-p25/pull/551)); incluye mediciones de banco y simulaciones. La mejora en sensibilidad RF depende del equipo y queda pendiente de validar en la revisión integrada.
+- **[pyopower/M17Forge](https://github.com/pyopower/M17Forge)** y los autores de **RadioFoundry** aportaron el control automático de ganancia y el limitador de picos para M17 y D-STAR. Se conservan los [avisos MIT](LICENSES/M17Forge/LICENSE) y la adaptación del tono D-STAR de **Jeff Gustafson (jeffgus)**.
 - **9V1BF** ayudó a mejorar D-STAR con capturas de RF y pruebas de interoperabilidad con el IC-705.
 - **Jim Ancona (N1ADJ)** y el **M17 Project**: suite de conformidad y vectores usados en la [prueba local de CRC‑16 de M17](docs/m17-crc-conformance.md).
 
@@ -433,6 +523,32 @@ El proyecto se distribuye bajo [GPL-3.0-or-later](LICENSE) salvo que un archivo 
 ---
 
 ## English summary
+
+**P25T talkgroup hold.** On Home, hold **9** during a group call. **HOLD TG** and the group ID appear.
+The radio pauses zone scanning and follows replies even when the system assigns another voice frequency.
+Hold **9** again to release the group and resume an active scan. This also works between calls.
+Changing channels clears the hold. It affects reception only and leaves PTT and affiliation unchanged.
+
+**YSF directory.** Under **Quick → 9 WX**, select **Rooms** to browse the node's directory or
+**Search rooms** to enter a name. Press **OK** on a room to connect. The radio verifies the entire
+page before displaying it. **Find node** also recognizes the 127-byte linked-room response with
+subcode `1` and state `5`. An unknown but checksum-valid DX reply leaves the request open for a
+supported response until timeout.
+
+**YSF room memory.** On a stored YSF channel, use **Quick → 9 WX → Connect by ID**. Enter the five digits,
+press **OK** and wait for the node to reply. Return to Home and **hold OK** to save the room and any other
+temporary channel changes. Next time, select that channel and **hold 9** to link. Wait for **Connected**
+before speaking. Tuning and scanning alone never send a link request.
+
+The radio accepts a matching node status report as confirmation. After six seconds without a match,
+an idle radio on the same frequency can send one Find Node inquiry. It never repeats the room change.
+A timeout leaves the result unknown. The optional `--extended-fm` image enables experimental manual
+narrow FM on 200–350 MHz. Verify RF output into a dummy load before use.
+
+To program a room without transmitting, edit **WIRES-X room** on the radio or in the codeplug editor and save.
+Use the **YSF Room ID** column in CSV. Keep leading zeros such as `00014`. A blank field clears the preset.
+If you entered the room number in **Destination**, move it to **WIRES-X room** and use your usual voice
+destination (typically **ALL**) and DG-ID.
 
 Open firmware for the Baofeng DM-32UV with DMR (Tier II and Tier III), P25 Phase 1, NXDN48/NXDN96,
 M17, YSF (V/D-1, DN and VW), D-STAR DV simplex, FM and AM receive. D-STAR is available in the VFO and stored
