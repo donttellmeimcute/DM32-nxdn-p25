@@ -54,6 +54,15 @@ Se probó con audio de discriminador a 8 kHz y ecos simulados. La entrada del m�
 
 En la imagen experimental `-p25p2`, el receptor de voz TDMA también puede sincronizarse desde cualquiera de las dos cabeceras de una pareja fuerte. Sigue verificando la ranura, el grupo y el estado de cifrado antes de abrir el audio.
 
+Si el receptor no sincroniza, consulta [cómo comparar el canal de control con el VFO](docs/p25-phase2.md#when-a-control-channel-does-not-lock).
+
+## Corregir el nombre de un contacto
+
+En **Contactos**, selecciona el contacto, pulsa **#** y elige **Renombrar**.
+Corrige el nombre y confirma con **OK**. Se conserva el número de contacto,
+el ID, el tipo y la ranura. Las listas RX siguen apuntando al mismo registro.
+Para borrar contactos o cambiar la composición de una lista RX, usa el CPS.
+
 ## Modos digitales
 
 | Modo | Disponible en la compilación oficial |
@@ -489,6 +498,7 @@ Apoyar en Ko-fi o regalar un radio es apoyar mi tiempo de desarrollo. El firmwar
 - **RadioFoundry**: The RadioFoundry Authors (MIT; avisos conservados en el parche).
 - Fila de modo con AM, recepción ampliada, DMon en P25/NXDN, AES-256 en DMR/P25/NXDN, tonos de permiso estilo Motorola y la
   serie anterior: **lyra XE1POC**.
+- **[ea1nk](https://github.com/ea1nk)**: filtro de recepción RRC de 31 coeficientes y compensación inversa sinc para mejorar la sensibilidad de NXDN48, NXDN96 y dPMR ([PR #551](https://github.com/donttellmeimcute/DM32-nxdn-p25/pull/551)); incluye mediciones de banco y simulaciones. La mejora en sensibilidad RF depende del equipo y queda pendiente de validar en la revisión integrada.
 - **9V1BF** ayudó a mejorar D-STAR con capturas de RF y pruebas de interoperabilidad con el IC-705.
 - **Jim Ancona (N1ADJ)** y el **M17 Project**: suite de conformidad y vectores usados en la [prueba local de CRC‑16 de M17](docs/m17-crc-conformance.md).
 
