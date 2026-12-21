@@ -1,0 +1,6 @@
+Memory region         Used Size  Region Size  %age Used
+           FLASH:      813808 B       880 KB     90.31%
+             RAM:      190272 B     211456 B     89.98%
+      DMR_REPLAY:       11632 B      12016 B     96.80%
+image build/dm32-random-writing-background/rfoundry_dm32.bin: 813808 bytes, version c0df4497-vvd4
+codec: no supported dm32 stock firmware in codecs, built without the codec (codecs/README.md)

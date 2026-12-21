@@ -1,0 +1,2835 @@
+--- a/boards/dm32/board.c
++++ b/boards/dm32/board.c
+@@ -66,7 +66,11 @@
+ 	{ KEY_UP, ACT_NAV_UP, ACT_NAV_UP, false, true, 'B' },
+ 	{ KEY_DOWN, ACT_NAV_DOWN, ACT_NAV_DOWN, false, true, 'C' },
+ 	{ KEY_LEFT, ACT_NAV_LEFT, ACT_USER_1, false, true, 0 },
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++	{ KEY_RIGHT, ACT_NAV_RIGHT, ACT_HOME_RANDOM_COLORS, false, true, 0 },
++#else
+ 	{ KEY_RIGHT, ACT_NAV_RIGHT, ACT_USER_4, false, true, 0 },
++#endif
+ 	{ KEY_STAR, ACT_QUICK, ACT_QUICK, false, false, '*' },
+ 	{ KEY_HASH, ACT_CONTEXT, ACT_CONTEXT, false, false, '#' },
+ 	{ KEY_0, ACT_DIGIT_0, ACT_DIGIT_0, false, false, 0 },
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -199,6 +199,10 @@
+ CONFIG_UI_COLOR ?= y
+ CONFIG_UI_KAWAII ?= n
+ CONFIG_UI_BUBBLES ?= $(CONFIG_UI_KAWAII)
++# Readable randomized semantic palette on Bubble-capable color displays.
++CONFIG_UI_RANDOM_STYLE ?= $(CONFIG_UI_BUBBLES)
++# Five received station identities on the semantic-style voice transmit screen.
++CONFIG_UI_TX_LAST_HEARD ?= $(CONFIG_UI_BUBBLES)
+ # Phase 2 is composed from a separate overlay and needs the space occupied by the proportional font.
+ CONFIG_UI_BUBBLE_FONT ?= $(if $(wildcard core/radio/phase2_radio.inc),n,y)
+ # the Settings menu on the radio (off: settings keep their stored values and are set with qdmr; docs/spec/ui.md)
+@@ -415,7 +419,7 @@
+ 
+ # Tools > RSSI graph: a time history for the tuned receive frequency.
+ CONFIG_RSSI_GRAPH ?= n
+-FEATURES += RSSI_GRAPH UI_BUBBLES UI_BUBBLE_FONT
++FEATURES += RSSI_GRAPH UI_BUBBLES UI_BUBBLE_FONT UI_RANDOM_STYLE UI_TX_LAST_HEARD
+ FEATURES += MONITOR_SCAN CW AUTO_DIGITAL
+ CONFIG_AUTO_DIGITAL = $(CONFIG_MONITOR_SCAN)
+ 
+--- a/core/config.h
++++ b/core/config.h
+@@ -229,6 +229,12 @@
+ #ifndef CONFIG_UI_BUBBLES
+ #define CONFIG_UI_BUBBLES			0
+ #endif
++#ifndef CONFIG_UI_RANDOM_STYLE
++#define CONFIG_UI_RANDOM_STYLE		CONFIG_UI_BUBBLES
++#endif
++#ifndef CONFIG_UI_TX_LAST_HEARD
++#define CONFIG_UI_TX_LAST_HEARD		CONFIG_UI_BUBBLES
++#endif
+ #ifndef CONFIG_UI_BUBBLE_FONT
+ #define CONFIG_UI_BUBBLE_FONT			1
+ #endif
+--- a/core/input/keyassign.c
++++ b/core/input/keyassign.c
+@@ -33,10 +33,15 @@
+ #if CONFIG_BCAST_FM && CONFIG_VFO_FM
+ 	[KEYFN_BCAST_FM] = ACT_BCAST_FM,
+ #endif
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++	[KEYFN_RANDOM_COLORS] = ACT_RANDOM_COLORS,
++#endif
+ };
+ 
+ bool keyassign_allowed(uint8_t fn, bool hold)
+ {
++	if (fn == KEYFN_RANDOM_COLORS)
++		return hold && CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR;
+ 	if (fn >= KEYFN_COUNT) {
+ 		return false;
+ 	}
+--- a/core/input/keyassign.h
++++ b/core/input/keyassign.h
+@@ -49,6 +49,7 @@
+ 	KEYFN_DGID_DOWN,	// YSF: the previous DG-ID (CONFIG_YSF)
+ 	KEYFN_TALKAROUND,	// temporary direct TX on the receive frequency
+ 	KEYFN_BCAST_FM,		// temporary broadcast FM receiver
++	KEYFN_RANDOM_COLORS,	// regenerate the Random visual style (hold on Home)
+ 	KEYFN_COUNT
+ } keyfn_t;
+ 
+--- a/core/settings/settings.c
++++ b/core/settings/settings.c
+@@ -29,7 +29,11 @@
+ _Static_assert(sizeof(settings_t) % 4 == 0, "settings_t has tail padding");
+ _Static_assert(offsetof(settings_t, dual_b) == SETTINGS_PAGE_BYTES, "page 1 starts at its first field");
+ _Static_assert(offsetof(settings_t, ref_trim_ppb) % 2 == 0, "ref_trim_ppb is aligned");
++#if CONFIG_UI_RANDOM_STYLE
++_Static_assert(sizeof(settings_t) == 532, "settings_t with visual presets changed size");
++#else
+ _Static_assert(sizeof(settings_t) == 472, "settings_t changed size: update docs/spec/settings-store.md 3 and this");
++#endif
+ 
+ static settings_t live;			// under the quick lock
+ static settings_t saved;		// what the newest record holds (or the defaults)
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -280,6 +280,10 @@
+ 	uint8_t rs_airband_step;	// radio_settings_t.airband_step + 1, 0 = the default (25 kHz); appended
+ 	uint8_t rs_scan_start;	// 0 low, 1 current, 2 last, formerly zero padding
+ 	uint8_t reserved_airband[2];	// keeps the record free of padding (settings-store.md 3)
++#if CONFIG_UI_RANDOM_STYLE
++	// Six palette indices, four bits each, three bytes per slot. Zero means empty.
++	uint8_t visual_presets[20][3];
++#endif
+ } settings_t;
+ 
+ // Pages: settings_t is stored as records of SETTINGS_PAGE_BYTES each (settings-store.md 2.1). Only the pages its size
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -41,7 +41,7 @@
+ 
+ static bool custom_ui_enabled(void)
+ {
+-	return (ui_style == UI_STYLE_BUBBLE_PINK || (ui_style >= UI_STYLE_BUBBLE_TAN && ui_style <= UI_STYLE_BUBBLE_LIGHT_PINK) || ui_style == UI_STYLE_BUBBLE_BLACK_RED) && ui_style_available() &&
++	return (ui_style == UI_STYLE_BUBBLE_PINK || (ui_style >= UI_STYLE_BUBBLE_TAN && ui_style <= UI_STYLE_BUBBLE_LIGHT_PINK) || semantic_style()) && ui_style_available() &&
+ 	       (ui_theme == UI_THEME_DARK || ui_theme == UI_THEME_LIGHT);
+ }
+ 
+@@ -62,7 +62,11 @@
+ 	cu_p.rx = CU_GREEN;
+ 	cu_p.rxink = CU_ONCOL;
+ 	cu_p.sel_line = 0;	// 0: no border round the selected bubble
++	#if CONFIG_UI_RANDOM_STYLE
++	switch (random_style() ? UI_STYLE_BUBBLE_RANDOM : ui_style) {
++#else
+ 	switch (ui_style) {
++#endif
+ 	case UI_STYLE_BUBBLE_TAN:	// the two swapped; the black screen keeps tan text
+ 		cu_p.box = cu_p.heard = RGB565(201, 191, 159);
+ 		cu_p.tan = cu_p.sel = cu_p.tag_line = cu_p.tag_ink = RGB565(58, 58, 57);
+@@ -144,16 +148,26 @@
+ 		cu_p.edit = RGB565(253, 190, 112);
+ 		cu_p.warn = RGB565(113, 55, 14);
+ 		break;
++	#if CONFIG_UI_RANDOM_STYLE
++	case UI_STYLE_BUBBLE_RANDOM:
++#endif
+ 	case UI_STYLE_BUBBLE_BLACK_RED:
+ 		// Pure black canvas, nearly black cards, red text, green RX and blue caller identity.
+ 		cu_p.paper = 0;
+ 		cu_p.box = RGB565(8, 0, 0);
+-		cu_p.tan = cu_p.sel = cu_p.heard = cu_p.tag_line = cu_p.tag_ink = BLACK_RED_TEXT;
++		cu_p.tan = cu_p.sel = cu_p.heard = cu_p.tag_line = cu_p.tag_ink = STYLE_TEXT;
+ 		cu_p.ink = 0;
+ 		cu_p.dim = RGB565(208, 48, 48);
+ 		cu_p.line = RGB565(88, 24, 24);
+-		cu_p.rx = BLACK_RED_SIGNAL;
++		cu_p.rx = STYLE_SIGNAL;
+ 		cu_p.rxink = 0;
++		if (random_style()) {
++			cu_p.box = RGB565(8, 8, 8);
++			cu_p.sel = RGB565(16, 16, 16);
++			cu_p.sel_line = STYLE_TEXT;
++			cu_p.ink = cu_p.dim = STYLE_TEXT;
++			cu_p.line = RGB565(160, 160, 160);
++		}
+ 		break;
+ 	case UI_STYLE_BUBBLE_PINK:
+ 		cu_p.box = RGB565(78, 27, 55);
+@@ -308,7 +322,16 @@
+ // Draw s with its left edge at x on baseline y. Edges are mixed with what is already there
+ static int cu_draw(const cu_sface_t *fc, int x, int base, const char *s, color_t c)
+ {
++	const char *start=s, *end=s;
++	color_t ink=c;
++	bool custom=semantic_style();
++	const char *id_suffix = custom && c == STYLE_NAME ? strstr(s," - ") : NULL;
+ 	for (; *s; s++) {
++		if (custom && s >= end) {
++			ink = id_suffix && s >= id_suffix ? STYLE_TEXT : c;
++			if (c != STYLE_NAME && c != CU_WARN && !(random_style() && (c == 0 || c == CU_ONCOL)) && (s == start || !semantic_alnum(s[-1])))
++				end=semantic_token(s,&ink);
++		}
+ 		const cu_sglyph_t *g = cu_glyph(fc, (uint8_t)*s);
+ 		if (g == NULL)
+ 			continue;
+@@ -320,12 +343,12 @@
+ 			for (int col = 0; col <= g->w; col++) {
+ 				unsigned a = col < g->w ? (row[col >> 2] >> (6 - 2 * (col & 3))) & 3u : 0u;
+ 				if (run0 >= 0 && a != run_a) {
+-					if (run_a == 3)
+-						gfx_hline(x + g->xoff + run0, yy, col - run0, c);
+-					else
++					if (run_a == 3 || (custom && gfx_bpp() == 4 && run_a == 2))
++						gfx_hline(x + g->xoff + run0, yy, col - run0, ink);
++					else if (!(custom && gfx_bpp() == 4))
+ 						for (int k = run0; k < col; k++)
+ 							gfx_pixel(x + g->xoff + k, yy,
+-								  cu_mix(c, gfx_get_pixel(x + g->xoff + k, yy), run_a));
++								  cu_mix(ink, gfx_get_pixel(x + g->xoff + k, yy), run_a));
+ 					run0 = -1;
+ 				}
+ 				if (run0 < 0 && a != 0) {
+@@ -421,7 +444,11 @@
+ 		ui_draw_hint(s->toast, true);
+ 		return;
+ 	}
+-	if (hint == NULL || (!always && !s->hints))
++	if (hint == NULL || (!always && !s->hints
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++	                     && !s->preset_slot
++#endif
++	                     ))
+ 		return;
+ 	const font_t *font = ui_layout.tiny;
+ 	int width = gfx_width();
+@@ -452,9 +479,9 @@
+ #define CU_METER_W (8 * CU_METER_STEP - 4)
+ static void cu_meter(int x, int y, int lit, color_t on, color_t off)
+ {
+-	if (black_red_style()) {
+-		on = BLACK_RED_SIGNAL;
+-		off = RGB565(0, 40, 12);
++	if (semantic_style()) {
++		on = STYLE_SIGNAL;
++		off = random_style() ? RGB565(48,48,48) : RGB565(0, 40, 12);
+ 	}
+ 	for (int i = 0; i < 8; i++)
+ 		cu_bubble(x + i * CU_METER_STEP, y, CU_METER_STEP - 4, 10, 2, i < lit ? on : off);
+@@ -485,7 +512,7 @@
+ static void cu_signal(int x, int cy, int lit)
+ {
+ 	for (int i = 0; i < 4; i++)
+-		gfx_fill(x + i * 5, cy + 8 - (4 + i * 4), 3, 4 + i * 4, i < lit ? (black_red_style() ? BLACK_RED_SIGNAL : CU_TAN) : (black_red_style() ? RGB565(0, 40, 12) : CU_LINE));
++		gfx_fill(x + i * 5, cy + 8 - (4 + i * 4), 3, 4 + i * 4, i < lit ? (semantic_style() ? STYLE_SIGNAL : CU_TAN) : (semantic_style() ? (random_style() ? RGB565(48,48,48) : RGB565(0, 40, 12)) : CU_LINE));
+ }
+ 
+ static void cu_battery(int x, int cy, int pct, color_t on)
+@@ -516,7 +543,7 @@
+ 		word = TR(TOP_CHIP_SCAN, "SCAN");
+ 	switch (st) {
+ 	case RS_RX: word = "RX"; fill = CU_RXC; ink = CU_RXINK; break;
+-	case RS_TX: word = v->aprs_tx ? "TX APRS" : "TX"; fill = CU_RED; ink = CU_WHITE; break;
++	case RS_TX: word = v->aprs_tx ? "TX APRS" : "TX"; fill = CU_RED; ink = random_style() ? 0 : CU_WHITE; break;
+ 	case RS_TX_DENIED: word = TR(TOP_STATE_NO_TX, "NO TX"); fill = CU_AMBER; ink = CU_ONCOL; break;
+ 	default: idle = true; break;
+ 	}
+@@ -629,7 +656,7 @@
+ 	const ui_layout_t *L = &ui_layout;
+ 	int w = gfx_width(), x0 = CU_STRIP_X_PAD, bw = w - 2 * CU_STRIP_X_PAD;
+ 	bool sel = s->dual.sel == i, rx = p->rx;
+-	color_t main = rx && !black_red_style() ? CU_RXC : CU_TAN;
++	color_t main = rx && !semantic_style() ? CU_RXC : CU_TAN;
+ 	cu_bubble(x0, y, bw, ph, 10, CU_BOX);
+ 
+ 	// A/B tag, filled on receive and outlined at rest. The selected channel has an arrow.
+@@ -848,7 +875,7 @@
+ 	ui_col.dim = light || ui_style == UI_STYLE_BUBBLE_GREEN ? CU_TAN : CU_DIM;
+ 	ui_col.rx = CU_RXC;
+ 	ui_col.warn = light || ui_style == UI_STYLE_BUBBLE_GREEN ? RGB565(72, 34, 0) : CU_AMBER;
+-	if (!black_red_style() && s->home_text_color && s->home_text_color < UI_ACCENT_COUNT) {
++	if (!semantic_style() && s->home_text_color && s->home_text_color < UI_ACCENT_COUNT) {
+ 		color_t c = acc[s->home_text_color];
+ 		// Darken the accent on light cards. Green needs a darker shade still.
+ 		if (light || ui_style == UI_STYLE_BUBBLE_GREEN)
+@@ -916,7 +943,7 @@
+ static bool cu_single_ok(const radio_view_t *v, const ui_state_t *s)
+ {
+ 	if (v->hotspot || v->am_unavailable || v->bcast || v->state >= RS_TX || s->dmr_off ||
+-	    s->scanning || s->locked || s->large_text || s->entry || (!black_red_style() && s->home_text_color) || v->temporary || board_hwopt_pending())
++	    s->scanning || s->locked || s->large_text || s->entry || (!semantic_style() && s->home_text_color) || v->temporary || board_hwopt_pending())
+ 		return false;
+ #if CONFIG_DMR
+ 	if (v->ch.mode == RADIO_MODE_DMR &&
+@@ -1057,6 +1084,15 @@
+ 	sb_str(&b, " MHz");
+ 
+ 	int sq_y = my + mh - 16;
++	// Fine grey section separators: the first under the large call/channel name,
++	// the second just above the receive-level meter. Keep the original layout.
++	if (semantic_style()) {
++		const color_t divider = STYLE_DIVIDER;
++		gfx_hline(cx - inner / 2, my + 73, inner, divider);
++		int meter_divider = sq_y - 9;
++		if (meter_divider < my + 128) meter_divider = sq_y - 4;
++		gfx_hline(cx - inner / 2, meter_divider, inner, divider);
++	}
+ 	if (rx && frame->call[0]) {
+ 		// A call: the caller large, then who, then the talkgroup
+ 		cu_text_px(40, cx, my + 50, frame->call, caller_ink(CU_RXC), CU_CENTER, inner);
+@@ -1070,7 +1106,7 @@
+ 		}
+ #endif
+ 		if (frame->up[0]) {
+-			cu_text(L->small, cx, my + 88, frame->up, CU_TAN, CU_CENTER, inner);
++			cu_text(L->small, cx, my + 88, frame->up, semantic_style() ? STYLE_NAME : CU_TAN, CU_CENTER, inner);
+ 			sb_init(&b, frame->buf, sizeof frame->buf);
+ 			sb_str(&b, frame->l1);
+ 			if (frame->l2[0]) {
+@@ -1078,7 +1114,7 @@
+ 				sb_str(&b, frame->l2);
+ 			}
+ 			if (frame->loc[0]) {
+-				cu_text(L->small, cx, my + 105, frame->loc, CU_TAN, CU_CENTER, inner);
++				cu_text(L->small, cx, my + 105, frame->loc, semantic_style() ? STYLE_NAME : CU_TAN, CU_CENTER, inner);
+ 				cu_text(L->small, cx, my + 122, frame->buf, CU_TAN, CU_CENTER, inner);
+ 			} else
+ 				cu_text(L->small, cx, my + 122, frame->buf, CU_TAN, CU_CENTER, inner);
+@@ -1088,7 +1124,7 @@
+ 		}
+ 		cu_meter(cx - CU_METER_W / 2, sq_y, cu_rssi_segments(v->rssi_dbm, true), CU_RXC, CU_DIM);
+ 	} else {
+-		cu_text_px(40, cx, my + 48, frame->up, rx && !black_red_style() ? CU_RXC : CU_TAN, CU_CENTER, inner);
++		cu_text_px(40, cx, my + 48, frame->up, rx && !semantic_style() ? CU_RXC : CU_TAN, CU_CENTER, inner);
+ 		cu_text(L->small, cx, my + 88, frame->l1, CU_TAN, CU_CENTER, inner);
+ 		cu_text(L->small, cx, my + 118, frame->buf, CU_TAN, CU_CENTER, inner);
+ 		cu_meter(cx - CU_METER_W / 2, sq_y,
+@@ -1167,7 +1203,16 @@
+ 		color_t bg = focus ? ((it->flags & UI_ITEM_EDIT) ? CU_AMBER : CU_SEL) : CU_BOX;
+ 		color_t fg = focus ? ((it->flags & UI_ITEM_EDIT) ? CU_ONCOL : CU_INK) : (it->flags & UI_ITEM_DIM) ? CU_LINE : (it->flags & UI_ITEM_WARN) ? CU_WARN : CU_TAN;
+ 		color_t vfg = focus ? ((it->flags & UI_ITEM_EDIT) ? CU_ONCOL : CU_INK) : (it->flags & UI_ITEM_TEMP) ? CU_WARN : CU_DIM;
+-		cu_bubble_sel(CU_STRIP_X_PAD, y, w - 2 * CU_STRIP_X_PAD, rowh, 11, bg);
++		bool tg_row = semantic_style() && (strstr(it->value, "TG ") || strstr(it->label, "TG "));
++		if (focus && tg_row && !random_style() && !(it->flags & UI_ITEM_EDIT)) {
++			cu_bubble_outline(CU_STRIP_X_PAD, y, w - 2 * CU_STRIP_X_PAD, rowh, 11, 2, STYLE_TEXT, RGB565(64, 0, 0));
++			fg = STYLE_TEXT;
++			vfg = STYLE_TEXT;
++		} else
++			cu_bubble_sel(CU_STRIP_X_PAD, y, w - 2 * CU_STRIP_X_PAD, rowh, 11, bg);
++		// Contact values may use a numeric-only alternate; retain their group colour.
++		if (semantic_style() && !(random_style() && focus && (it->flags & UI_ITEM_EDIT)) && strstr(it->value, TEXT_ALT_OPEN "TG "))
++			vfg=STYLE_TG;
+ 
+ 		sbuf_t b;
+ 		sb_init(&b, frame->text, sizeof frame->text);
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -432,6 +432,11 @@
+ msgid " unavailable"
+ msgstr " no disponible"
+ 
++#: core/ui/ui_app.c core/ui/ui_screens.c
++msgctxt "PRESET_FULL"
++msgid "Presets full: delete one"
++msgstr "Presets llenos: borra uno"
++
+ #: core/ui/ui_app.c
+ msgctxt "HOME_TOAST_REPLY_ENDED"
+ msgid "Reply ended"
+@@ -758,6 +763,11 @@
+ msgstr "Destino: solo canales DMR"
+ 
+ #: core/ui/ui_app.c
++msgctxt "KEYFN_TOAST_RANDOM_THEME"
++msgid "Random colors: use Dark or Light"
++msgstr "Colores aleatorios: usa oscuro o claro"
++
++#: core/ui/ui_app.c
+ msgctxt "DMR_REPLAY_OFF"
+ msgid "Enable Record calls first"
+ msgstr "Activa Grabar llamadas"
+@@ -4689,8 +4699,13 @@
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SET_VALUE_STYLE_BUBBLE_BLACK_RED"
+-msgid "Black/Red"
+-msgstr "Negro/rojo"
++msgid "Black Red"
++msgstr "Negro y rojo"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_STYLE_BUBBLE_RANDOM"
++msgid "Random"
++msgstr "Aleatorio"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SET_VALUE_THEME_DARK"
+@@ -4878,6 +4893,11 @@
+ msgstr "Emergencia"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "KEYFN_VALUE_RANDOM_COLORS"
++msgid "Random colors"
++msgstr "Colores aleatorios"
++
++#: core/ui/ui_menus.c
+ msgctxt "SET_VALUE_UPDOWN_CHANNEL"
+ msgid "Channel"
+ msgstr "Canal"
+@@ -5118,6 +5138,11 @@
+ msgstr "Estilo visual"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "PRESET_MENU"
++msgid "Saved presets"
++msgstr "Presets guardados"
++
++#: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_LARGE_CHANNEL_NAME"
+ msgid "Large channel name"
+ msgstr "Nombre de canal XL"
+@@ -5743,6 +5768,56 @@
+ msgstr "OK cambiar  Atrás"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "PRESET_ACTIVE"
++msgid "Active"
++msgstr "Activo"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_LIST_HINT"
++msgid "OK use  Hold OK delete"
++msgstr "OK usar  Mantén OK borrar"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_EMPTY"
++msgid "No saved presets"
++msgstr "Sin presets guardados"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_DELETE_ASK"
++msgid "Delete preset?"
++msgstr "¿Borrar preset?"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_SAVE_ASK"
++msgid "Save colour preset?"
++msgstr "¿Guardar preset de color?"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_YES_SAVE"
++msgid "Yes, save"
++msgstr "Sí, guardar"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_YES_DELETE"
++msgid "Yes, delete"
++msgstr "Sí, borrar"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_CANCEL"
++msgid "Cancel"
++msgstr "Cancelar"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_DELETED"
++msgid "Preset deleted"
++msgstr "Preset borrado"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_SAVED"
++msgid "Preset saved"
++msgstr "Preset guardado"
++
++#: core/ui/ui_menus.c
+ msgctxt "RESET_ROW_KEEP"
+ msgid "No, keep settings"
+ msgstr "No, mantener ajustes"
+@@ -6338,6 +6413,11 @@
+ msgstr "Seguimiento detenido"
+ 
+ #: core/ui/ui_screens.c
++msgctxt "PRESET_NAME"
++msgid "Preset "
++msgstr "Preset "
++
++#: core/ui/ui_screens.c
+ msgctxt "TOP_CHIP_SCAN"
+ msgid "SCAN"
+ msgstr "ESC"
+@@ -6803,6 +6883,11 @@
+ msgstr "Sin actividad aún"
+ 
+ #: core/ui/ui_screens.c
++msgctxt "PRESET_HOLD_OK"
++msgid "Hold OK to save "
++msgstr "Mantén OK guardar "
++
++#: core/ui/ui_screens.c
+ msgctxt "FREQ_HINT_ENTRY"
+ msgid "OK tune  Back delete"
+ msgstr "OK ir  Atrás borrar"
+@@ -6853,6 +6938,11 @@
+ msgstr "Privada "
+ 
+ #: core/ui/ui_screens.c
++msgctxt "TX_HEARD_TITLE"
++msgid "Last heard"
++msgstr "Últimos oídos"
++
++#: core/ui/ui_screens.c
+ msgctxt "CALL_STATE_WAKING_RPT"
+ msgid "WAKING RPT"
+ msgstr "DESPER RPT"
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -432,6 +432,11 @@
+ msgid " unavailable"
+ msgstr " indisponible"
+ 
++#: core/ui/ui_app.c core/ui/ui_screens.c
++msgctxt "PRESET_FULL"
++msgid "Presets full: delete one"
++msgstr "Presets pleins : en supprimer"
++
+ #: core/ui/ui_app.c
+ msgctxt "HOME_TOAST_REPLY_ENDED"
+ msgid "Reply ended"
+@@ -758,6 +763,11 @@
+ msgstr "Cible : DMR seul"
+ 
+ #: core/ui/ui_app.c
++msgctxt "KEYFN_TOAST_RANDOM_THEME"
++msgid "Random colors: use Dark or Light"
++msgstr "Couleurs aléatoires : clair ou sombre"
++
++#: core/ui/ui_app.c
+ msgctxt "DMR_REPLAY_OFF"
+ msgid "Enable Record calls first"
+ msgstr "Activez Enregistrer les appels"
+@@ -4689,8 +4699,13 @@
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SET_VALUE_STYLE_BUBBLE_BLACK_RED"
+-msgid "Black/Red"
+-msgstr "Noir/rouge"
++msgid "Black Red"
++msgstr "Noir et rouge"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_STYLE_BUBBLE_RANDOM"
++msgid "Random"
++msgstr "Aléatoire"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SET_VALUE_THEME_DARK"
+@@ -4878,6 +4893,11 @@
+ msgstr "Urgence"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "KEYFN_VALUE_RANDOM_COLORS"
++msgid "Random colors"
++msgstr "Couleurs aléatoires"
++
++#: core/ui/ui_menus.c
+ msgctxt "SET_VALUE_UPDOWN_CHANNEL"
+ msgid "Channel"
+ msgstr "Canal"
+@@ -5118,6 +5138,11 @@
+ msgstr "Style visuel"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "PRESET_MENU"
++msgid "Saved presets"
++msgstr "Presets enregistrés"
++
++#: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_LARGE_CHANNEL_NAME"
+ msgid "Large channel name"
+ msgstr "Nom de canal agrandi"
+@@ -5743,6 +5768,56 @@
+ msgstr "OK modif  Retour"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "PRESET_ACTIVE"
++msgid "Active"
++msgstr "Actif"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_LIST_HINT"
++msgid "OK use  Hold OK delete"
++msgstr "OK choisir  OK long supprimer"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_EMPTY"
++msgid "No saved presets"
++msgstr "Aucun preset enregistré"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_DELETE_ASK"
++msgid "Delete preset?"
++msgstr "Supprimer le preset ?"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_SAVE_ASK"
++msgid "Save colour preset?"
++msgstr "Enregistrer les couleurs ?"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_YES_SAVE"
++msgid "Yes, save"
++msgstr "Oui, enregistrer"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_YES_DELETE"
++msgid "Yes, delete"
++msgstr "Oui, supprimer"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_CANCEL"
++msgid "Cancel"
++msgstr "Annuler"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_DELETED"
++msgid "Preset deleted"
++msgstr "Preset supprimé"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_SAVED"
++msgid "Preset saved"
++msgstr "Preset enregistré"
++
++#: core/ui/ui_menus.c
+ msgctxt "RESET_ROW_KEEP"
+ msgid "No, keep settings"
+ msgstr "Non, conserver"
+@@ -6338,6 +6413,11 @@
+ msgstr "Suivi arrêté"
+ 
+ #: core/ui/ui_screens.c
++msgctxt "PRESET_NAME"
++msgid "Preset "
++msgstr "Preset "
++
++#: core/ui/ui_screens.c
+ msgctxt "TOP_CHIP_SCAN"
+ msgid "SCAN"
+ msgstr "SCAN"
+@@ -6803,6 +6883,11 @@
+ msgstr "Aucune activité"
+ 
+ #: core/ui/ui_screens.c
++msgctxt "PRESET_HOLD_OK"
++msgid "Hold OK to save "
++msgstr "OK long enregistrer "
++
++#: core/ui/ui_screens.c
+ msgctxt "FREQ_HINT_ENTRY"
+ msgid "OK tune  Back delete"
+ msgstr "OK accord Ret efface"
+@@ -6853,6 +6938,11 @@
+ msgstr "Privé "
+ 
+ #: core/ui/ui_screens.c
++msgctxt "TX_HEARD_TITLE"
++msgid "Last heard"
++msgstr "Derniers reçus"
++
++#: core/ui/ui_screens.c
+ msgctxt "CALL_STATE_WAKING_RPT"
+ msgid "WAKING RPT"
+ msgstr "RÉVEIL RPT"
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -432,6 +432,11 @@
+ msgid " unavailable"
+ msgstr " non disponibile"
+ 
++#: core/ui/ui_app.c core/ui/ui_screens.c
++msgctxt "PRESET_FULL"
++msgid "Presets full: delete one"
++msgstr "Preset pieni: eliminane uno"
++
+ #: core/ui/ui_app.c
+ msgctxt "HOME_TOAST_REPLY_ENDED"
+ msgid "Reply ended"
+@@ -758,6 +763,11 @@
+ msgstr "Destinaz.: solo canali DMR"
+ 
+ #: core/ui/ui_app.c
++msgctxt "KEYFN_TOAST_RANDOM_THEME"
++msgid "Random colors: use Dark or Light"
++msgstr "Colori casuali: usa scuro o chiaro"
++
++#: core/ui/ui_app.c
+ msgctxt "DMR_REPLAY_OFF"
+ msgid "Enable Record calls first"
+ msgstr "Attiva Registra chiamate"
+@@ -4689,8 +4699,13 @@
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SET_VALUE_STYLE_BUBBLE_BLACK_RED"
+-msgid "Black/Red"
+-msgstr "Nero/rosso"
++msgid "Black Red"
++msgstr "Nero e rosso"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_STYLE_BUBBLE_RANDOM"
++msgid "Random"
++msgstr "Casuale"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SET_VALUE_THEME_DARK"
+@@ -4878,6 +4893,11 @@
+ msgstr "Emergenza"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "KEYFN_VALUE_RANDOM_COLORS"
++msgid "Random colors"
++msgstr "Colori casuali"
++
++#: core/ui/ui_menus.c
+ msgctxt "SET_VALUE_UPDOWN_CHANNEL"
+ msgid "Channel"
+ msgstr "Canale"
+@@ -5118,6 +5138,11 @@
+ msgstr "Stile visivo"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "PRESET_MENU"
++msgid "Saved presets"
++msgstr "Preset salvati"
++
++#: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_LARGE_CHANNEL_NAME"
+ msgid "Large channel name"
+ msgstr "Nome canale grande"
+@@ -5743,6 +5768,56 @@
+ msgstr "OK cambia  Indietro"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "PRESET_ACTIVE"
++msgid "Active"
++msgstr "Attivo"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_LIST_HINT"
++msgid "OK use  Hold OK delete"
++msgstr "OK usa  Tieni OK elimina"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_EMPTY"
++msgid "No saved presets"
++msgstr "Nessun preset salvato"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_DELETE_ASK"
++msgid "Delete preset?"
++msgstr "Eliminare il preset?"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_SAVE_ASK"
++msgid "Save colour preset?"
++msgstr "Salvare i colori?"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_YES_SAVE"
++msgid "Yes, save"
++msgstr "Sì, salva"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_YES_DELETE"
++msgid "Yes, delete"
++msgstr "Sì, elimina"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_CANCEL"
++msgid "Cancel"
++msgstr "Annulla"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_DELETED"
++msgid "Preset deleted"
++msgstr "Preset eliminato"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_SAVED"
++msgid "Preset saved"
++msgstr "Preset salvato"
++
++#: core/ui/ui_menus.c
+ msgctxt "RESET_ROW_KEEP"
+ msgid "No, keep settings"
+ msgstr "No, tienile"
+@@ -6338,6 +6413,11 @@
+ msgstr "Tracciamento fermato"
+ 
+ #: core/ui/ui_screens.c
++msgctxt "PRESET_NAME"
++msgid "Preset "
++msgstr "Preset "
++
++#: core/ui/ui_screens.c
+ msgctxt "TOP_CHIP_SCAN"
+ msgid "SCAN"
+ msgstr "SCAN"
+@@ -6803,6 +6883,11 @@
+ msgstr "Ancora nessuna attività"
+ 
+ #: core/ui/ui_screens.c
++msgctxt "PRESET_HOLD_OK"
++msgid "Hold OK to save "
++msgstr "Tieni OK salva "
++
++#: core/ui/ui_screens.c
+ msgctxt "FREQ_HINT_ENTRY"
+ msgid "OK tune  Back delete"
+ msgstr "OK sintonizza  Indietro canc."
+@@ -6853,6 +6938,11 @@
+ msgstr "Privata "
+ 
+ #: core/ui/ui_screens.c
++msgctxt "TX_HEARD_TITLE"
++msgid "Last heard"
++msgstr "Ultimi ascoltati"
++
++#: core/ui/ui_screens.c
+ msgctxt "CALL_STATE_WAKING_RPT"
+ msgid "WAKING RPT"
+ msgstr "RPT SVEGL."
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -434,6 +434,11 @@
+ msgid " unavailable"
+ msgstr " 不可用"
+ 
++#: core/ui/ui_app.c core/ui/ui_screens.c
++msgctxt "PRESET_FULL"
++msgid "Presets full: delete one"
++msgstr "预设已满：请删除一个"
++
+ #: core/ui/ui_app.c
+ msgctxt "HOME_TOAST_REPLY_ENDED"
+ msgid "Reply ended"
+@@ -760,6 +765,11 @@
+ msgstr "通话目标：仅 DMR 信道"
+ 
+ #: core/ui/ui_app.c
++msgctxt "KEYFN_TOAST_RANDOM_THEME"
++msgid "Random colors: use Dark or Light"
++msgstr "随机配色：使用深色或浅色主题"
++
++#: core/ui/ui_app.c
+ msgctxt "DMR_REPLAY_OFF"
+ msgid "Enable Record calls first"
+ msgstr "请先启用通话录音"
+@@ -4691,8 +4701,13 @@
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SET_VALUE_STYLE_BUBBLE_BLACK_RED"
+-msgid "Black/Red"
+-msgstr "黑底红字"
++msgid "Black Red"
++msgstr "黑红"
++
++#: core/ui/ui_menus.c
++msgctxt "SET_VALUE_STYLE_BUBBLE_RANDOM"
++msgid "Random"
++msgstr "随机"
+ 
+ #: core/ui/ui_menus.c
+ msgctxt "SET_VALUE_THEME_DARK"
+@@ -4880,6 +4895,11 @@
+ msgstr "紧急呼叫"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "KEYFN_VALUE_RANDOM_COLORS"
++msgid "Random colors"
++msgstr "随机配色"
++
++#: core/ui/ui_menus.c
+ msgctxt "SET_VALUE_UPDOWN_CHANNEL"
+ msgid "Channel"
+ msgstr "信道"
+@@ -5120,6 +5140,11 @@
+ msgstr "界面风格"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "PRESET_MENU"
++msgid "Saved presets"
++msgstr "已保存的预设"
++
++#: core/ui/ui_menus.c
+ msgctxt "SET_LABEL_LARGE_CHANNEL_NAME"
+ msgid "Large channel name"
+ msgstr "大号信道名"
+@@ -5745,6 +5770,56 @@
+ msgstr "OK 改  返回"
+ 
+ #: core/ui/ui_menus.c
++msgctxt "PRESET_ACTIVE"
++msgid "Active"
++msgstr "已启用"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_LIST_HINT"
++msgid "OK use  Hold OK delete"
++msgstr "OK 使用  长按 OK 删除"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_EMPTY"
++msgid "No saved presets"
++msgstr "无已保存的预设"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_DELETE_ASK"
++msgid "Delete preset?"
++msgstr "删除预设？"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_SAVE_ASK"
++msgid "Save colour preset?"
++msgstr "保存颜色预设？"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_YES_SAVE"
++msgid "Yes, save"
++msgstr "是，保存"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_YES_DELETE"
++msgid "Yes, delete"
++msgstr "是，删除"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_CANCEL"
++msgid "Cancel"
++msgstr "取消"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_DELETED"
++msgid "Preset deleted"
++msgstr "预设已删除"
++
++#: core/ui/ui_menus.c
++msgctxt "PRESET_SAVED"
++msgid "Preset saved"
++msgstr "预设已保存"
++
++#: core/ui/ui_menus.c
+ msgctxt "RESET_ROW_KEEP"
+ msgid "No, keep settings"
+ msgstr "否，保留设置"
+@@ -6340,6 +6415,11 @@
+ msgstr "已停止"
+ 
+ #: core/ui/ui_screens.c
++msgctxt "PRESET_NAME"
++msgid "Preset "
++msgstr "预设 "
++
++#: core/ui/ui_screens.c
+ msgctxt "TOP_CHIP_SCAN"
+ msgid "SCAN"
+ msgstr "扫描"
+@@ -6805,6 +6885,11 @@
+ msgstr "暂无活动"
+ 
+ #: core/ui/ui_screens.c
++msgctxt "PRESET_HOLD_OK"
++msgid "Hold OK to save "
++msgstr "长按 OK 保存 "
++
++#: core/ui/ui_screens.c
+ msgctxt "FREQ_HINT_ENTRY"
+ msgid "OK tune  Back delete"
+ msgstr "OK 调谐  返回 删除"
+@@ -6855,6 +6940,11 @@
+ msgstr "个呼 "
+ 
+ #: core/ui/ui_screens.c
++msgctxt "TX_HEARD_TITLE"
++msgid "Last heard"
++msgstr "最近接收"
++
++#: core/ui/ui_screens.c
+ msgctxt "CALL_STATE_WAKING_RPT"
+ msgid "WAKING RPT"
+ msgstr "唤醒中继"
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -184,6 +184,9 @@
+ 
+ void ui_push(uint8_t scr, uint16_t arg)
+ {
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR && CONFIG_UI_SETTINGS
++	if (scr != SCR_PRESET_CONFIRM) ui_st.preset_slot = 0;
++#endif
+ 	if (sp + 1 >= UI_STACK_MAX) {
+ 		left(UI_STACK_MAX - 1);
+ 		sp = UI_STACK_MAX - 2;	// never deeper than the stack: the oldest levels stay, the newest is replaced
+@@ -388,6 +391,76 @@
+ static bool recent_tx;
+ #endif
+ 
++#if CONFIG_UI_TX_LAST_HEARD && CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_COLOR
++typedef struct {
++	uint32_t id;
++	uint8_t mode;
++	bool callsign;
++	char text[CODEPLUG_NAME_LEN + 1];
++} tx_heard_t;
++static tx_heard_t tx_heard[UI_TX_HEARD_MAX];
++static uint8_t tx_heard_n;
++const char *ui_tx_heard_get(uint8_t i) { return i < tx_heard_n ? tx_heard[i].text : NULL; }
++
++#if CONFIG_DMR || CONFIG_P25 || CONFIG_NXDN || CONFIG_YSF || CONFIG_M17 || CONFIG_DSTAR
++// A decoded call sign is the first complete letter/digit token in the ID database name.
++// In the absence of a call sign, retain the received numeric ID, never invent a name.
++static void tx_heard_note(uint8_t mode, uint32_t id, const char *name)
++{
++	static tx_heard_t next; // UI task only; keep the stack small on embedded targets
++	next.id = id;
++	next.mode = mode;
++	next.callsign = false;
++	size_t len = 0;
++	bool letter = false, digit = false, valid = true;
++	while (*name == ' ' || *name == '\t') name++;
++	while (name[len] && name[len] != ' ' && name[len] != '\t' && len < CODEPLUG_NAME_LEN) {
++		char c = name[len];
++		if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
++		if (c >= 'A' && c <= 'Z') letter = true;
++		else if (c >= '0' && c <= '9') digit = true;
++		else if (c != '/' && c != '-') valid = false;
++		next.text[len++] = c;
++	}
++	next.text[len] = 0;
++	next.callsign = len != 0 && len < CODEPLUG_NAME_LEN && valid && letter && digit;
++	if (!next.callsign) {
++		if (!id) return; // no valid decoded call sign or ID
++		sbuf_t b;
++		sb_init(&b, next.text, sizeof next.text);
++		sb_u32(&b, id, 1);
++	}
++	uint8_t i = 0;
++	while (i < tx_heard_n) {
++		const tx_heard_t *r = &tx_heard[i];
++		if ((id && mode == r->mode && id == r->id) ||
++		    (next.callsign && r->callsign && !strcmp(next.text, r->text)))
++			break;
++		i++;
++	}
++	if (i < tx_heard_n && !next.callsign && tx_heard[i].callsign) {
++		str_copy(next.text, sizeof next.text, tx_heard[i].text);
++		next.callsign = true;
++	}
++	if (i == tx_heard_n && tx_heard_n < UI_TX_HEARD_MAX)
++		tx_heard_n++;
++	if (i >= tx_heard_n) i = tx_heard_n - 1u;
++	memmove(&tx_heard[1], &tx_heard[0], i * sizeof tx_heard[0]);
++	tx_heard[0] = next;
++	// Collapse the case where an ID previously shown without a name acquires an
++	// already-listed callsign (for example after an IDDB lookup or across modes).
++	for (uint8_t k = 1; k < tx_heard_n; ) {
++		tx_heard_t *r = &tx_heard[k];
++		if ((id && mode == r->mode && id == r->id) ||
++		    (next.callsign && r->callsign && !strcmp(next.text, r->text))) {
++			memmove(r, r + 1, (tx_heard_n - k - 1u) * sizeof *r);
++			tx_heard_n--;
++		} else k++;
++	}
++}
++#endif
++#endif
++
+ uint8_t ui_recent_count(void) { return recent_n; }
+ const ui_recent_t *ui_recent_get(uint8_t i) { return i < recent_n ? &recent[i] : NULL; }
+ 
+@@ -444,6 +517,9 @@
+ 			recent[0].channel != ui_recent_channel(v) || recent[0].group != d->last.group ||
+ 			recent[0].src != d->last.src || recent[0].dst != d->last.dst || recent[0].out;
+ 		recent_seen_ms = d->last_ms;
++#if CONFIG_UI_TX_LAST_HEARD && CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_COLOR
++		if (!v->hotspot) tx_heard_note(RADIO_MODE_DMR, d->last.src, d->last.src_name);
++#endif
+ 		if (fresh) {
+ 			ui_recent_t r;
+ 			memset(&r, 0, sizeof r);
+@@ -501,6 +577,9 @@
+ 	if (r.src == 0 || r.dst == 0)
+ 		return;
+ 	str_copy(r.name, sizeof r.name, v->air_src_name);
++#if CONFIG_UI_TX_LAST_HEARD && CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_COLOR
++	if (v->state == RS_RX && !v->hotspot) tx_heard_note(r.mode, r.src, r.name);
++#endif
+ 	if (recent_n != 0 && recent[0].channel == r.channel && recent[0].mode == r.mode && recent[0].src == r.src &&
+ 	    recent[0].dst == r.dst && recent[0].group == r.group && !strcmp(recent[0].name, r.name)) {
+ 		recent[0].ms = r.ms;
+@@ -1207,7 +1286,9 @@
+ 		return false;
+ 	for (uint8_t i = 0; i < board.keymap_len; i++) {
+ 		const keymap_entry_t *k = &board.keymap[i];
+-		if (k->long_action == ev->action && (k->short_action == ACT_NAV_LEFT || k->short_action == ACT_NAV_RIGHT))
++		if ((k->long_action == ev->action ||
++		     (k->long_action == ACT_HOME_RANDOM_COLORS && ev->action == ACT_USER_4)) &&
++		    (k->short_action == ACT_NAV_LEFT || k->short_action == ACT_NAV_RIGHT))
+ 			return true;
+ 	}
+ 	return false;
+@@ -1510,6 +1591,15 @@
+ 	}
+ 	if (ev->gesture == GESTURE_LONG) {
+ 		if (ev->action == ACT_SELECT) {
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR && CONFIG_UI_SETTINGS
++			if (ui_st.preset_slot && ui_random_style_preview() && !ui_st.entry && view->state != RS_TX) {
++				if (ui_st.preset_slot <= UI_PRESET_COUNT)
++					ui_push(SCR_PRESET_CONFIRM, ui_st.preset_slot);
++				else
++					ui_toast(TR(PRESET_FULL, "Presets full: delete one"));
++				return true;
++			}
++#endif
+ 			if (!has_quick_key)
+ 				ui_push(SCR_QUICK, 0);	// few-key boards: long SELECT is QUICK
+ 			else
+@@ -2886,6 +2976,9 @@
+ 	ui_dual_reset();
+ #endif
+ 	recent_n = 0;
++#if CONFIG_UI_TX_LAST_HEARD && CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_COLOR
++	tx_heard_n = 0;
++#endif
+ #if CONFIG_DMR
+ 	recent_seen_ms = 0;
+ 	recent_tx = false;
+@@ -3053,6 +3146,9 @@
+ 		break;
+ #if CONFIG_UI_KAWAII
+ 	case UI_SET_CLASSIC_STYLE:
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++		ui_st.preset_slot = 0;
++#endif
+ 		ui_visual_style_set((uint8_t)v);
+ 		break;
+ 	case UI_SET_HOME_NAME_FIRST:
+@@ -3151,6 +3247,16 @@
+ 			return;
+ 		ev = &home_ev;
+ 	}
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++	if (ev->action == ACT_HOME_RANDOM_COLORS) {
++		home_ev = *ev;
++		home_ev.action = sp == 0 && !ui_st.entry ? ACT_RANDOM_COLORS : ACT_USER_4;
++		ev = &home_ev;
++	}
++	if (ev->action == ACT_RANDOM_COLORS && (ev->gesture != GESTURE_LONG ||
++	    sp != 0 || ui_st.entry || ptt_held || view->state == RS_TX))
++		return;	// one shuffle per hold, on Home only, never during transmit
++#endif
+ 	dirty = true;
+ 	last_key_ms = now;
+ 	last_use_ms = now;
+@@ -3256,6 +3362,26 @@
+ 	// A reassigned side key (core/input/keyassign.h): the same on a press and a long press, on any screen
+ 	if (ev->gesture == GESTURE_PRESS || ev->gesture == GESTURE_LONG) {
+ 		switch (ev->action) {
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++		case ACT_RANDOM_COLORS:
++			if (!ui_style_available() || (ui_theme_get() != UI_THEME_DARK && ui_theme_get() != UI_THEME_LIGHT)) {
++				ui_toast(TR(KEYFN_TOAST_RANDOM_THEME, "Random colors: use Dark or Light"));
++				return;
++			}
++			if (ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != UI_STYLE_BUBBLE_RANDOM) {
++				if (ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_RANDOM))
++					ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_RANDOM);
++			} else {
++				ui_random_style_shuffle();	// no repeated writes of the same style to flash
++			}
++#if CONFIG_UI_SETTINGS
++			if (ui_random_style_preview()) {
++				ui_st.toast = NULL;
++				ui_st.preset_slot = ui_preset_next();
++			}
++#endif
++			return;
++#endif
+ 		case ACT_POWER:
+ 			radio_req_power(1);
+ 			return;
+@@ -3676,6 +3802,22 @@
+ #if CONFIG_YSF
+ 	ui_ysf_recent_update(v, now);
+ #endif
++#if CONFIG_UI_TX_LAST_HEARD && CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_COLOR
++	if (v->state == RS_RX && !v->hotspot) {
++#if CONFIG_YSF
++		if (v->ch.mode == RADIO_MODE_YSF && (v->ysf.flags & RADIO_YSF_RX))
++			tx_heard_note(RADIO_MODE_YSF, 0, v->ysf.src);
++#endif
++#if CONFIG_M17
++		if (v->ch.mode == RADIO_MODE_M17 && (v->m17.flags & RADIO_M17_RX))
++			tx_heard_note(RADIO_MODE_M17, 0, v->m17.src);
++#endif
++#if CONFIG_DSTAR
++		if (v->ch.mode == RADIO_MODE_DSTAR && v->dstar.rx)
++			tx_heard_note(RADIO_MODE_DSTAR, 0, v->dstar.source);
++#endif
++	}
++#endif
+ #if CONFIG_P25 || CONFIG_NXDN
+ 	recent_air_update(v);
+ #endif
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9257,7 +9257,7 @@
+ typedef enum { ST_TOGGLE, ST_LIST, ST_NUMBER, ST_ACTION } set_type_t;
+ enum { SA_DIAG, SA_FIRMWARE, SA_CODEPLUG, SA_RESET, SA_MY_RADIO, SA_CRASH, SA_LANGUAGE, SA_HARDWARE, SA_FIXED_POS, SA_DATA_SERVICES,
+        SA_BL_TEST, SA_PIN_CHANGE, SA_PIN_REMOVE, SA_PIN_CPS_SETUP, SA_PIN_CPS_ACCESS, SA_READ_PIN_SET, SA_READ_PIN_REMOVE, SA_SAVE_GPS_POS, SA_DSTAR_MESSAGE,
+-       SA_CHANNEL_KEY };
++       SA_CHANNEL_KEY, SA_SAVED_PRESETS };
+ 
+ typedef struct {
+ 	tr_id_t name;			// TRN; TR_NONE for a key's row (set_name)
+@@ -9301,6 +9301,9 @@
+ 	UI_STYLE_PINK, UI_STYLE_BUBBLE_TAN, UI_STYLE_BUBBLE_OLIVE, UI_STYLE_BUBBLE_NAVY, UI_STYLE_BUBBLE_DARK,
+ 	UI_STYLE_BUBBLE_PURPLE, UI_STYLE_BUBBLE_BLUE, UI_STYLE_BUBBLE_GRAY, UI_STYLE_BUBBLE_GREEN, UI_STYLE_BUBBLE_SKY,
+ 	UI_STYLE_BUBBLE_LIGHT_PINK, UI_STYLE_BUBBLE_BLACK_RED,
++#if CONFIG_UI_RANDOM_STYLE
++	UI_STYLE_BUBBLE_RANDOM,
++#endif
+ #endif
+ 	UI_STYLE_FACTORY_CENTERED,
+ };
+@@ -9319,7 +9322,10 @@
+ 	TRN(SET_VALUE_STYLE_BUBBLE_BLUE, "Bubble Blue"), TRN(SET_VALUE_STYLE_BUBBLE_GRAY, "Bubble Gray"),
+ 	TRN(SET_VALUE_STYLE_BUBBLE_GREEN, "Bubble Green"), TRN(SET_VALUE_STYLE_BUBBLE_SKY, "Bubble Light Blue"),
+ 	TRN(SET_VALUE_STYLE_BUBBLE_LIGHT_PINK, "Light Pink"),
+-	TRN(SET_VALUE_STYLE_BUBBLE_BLACK_RED, "Black/Red"),
++	TRN(SET_VALUE_STYLE_BUBBLE_BLACK_RED, "Black Red"),
++#if CONFIG_UI_RANDOM_STYLE
++	TRN(SET_VALUE_STYLE_BUBBLE_RANDOM, "Random"),
++#endif
+ #endif
+ 	TRX(SET_VALUE_STYLE_FACTORY_CENTERED, "Factory Centered"),
+ };
+@@ -9470,6 +9476,9 @@
+ #if CONFIG_YSF
+ 					KEYFN_DGID_UP, KEYFN_DGID_DOWN,
+ #endif
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++					KEYFN_RANDOM_COLORS,
++#endif
+ };
+ static const tr_id_t n_keyfn_hold[] = { TRN(VALUE_DEFAULT, "Default"), TRN(KEYFN_VALUE_NOTHING, "Nothing"),
+ 	TRN(KEYFN_VALUE_TALK_TARGET, "Talk target"), TRN(KEYFN_VALUE_POWER_LEVEL, "Power level"),
+@@ -9504,6 +9513,9 @@
+ #if CONFIG_YSF
+ 					     TRN(KEYFN_VALUE_DGID_UP, "DG-ID up"), TRN(KEYFN_VALUE_DGID_DOWN, "DG-ID down"),
+ #endif
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++					TRN(KEYFN_VALUE_RANDOM_COLORS, "Random colors"),
++#endif
+ };
+ #endif
+ static const int16_t v_updown[] = { 0, 1, 2 };
+@@ -9682,6 +9694,9 @@
+ #if CONFIG_UI_COLOR && CONFIG_UI_KAWAII
+ 	LIST(TRN(SET_LABEL_VISUAL_STYLE, "Visual style"), "classic theme pink centered home estilo", UI_SET_CLASSIC_STYLE,
+ 		v_style, n_style),
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++	ACTION(TRN(PRESET_MENU, "Saved presets"), "random theme colors", SA_SAVED_PRESETS),
++#endif
+ 	TOGGLE(TRN(SET_LABEL_LARGE_CHANNEL_NAME, "Large channel name"), "Home Pink frequency name", UI_SET_HOME_NAME_FIRST),
+ #endif
+ 	LIST(TRN(SET_LABEL_STATUS_LEDS, "Status LEDs"), "light amber blink scan", UI_SET_RADIO_LED_MODE, v_led_mode, n_led_mode),
+@@ -10127,6 +10142,10 @@
+ 		uint8_t press = board.keymap[i].short_action;
+ 		bool vfo = (CONFIG_VFO_FM || CONFIG_VFO_DMR) && a != ACT_ZONE_DOWN && a != ACT_ZONE_UP &&
+ 			   (press == ACT_NAV_LEFT || press == ACT_NAV_RIGHT);
++		#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++		if (a == ACT_HOME_RANDOM_COLORS || a == ACT_RANDOM_COLORS)
++			return TR(KEYFN_VALUE_RANDOM_COLORS, "Random colors");
++#endif
+ 		if (a == ACT_NAV_LEFT || a == ACT_USER_1 || a == ACT_ZONE_DOWN)	// ui_home_key
+ 			return vfo ? TR(KEYFN_VALUE_PREV_ZONE_VFO, "Prev zone/VFO") : TR(KEYFN_VALUE_PREV_ZONE, "Prev zone");
+ 		if (a == ACT_NAV_RIGHT || a == ACT_USER_4 || a == ACT_ZONE_UP)
+@@ -10145,6 +10164,12 @@
+ 		sb_str(&b, v ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off"));
+ 		break;
+ 	case ST_LIST:
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++		if (s->id == UI_SET_CLASSIC_STYLE && v >= UI_STYLE_PRESET_FIRST && v <= UI_STYLE_PRESET_LAST) {
++			ui_preset_name((uint8_t)(v - UI_STYLE_PRESET_FIRST + 1), out, len);
++			break;
++		}
++#endif
+ #if CONFIG_UI_KAWAII
+ 		if (s->id == UI_SET_THEME && v == UI_THEME_DARK) {
+ 			int32_t style = ui_svc_setting_get(UI_SET_CLASSIC_STYLE);
+@@ -10493,6 +10518,18 @@
+ 		set_store(s, !v);
+ 		break;
+ 	case ST_LIST: {
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++		if (s->id == UI_SET_CLASSIC_STYLE && v >= UI_STYLE_BUBBLE_RANDOM && v <= UI_STYLE_PRESET_LAST) {
++			for (int32_t next = v + 1; next <= UI_STYLE_PRESET_LAST; next++) {
++				if (ui_svc_preset_get((uint8_t)(next - UI_STYLE_PRESET_FIRST + 1))) {
++					set_store(s, next);
++					return;
++				}
++			}
++			set_store(s, UI_STYLE_FACTORY_CENTERED);
++			return;
++		}
++#endif
+ 		uint8_t k = 0;
+ 		while (k < s->n && s->values[k] != v)
+ 			k++;
+@@ -10541,6 +10578,9 @@
+ 		case SA_PIN_CPS_ACCESS: ui_pin_menu(UI_PIN_PROGRAMMING_ACCESS); break;
+ #endif
+ 		case SA_RESET: ui_push(SCR_CONFIRM, 0); break;
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++		case SA_SAVED_PRESETS: ui_push(SCR_PRESETS, 0); break;
++#endif
+ 		case SA_LANGUAGE: ui_push(SCR_LANGUAGE, 0); break;
+ #if CONFIG_DMR_PRIVACY && CONFIG_CHANNEL_EDIT
+ 		case SA_CHANNEL_KEY: channel_key_open(); break;
+@@ -10731,6 +10771,102 @@
+ };
+ #endif
+ 
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++// Saved presets are real settings, not regenerated palettes. OK selects; long OK deletes with confirmation.
++static uint8_t preset_at(uint16_t row)
++{
++	for (uint8_t n = 1; n <= UI_PRESET_COUNT; n++)
++		if (ui_svc_preset_get(n) && row-- == 0) return n;
++	return 0;
++}
++
++static uint16_t presets_count(void)
++{
++	unsigned count = 0;
++	for (uint8_t n = 1; n <= UI_PRESET_COUNT; n++) count += ui_svc_preset_get(n) != 0;
++	return count;
++}
++
++static void presets_item(uint16_t i, ui_item_t *it)
++{
++	uint8_t n = preset_at(i);
++	ui_preset_name(n, it->label, sizeof it->label);
++	if (ui_svc_setting_get(UI_SET_CLASSIC_STYLE) == UI_STYLE_PRESET_FIRST + n - 1)
++		str_copy(it->value, sizeof it->value, TR(PRESET_ACTIVE, "Active"));
++}
++
++static void presets_select(uint16_t i, bool hold)
++{
++	uint8_t n = preset_at(i);
++	if (!n) return;
++	if (hold) ui_push(SCR_PRESET_CONFIRM, 0x100u | n);
++	else {
++		int32_t style = UI_STYLE_PRESET_FIRST + n - 1;
++		if (ui_svc_setting_set(UI_SET_CLASSIC_STYLE, style)) {
++			ui_apply_setting(UI_SET_CLASSIC_STYLE, style);
++			ui_go_home();
++		}
++	}
++}
++
++static const ui_scr_def_t presets_screen = {
++	.name = "presets", .flags = SF_LIST, .prefix = TRN(PRESET_MENU, "Saved presets"),
++	.hint = TRN(PRESET_LIST_HINT, "OK use  Hold OK delete"),
++	.empty = TRN(PRESET_EMPTY, "No saved presets"),
++	.count = presets_count, .item = presets_item, .select = presets_select,
++};
++
++static bool preset_deleting(void) { return (ui_frame()->arg & 0x100u) != 0; }
++static uint16_t preset_confirm_count(void) { return 2; }
++static const char *preset_confirm_title(void)
++{
++	return preset_deleting() ? TR(PRESET_DELETE_ASK, "Delete preset?") : TR(PRESET_SAVE_ASK, "Save colour preset?");
++}
++
++static const char *preset_confirm_body(void)
++{
++	static char name[24];
++	ui_preset_name((uint8_t)ui_frame()->arg, name, sizeof name);
++	return name;
++}
++static void preset_confirm_item(uint16_t i, ui_item_t *it)
++{
++	bool del = preset_deleting();
++	str_copy(it->label, sizeof it->label,
++		(!del && i == 0) ? TR(PRESET_YES_SAVE, "Yes, save") :
++		(i == 1 && del) ? TR(PRESET_YES_DELETE, "Yes, delete") : TR(PRESET_CANCEL, "Cancel"));
++	if (del && i == 1) it->flags |= UI_ITEM_WARN;
++}
++
++static void preset_confirm_select(uint16_t i, bool hold)
++{
++	(void)hold;
++	bool del = preset_deleting();
++	uint8_t n = (uint8_t)ui_frame()->arg;
++	if ((!del && i != 0) || (del && i == 0)) {
++		ui_pop();
++		return;
++	}
++	if ((!del && (!ui_random_style_preview() || ui_svc_preset_get(n))) ||
++	    !ui_svc_preset_write(n, del ? 0 : ui_random_style_code())) {
++		ui_toast(TR(TOAST_SAVE_FAILED, "Couldn't save: try again"));
++		return;
++	}
++	ui_st.preset_slot = 0;
++	ui_apply_setting(UI_SET_CLASSIC_STYLE, ui_svc_setting_get(UI_SET_CLASSIC_STYLE));
++	ui_pop();
++	// Deleting the last row must not leave a cursor outside the list.
++	if (del && ui_frame()->focus >= presets_count()) ui_frame()->focus = 0;
++	ui_toast(del ? TR(PRESET_DELETED, "Preset deleted") : TR(PRESET_SAVED, "Preset saved"));
++}
++static const ui_scr_def_t preset_confirm_screen = {
++	.name = "preset-confirm", .flags = SF_LIST, .title = preset_confirm_title,
++	.hint = TRN(HINT_OK_CHOOSE_BACK_CANCELS, "OK choose  Back cancel"),
++	.count = preset_confirm_count, .item = preset_confirm_item, .select = preset_confirm_select,
++	.body = preset_confirm_body,
++};
++#endif
++
+ // ======================= Confirmation (destructive only, defaults to No; P7) =======================
+ 
+ static uint16_t confirm_count(void) { return 2; }
+@@ -11681,6 +11817,9 @@
+ #endif
+ 	[SCR_TOOLS] = &tools_screen, [SCR_SETTINGS] = &settings_screen, [SCR_GROUP] = &group_screen,
+ 	[SCR_PICKER] = &picker_screen, [SCR_INFO] = &info_screen, [SCR_CONFIRM] = &confirm_screen,
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR && CONFIG_UI_SETTINGS
++	[SCR_PRESET_CONFIRM] = &preset_confirm_screen, [SCR_PRESETS] = &presets_screen,
++#endif
+ #if CONFIG_DIAG
+ 	[SCR_DIAG] = &diag_screen,
+ #endif
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -91,6 +91,9 @@
+ #if CONFIG_DTMF_MEMORY && CONFIG_DTMF
+ 	SCR_DTMF_MEMORY,
+ #endif
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR && CONFIG_UI_SETTINGS
++	SCR_PRESET_CONFIRM, SCR_PRESETS,
++#endif
+ 	SCR_COUNT
+ } ui_scr_t;
+ 
+@@ -288,6 +291,11 @@
+ } ui_recent_t;
+ uint8_t ui_recent_count(void);
+ const ui_recent_t *ui_recent_get(uint8_t i);
++#if CONFIG_UI_TX_LAST_HEARD && CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_COLOR
++#define UI_TX_HEARD_MAX 5u
++// UI-task-only, independent receive history; no outgoing destination can replace a received station.
++const char *ui_tx_heard_get(uint8_t i);
++#endif
+ // The recent entry as an actions target (the caller of a heard call, the target of one we made)
+ void ui_recent_target(const ui_recent_t *r, ui_target_t *t);
+ // Name of a contact by ID from the codeplug ("" if none); talkgroup = a group contact
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -14,6 +14,9 @@
+ #include "ui_svc.h"
+ #include "cjk_font.h"	// CJK_FONT_H: the line height a CJK language needs (CONFIG_LANG_ZH)
+ #include "config.h"
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++#include "hal_time.h"
++#endif
+ #include "radio/radio_am.h"
+ #include "radio/scan.h"	// SCAN_ZONE
+ #include "codeplug/codeplug_modes.h"	// channel kinds: the mode word
+@@ -87,13 +90,99 @@
+ }
+ 
+ #if CONFIG_UI_BUBBLES
+-static bool black_red_style(void)
++static bool semantic_style(void)
+ {
+-	return ui_style == UI_STYLE_BUBBLE_BLACK_RED && ui_style_available() &&
++	return (ui_style == UI_STYLE_BUBBLE_BLACK_RED
++#if CONFIG_UI_RANDOM_STYLE
++		|| ui_style == UI_STYLE_BUBBLE_RANDOM ||
++		(ui_style >= UI_STYLE_PRESET_FIRST && ui_style <= UI_STYLE_PRESET_LAST)
++#endif
++	       ) && ui_style_available() &&
+ 	       (ui_theme == UI_THEME_DARK || ui_theme == UI_THEME_LIGHT);
+ }
+ #else
+-#define black_red_style() false
++#define semantic_style() false
++#endif
++
++#if CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++// Shuffle six distinct vivid hue families; every ink must read against near-black paper.
++enum { ROLE_TEXT, ROLE_SIGNAL, ROLE_CALL, ROLE_TG, ROLE_NAME, ROLE_SLOT, ROLE_COUNT };
++static color_t random_ink[ROLE_COUNT];
++static uint32_t random_code;
++static uint32_t palette_rng = 0xa31e5c79u;
++static bool random_style(void)
++{
++	return ui_style >= UI_STYLE_BUBBLE_RANDOM && ui_style < UI_STYLE_COUNT && semantic_style();
++}
++static uint32_t palette_next(void)
++{
++	palette_rng ^= palette_rng << 13;
++	palette_rng ^= palette_rng >> 17;
++	palette_rng ^= palette_rng << 5;
++	return palette_rng;
++}
++static const color_t readable[][2] = {
++		{ RGB565(255, 0, 0),   RGB565(255, 64, 64) },   // red
++		{ RGB565(255, 255, 0), RGB565(255, 218, 0) },   // yellow
++		{ RGB565(0, 255, 0),   RGB565(0, 218, 72) },    // green
++		{ RGB565(0, 135, 255), RGB565(0, 153, 255) },   // electric blue
++		{ RGB565(255, 112, 0), RGB565(255, 152, 0) },   // orange
++		{ RGB565(0, 255, 255), RGB565(0, 205, 230) },   // cyan
++		{ RGB565(185, 75, 255),RGB565(185, 95, 255) },  // violet
++		{ RGB565(255, 0, 255), RGB565(255, 40, 150) },  // magenta/pink
++	};
++static bool palette_decode(uint32_t code)
++{
++	uint8_t families = 0;
++	for (unsigned i = 0; i < ROLE_COUNT; i++) {
++		unsigned n = (code >> (4u * i)) & 15u;
++		if (families & (1u << (n >> 1))) return false;
++		families |= 1u << (n >> 1);
++	}
++	if ((families & 15u) != 15u) return false;
++	for (unsigned i = 0; i < ROLE_COUNT; i++) {
++		unsigned n = (code >> (4u * i)) & 15u;
++		random_ink[i] = readable[n >> 1][n & 1u];
++	}
++	random_code = code;
++	return true;
++}
++
++static void random_palette(void)
++{
++	// Keep the four bold core hues in every combination, then select two contrasting accents.
++	// Each pair offers a different saturation/brightness. All have at least 4.5:1 contrast
++	// against the selected-row background RGB565(16,16,16), including quantization.
++
++	uint8_t choices[sizeof readable / sizeof readable[0]];
++	for (unsigned i = 0; i < sizeof choices; i++)
++		choices[i] = i;
++	palette_rng ^= hal_millis();
++	if (!palette_rng) palette_rng = 0xa31e5c79u;
++	// Shuffle only the optional accents first, then shuffle the six assigned roles.
++	for (unsigned i = 4; i < ROLE_COUNT; i++) {
++		unsigned j = i + palette_next() % (sizeof choices - i);
++		uint8_t take = choices[j];
++		choices[j] = choices[i];
++		choices[i] = take;
++	}
++	uint32_t code = 0;
++	for (unsigned i = 0; i < ROLE_COUNT; i++) {
++		unsigned j = i + palette_next() % (ROLE_COUNT - i);
++		uint8_t take = choices[j];
++		choices[j] = choices[i];
++		choices[i] = take;
++		code |= (uint32_t)(take * 2u + (palette_next() & 1u)) << (i * 4u);
++	}
++	// Each explicit shuffle visibly changes something, even if the PRNG repeats a complete permutation.
++	if (code == random_code) {
++		unsigned a = code & 15u, b = (code >> 8u) & 15u;
++		code = (code & ~0xf0fu) | b | (a << 8);
++	}
++	palette_decode(code);
++}
++#else
++#define random_style() false
+ #endif
+ 
+ void ui_visual_style_set(uint8_t style)
+@@ -101,14 +190,54 @@
+ 	if (style >= UI_STYLE_COUNT)
+ 		style = UI_STYLE_DEFAULT;
+ 	if (ui_style != style) {
+-		bool was_black_red = black_red_style();
++		bool was_semantic = semantic_style();
+ 		ui_style = style;
+-		if (was_black_red || black_red_style())
++#if CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++		if (style == UI_STYLE_BUBBLE_RANDOM) random_palette();
++		else if (style >= UI_STYLE_PRESET_FIRST && style <= UI_STYLE_PRESET_LAST &&
++		         !palette_decode(ui_svc_preset_get(style - UI_STYLE_PRESET_FIRST + 1u)))
++			ui_style = UI_STYLE_BUBBLE_BLACK_RED;
++#endif
++		if (was_semantic || semantic_style())
+ 			ui_theme_set(ui_theme);
+ 		ui_layout_init();
+ 	}
+ }
+ 
++#if CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++bool ui_random_style_preview(void)
++{
++	return ui_style == UI_STYLE_BUBBLE_RANDOM && semantic_style();
++}
++
++uint32_t ui_random_style_code(void) { return random_code; }
++
++uint8_t ui_preset_next(void)
++{
++	for (uint8_t n = 1; n <= UI_PRESET_COUNT; n++)
++		if (!ui_svc_preset_get(n)) return n;
++	return UI_PRESET_COUNT + 1u;
++}
++
++void ui_preset_name(uint8_t slot, char *out, size_t cap)
++{
++	sbuf_t b;
++	sb_init(&b, out, cap);
++	sb_str(&b, TR(PRESET_NAME, "Preset "));
++	sb_u32(&b, slot, 1);
++}
++
++bool ui_random_style_shuffle(void)
++{
++	if (!ui_random_style_preview())
++		return false;
++	random_palette();
++	ui_theme_set(ui_theme);
++	gfx_invalidate();
++	return true;
++}
++#endif
++
+ void ui_home_name_first_set(bool on)
+ {
+ 	home_name_first = on;
+@@ -263,16 +392,97 @@
+ #define kawaii() false
+ #define centered_home() false
+ #define factory_centered() false
+-#define black_red_style() false
++#define semantic_style() false
++#define random_style() false
+ #endif
+ 
+ #define BLACK_RED_TEXT RGB565(255, 64, 64)
+ #define BLACK_RED_SIGNAL RGB565(0, 255, 64)
+ #define BLACK_RED_CALL RGB565(77, 163, 255)
++#define BLACK_RED_TG RGB565(255, 235, 0)
++#define BLACK_RED_NAME RGB565(144, 238, 144)
++#define BLACK_RED_SLOT RGB565(201, 163, 255)
++
++// Fixed Black Red ink is unchanged; Random substitutes only the chosen semantic roles.
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++#define STYLE_INK(role) (random_style() ? random_ink[ROLE_##role] : BLACK_RED_##role)
++#else
++#define STYLE_INK(role) BLACK_RED_##role
++#endif
++#define STYLE_TEXT STYLE_INK(TEXT)
++#define STYLE_SIGNAL STYLE_INK(SIGNAL)
++#define STYLE_CALL STYLE_INK(CALL)
++#define STYLE_TG STYLE_INK(TG)
++#define STYLE_NAME STYLE_INK(NAME)
++#define STYLE_SLOT STYLE_INK(SLOT)
++
++// Subtle internal section dividers. No outline is drawn around the display.
++#define STYLE_DIVIDER RGB565(96,96,96)
++
++// Identify a complete talkgroup, time-slot or colour-code token, including the prefix.
++static bool semantic_alnum(char c)
++{
++	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
++}
++static const char *semantic_token(const char *p, color_t *ink)
++{
++	if (!p[0] || !p[1]) return p;
++	char a = p[0], b = p[1];
++	bool tg = (a == 'T' || a == 't') && (b == 'G' || b == 'g');
++	bool slot = ((a == 'T' || a == 't') && (b == 'S' || b == 's')) ||
++	            ((a == 'C' || a == 'c') && (b == 'C' || b == 'c'));
++	if (!tg && !slot) return p;
++	const char *q = p+2;
++	while (*q == ' ') q++;
++	if (*q < '0' || *q > '9') return p;
++	while (*q >= '0' && *q <= '9') q++;
++	if (semantic_alnum(*q)) return p;
++	*ink = tg ? STYLE_TG : STYLE_SLOT;
++	return q;
++}
++
++// Used by stock/compact screens as well as the proportional Bubble renderer.
++static int semantic_text(const font_t *f, int x, int y, const char *s, color_t c)
++{
++	if (!semantic_style() || c == ui_col.warn || c == ui_col.strip_warn || (random_style() && c == 0))
++		return gfx_text(f, x, y, s, c);
++	const char *start=s;
++	bool found=false;
++	for (const char *p=s; *p; p++) {
++		color_t ink=c;
++		if ((p == s || !semantic_alnum(p[-1])) && semantic_token(p,&ink)!=p) { found=true; break; }
++	}
++	if (!found) return gfx_text(f,x,y,s,c);
++	while (*s) {
++		color_t ink=c;
++		const char *end = (s == start || !semantic_alnum(s[-1])) ?
++			semantic_token(s, &ink) : s;
++		if (end == s) {
++			const char *end_plain=s+1;
++			while (*end_plain) {
++				color_t dummy=c;
++				if (!semantic_alnum(end_plain[-1]) && semantic_token(end_plain,&dummy)!=end_plain) break;
++				end_plain++;
++			}
++			char plain[96]; size_t n=(size_t)(end_plain-s);
++			if(n>=sizeof plain) n=sizeof plain-1;
++			memcpy(plain,s,n); plain[n]=0;
++			x = gfx_text(f,x,y,plain,c);
++			s+=n;
++		} else {
++			char tok[24]; size_t n=(size_t)(end-s);
++			if(n>=sizeof tok) n=sizeof tok-1;
++			memcpy(tok,s,n); tok[n]=0;
++			x = gfx_text(f,x,y,tok,ink);
++			s=end;
++		}
++	}
++	return x;
++}
+ 
+ static inline color_t caller_ink(color_t fallback)
+ {
+-	return black_red_style() ? BLACK_RED_CALL : fallback;
++	return semantic_style() ? STYLE_CALL : fallback;
+ }
+ 
+ static const color_t acc[UI_ACCENT_COUNT] = {
+@@ -431,16 +641,23 @@
+ 		cu_compact_palette();
+ #endif
+ 	// Keep dedicated call screens and fallback menus in the chosen palette as well.
+-	if (black_red_style()) {
++	if (semantic_style()) {
+ 		ui_col.bg = ui_col.strip_bg = ui_col.hint_bg = ui_col.idle = 0;
+-		ui_col.fg = ui_col.chnum = ui_col.focus = ui_col.tx = BLACK_RED_TEXT;
++		ui_col.fg = ui_col.chnum = ui_col.focus = ui_col.tx = STYLE_TEXT;
+ 		ui_col.dim = RGB565(208, 48, 48);
+ 		ui_col.line = RGB565(88, 24, 24);
+-		ui_col.rx = BLACK_RED_SIGNAL;
+-		ui_col.priv = BLACK_RED_TEXT;
++		ui_col.rx = STYLE_SIGNAL;
++		ui_col.priv = STYLE_TEXT;
+ 		ui_col.focus_fg = ui_col.pill_dark_fg = 0;
+-		ui_col.pill_fg = BLACK_RED_TEXT;
++		ui_col.pill_fg = STYLE_TEXT;
+ 		ui_col.strip_warn = ui_col.warn = RGB565(255, 176, 64);
++		if (random_style()) {
++			ui_col.dim = STYLE_TEXT;
++			ui_col.line = RGB565(160, 160, 160);
++			ui_col.focus = RGB565(16, 16, 16);
++			ui_col.focus_fg = STYLE_TEXT;
++			ui_col.tx = RGB565(255, 40, 0);
++		}
+ 	}
+ }
+ 
+@@ -852,7 +1069,9 @@
+ #endif
+ 	switch (st) {
+ 	case RS_RX: word = "RX"; pbg = ui_col.rx; pfg = colored_pill_fg(); break;
+-	case RS_TX: word = v->aprs_tx ? "TX APRS" : "TX"; pbg = ui_col.tx; break;
++	case RS_TX: word = v->aprs_tx ? "TX APRS" : "TX"; pbg = ui_col.tx;
++		if (random_style()) pfg = 0;
++		break;
+ 	case RS_TX_DENIED: word = TR(TOP_STATE_NO_TX, "NO TX"); pbg = ui_col.warn; pfg = colored_pill_fg(); break;
+ 	default: break;
+ 	}
+@@ -862,7 +1081,7 @@
+ 		pfg = ui_col.pill_dark_fg;
+ 	// A filled strip (Settings > Display) draws on its own background in black, warnings in a dark shade that reads on
+ 	// it (accent_apply); the idle pill turns inverse on it, RX / TX / NO TX keep their colors and words (P5)
+-	bool filled = CONFIG_UI_COLOR && ui_strip_fill && gfx_bpp() != 1 && ui_theme != UI_THEME_BLACK_ORANGE && !black_red_style();
++	bool filled = CONFIG_UI_COLOR && ui_strip_fill && gfx_bpp() != 1 && ui_theme != UI_THEME_BLACK_ORANGE && !semantic_style();
+ 	color_t sbg = filled ? ui_col.strip_bg : ui_col.bg, sfg = filled ? ui_col.pill_dark_fg : ui_col.fg;
+ 	color_t swarn = filled ? ui_col.strip_warn : ui_col.warn;
+ 	if (filled && st == RS_IDLE) {
+@@ -943,7 +1162,7 @@
+             factory_signal(rx, by - 1, sw, bh + 1, v->rssi_dbm, sfg,
+                            filled ? sfg : ui_col.rx, sbg);
+         else
+-            gfx_icon_bars(rx, by - 1, sw, bh + 1, 4, rssi_bars(v->rssi_dbm), black_red_style() ? BLACK_RED_SIGNAL : sfg, sbg);
++            gfx_icon_bars(rx, by - 1, sw, bh + 1, 4, rssi_bars(v->rssi_dbm), semantic_style() ? STYLE_SIGNAL : sfg, sbg);
+ 	}
+ 	// Icons one cell high, drawn from lines: an envelope with the unread count, a padlock while the keys are locked
+ 	int ih = f->ascent - 2 < 5 ? 5 : f->ascent - 2, iy = ty + f->ascent - ih;
+@@ -1775,23 +1994,28 @@
+ }
+ 
+ // One text line of the call screens, if it still fits above the hint row; returns the next y
+-static int call_line_marked(const font_t *f, int y, const char *text, color_t c, bool lock)
++static int call_line_pad(const font_t *f, int y, const char *text, color_t c, bool lock, int pad)
+ {
+ 	char fit[64];
+ 	if (y + f->h > ui_layout.hint_y)
+ 		return y;
+-	int room = gfx_width() - (lock ? voice_lock_width(f) : 0), x = 0;
++	int room = gfx_width() - (lock ? voice_lock_width(f) : 0) - 2 * pad, x = pad;
+ 	gfx_text_fit(f, text, room, fit, sizeof fit);
+ #if CONFIG_UI_KAWAII
+ 	if (kawaii() || factory_centered())
+-		x = (room - gfx_text_width(f, fit)) / 2;
++		x = pad + (room - gfx_text_width(f, fit)) / 2;
+ #endif
+ 	if (lock)
+ 		x = draw_voice_lock(f, x, y, ui_col.priv);
+-	gfx_text(f, x, y, fit, c);
++	semantic_text(f, x, y, fit, c);
+ 	return y + f->h;
+ }
+ 
++static int call_line_marked(const font_t *f, int y, const char *text, color_t c, bool lock)
++{
++	return call_line_pad(f, y, text, c, lock, 0);
++}
++
+ static int call_line(const font_t *f, int y, const char *text, color_t c)
+ {
+ 	return call_line_marked(f, y, text, c, false);
+@@ -2145,7 +2369,7 @@
+ #endif
+ 	int start = centered_home() ? (gfx_width() - icon_w - gfx_text_width(f, fit)) / 2 : 0;
+ 	int x = gfx_text(f, start, L->talk_y, icon, ui_col.dim);
+-	gfx_text(f, x, L->talk_y, fit, c);
++	semantic_text(f, x, L->talk_y, fit, c);
+ }
+ 
+ #if CONFIG_YSF
+@@ -2981,7 +3205,7 @@
+ 		uint8_t cc = v->state == RS_RX && v->dmr.state == RDMR_RX ? v->dmr.rx_cc :
+ 			v->dmr.active ? v->dmr.cc : v->ch.color_code;
+ 		sb_u32(&b, k ? cc : (v->dmr.ts ? v->dmr.ts : v->ch.timeslot), 1);
+-		x = gfx_text(f, x, L->chips_y, buf, temp ? ui_col.warn : ui_col.fg) + f->w;
++		x = gfx_text(f, x, L->chips_y, buf, semantic_style() ? STYLE_SLOT : temp ? ui_col.warn : ui_col.fg) + f->w;
+ 	}
+ 	if (v->dmr.rmo)
+ 		x = gfx_text(f, x, L->chips_y, "Rpt", ui_col.fg) + f->w;	// a repeater channel; the signal bars show it heard
+@@ -3750,6 +3974,19 @@
+ {
+ 	if (v->state == RS_TX_DENIED)
+ 		return deny_action(v);
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++	if (s->preset_slot && !s->entry && !s->locked && !s->scanning && ui_random_style_preview()) {
++		static char hint[48];
++		if (s->preset_slot > UI_PRESET_COUNT)
++			return TR(PRESET_FULL, "Presets full: delete one");
++		sbuf_t b;
++		sb_init(&b, hint, sizeof hint);
++		sb_str(&b, TR(PRESET_HOLD_OK, "Hold OK to save "));
++		sb_str(&b, TR(PRESET_NAME, "Preset "));
++		sb_u32(&b, s->preset_slot, 1);
++		return hint;
++	}
++#endif
+ 	if (s->entry)
+ 		return TR(FREQ_HINT_ENTRY, "OK tune  Back delete");
+ 	if (s->locked)
+@@ -4144,6 +4381,43 @@
+ }
+ #endif
+ 
++#if CONFIG_UI_TX_LAST_HEARD && CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_COLOR
++// Use a compact block under the normal TX information. Fit all five rows on the
++// portrait display, dropping only the list font size if a language needs taller text.
++static __attribute__((noinline)) void draw_tx_heard(int y)
++{
++	const ui_layout_t *L = &ui_layout;
++	int w = gfx_width(), bottom = gfx_height() - 37;
++	if (L->hint_y < bottom) bottom = L->hint_y;
++	const font_t *heading = L->small, *f = L->medium;
++	int available = bottom - y - heading->h - 5;
++	if ((int)UI_TX_HEARD_MAX * (f->h + 2) > available) f = L->small;
++	if ((int)UI_TX_HEARD_MAX * (f->h + 2) > available) f = L->tiny;
++	if (available < f->h) return;
++	int step = available / (int)UI_TX_HEARD_MAX;
++	if (step < f->h) step = f->h;
++	if (step > f->h + 8) step = f->h + 8;
++	gfx_hline(6, y, w - 12, STYLE_DIVIDER);
++	y += 3;
++	gfx_text(heading, 6, y, TR(TX_HEARD_TITLE, "Last heard"), STYLE_TEXT);
++	y += heading->h + 2;
++	for (uint8_t i = 0; i < UI_TX_HEARD_MAX && y + f->h <= bottom; i++) {
++		const char *text = ui_tx_heard_get(i);
++		if (!text) {
++			if (!i) {
++				const char *empty = TR(EMPTY_NO_CALLS_HEARD, "No calls heard yet");
++				const font_t *ef = gfx_text_width(f, empty) <= w - 12 ? f : L->tiny;
++				gfx_text(ef, 6, y, empty, STYLE_NAME);
++			}
++			break;
++		}
++		const font_t *row = gfx_text_width(f, text) <= w - 12 ? f : L->tiny;
++		gfx_text(row, 6, y, text, STYLE_NAME);
++		y += step;
++	}
++}
++#endif
++
+ static void draw_tx(const radio_view_t *v, const ui_state_t *s)
+ {
+ #if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES
+@@ -4158,6 +4432,10 @@
+ 	const ui_layout_t *L = &ui_layout;
+ 	const font_t *sm = L->small;
+ 	int w = gfx_width(), gap = L->row_h - sm->h;
++#if CONFIG_UI_TX_LAST_HEARD && CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_COLOR
++	bool show_heard = semantic_style() && gfx_height() >= 300;
++	if (show_heard) gap = 2;
++#endif
+ 	char buf[64], timer[20], fit[48];
+ 	sbuf_t b;
+ 	const char *word = TR(STATE_TALKING, "TALKING");
+@@ -4207,13 +4485,23 @@
+ 	const font_t *big = gfx_text_width(L->large, word) <= right - sm->w ? L->large : L->medium;
+ 	const font_t *target_font = gfx_height() >= UI_TALL_PX ? L->large : L->medium;
+ 	int spare = L->hint_y - top - big->h - target_font->h - 2 * sm->h - 4 * gap;
++	int x = 0;
++#if CONFIG_UI_TX_LAST_HEARD && CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_COLOR
++	if (show_heard) {
++		big = sm;
++		target_font = L->medium;
++		spare = 0;
++		x = 6;
++		right -= x;
++	}
++#endif
+ 	int y = top + gap + (spare > 0 ? spare / 3 : 0);
+-	gfx_text_fit(big, word, right - sm->w, fit, sizeof fit);
+-	gfx_text(big, 0, y, fit, ui_col.tx);
++	gfx_text_fit(big, word, right - sm->w - x, fit, sizeof fit);
++	gfx_text(big, x, y, fit, ui_col.tx);
+ 	gfx_text(sm, right, y + big->ascent - sm->ascent, timer, ui_col.fg);
+ 	y += big->h;
+ 	if (gap) {
+-		gfx_hline(0, y + gap / 2, w, ui_col.line);
++		gfx_hline(x, y + gap / 2, w - 2 * x, semantic_style() ? STYLE_DIVIDER : ui_col.line);
+ 		y += gap;
+ 	}
+ 
+@@ -4255,9 +4543,9 @@
+ 		sb_str(&b, " MHz");
+ 		break;
+ 	}
+-	if (gfx_text_width(target_font, buf) > w)
++	if (gfx_text_width(target_font, buf) > w - 2 * x)
+ 		target_font = L->medium;
+-	y = call_line(target_font, y, buf, ui_col.fg) + gap;
++	y = call_line_pad(target_font, y, buf, ui_col.fg, false, x) + gap;
+ 
+ 	sb_init(&b, buf, sizeof buf);
+ 	switch (v->ch.mode) {
+@@ -4321,7 +4609,7 @@
+ 	default: break;
+ 	}
+ 	if (buf[0])
+-		call_line_marked(sm, y, buf, ui_col.fg, ui_voice_lock_for_tx(v));
++		call_line_pad(sm, y, buf, ui_col.fg, ui_voice_lock_for_tx(v), x);
+ 	y += sm->h + gap;
+ 
+ 	sb_init(&b, buf, sizeof buf);
+@@ -4333,7 +4621,10 @@
+ 		sb_str(&b, " MHz ");
+ 	}
+ 	sb_str(&b, ui_power_name(v->power, radio_tx_frequency(v)));
+-	call_line(sm, y, buf, ui_col.dim);
++	y = call_line_pad(sm, y, buf, ui_col.dim, false, x);
++#if CONFIG_UI_TX_LAST_HEARD && CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_COLOR
++	if (show_heard) draw_tx_heard(y + 3);
++#endif
+ #if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES
+ 	if (bubble) {
+ 		ui_col = cu_buf.page.details.colors;
+@@ -4746,7 +5037,7 @@
+ 	}
+ #endif
+ 	uint8_t a = s->home_text_color;
+-	if (!CONFIG_UI_COLOR || gfx_bpp() == 1 || ui_theme_is_night(ui_theme) || ui_theme == UI_THEME_BLACK_ORANGE || black_red_style() ||
++	if (!CONFIG_UI_COLOR || gfx_bpp() == 1 || ui_theme_is_night(ui_theme) || ui_theme == UI_THEME_BLACK_ORANGE || semantic_style() ||
+ 	    a == UI_ACCENT_DEFAULT || a >= UI_ACCENT_COUNT) {
+ 		draw_home(v, s);
+ 		return;
+@@ -4931,7 +5222,7 @@
+ 	color_t tbg = ui_col.bg, tfg = ui_col.dim;
+ 	if (tx) {
+ 		tbg = ui_col.tx;
+-		tfg = ui_col.pill_fg;
++		tfg = random_style() ? 0 : ui_col.pill_fg;
+ 	} else if (rx) {
+ 		tbg = ui_col.rx;
+ 		tfg = colored_pill_fg();
+@@ -4987,7 +5278,7 @@
+ 	}
+ 	if ((tx || sel) && !pill3) {
+ 		rx_end -= dual_pill_w(word);
+-		gfx_pill(sm, rx_end, y1 + (nf->h - pill_h + 1) / 2, pill_h, word, tx ? ui_col.pill_fg : ui_col.bg,
++		gfx_pill(sm, rx_end, y1 + (nf->h - pill_h + 1) / 2, pill_h, word, tx && !random_style() ? ui_col.pill_fg : ui_col.bg,
+ 			 tx ? ui_col.tx : ui_col.fg);
+ 		rx_end -= sm->w / 2 + 1;
+ 	}
+@@ -5109,7 +5400,7 @@
+ 		int r3 = w;
+ 		if (pill3) {
+ 			r3 -= dual_pill_w(word);
+-			gfx_pill(sm, r3, y3 + (df->h - pill_h + 1) / 2, pill_h, word, tx ? ui_col.pill_fg : ui_col.bg,
++			gfx_pill(sm, r3, y3 + (df->h - pill_h + 1) / 2, pill_h, word, tx && !random_style() ? ui_col.pill_fg : ui_col.bg,
+ 				 tx ? ui_col.tx : ui_col.fg);
+ 			r3 -= sm->w / 2 + 1;
+ 		}
+@@ -5536,7 +5827,7 @@
+ 	int h = (nt + nx + 1) * f->h + 2 * pad;
+ 	int y = L->hint_y - h;
+ 	int top = overlay_top(y);	// the box grows up to a gap between lines; its text stays at the bottom
+-	color_t edge = bn->warn ? ui_col.warn : ui_col.focus;
++	color_t edge = bn->warn ? ui_col.warn : random_style() ? STYLE_TEXT : ui_col.focus;
+ 	if (gfx_bpp() == 1) {
+ 		// inverse video box (wireframe 128x64)
+ 		gfx_fill(0, top, w, L->hint_y - top, ui_col.fg);
+@@ -5798,17 +6089,17 @@
+ 	}
+ 	int room = w - x - (vw ? vw + gap : 0);
+ 	if (lw <= room) {
+-		gfx_text(f, x, y, label, fg);
++		semantic_text(f, x, y, label, fg);
+ 	} else {
+ 		if (preview && !strchr(label, TEXT_ALT_OPEN[0]))
+ 			fit_end(f, label, room, lab, sizeof lab);
+ 		else
+ 			gfx_text_fit(f, label, room, lab, sizeof lab);
+-		gfx_text(f, x, y, lab, fg);
++		semantic_text(f, x, y, lab, fg);
+ 	}
+ 	if (vw) {
+ 		int right = x + (lw < room ? lw : room) + gap + vw < w ? 1 : 0;	// a pixel of margin if it is free
+-		gfx_text(f, w - vw - right, y, val, vfg);
++		semantic_text(f, w - vw - right, y, val, semantic_style() && !(random_style() && vfg == 0) && strstr(value, TEXT_ALT_OPEN "TG ") ? STYLE_TG : vfg);
+ 	}
+ }
+ 
+@@ -6033,6 +6324,10 @@
+ 			vfg = fg;
+ 		}
+ 		int x = 1, inset = kawaii() ? 8 : 0;
++		if (random_style() && focus && !(it.flags & UI_ITEM_EDIT)) {
++			gfx_fill(1, ry + 1, 2, row_h - 2, STYLE_TEXT);
++			x = 5;
++		}
+ #if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && !CONFIG_UI_BUBBLE_FONT
+ 		if (compact) {
+ 			kawaii_card(2, ry + 1, w - 4, row_h - 2, focus ?
+@@ -6806,7 +7101,7 @@
+ 			fg = gfx_bpp() == 1 ? ui_col.bg : s->quick_edit ? colored_pill_fg() : ui_col.focus_fg;
+ 			gfx_fill(x0 + 1, y0 + 1, x1 - x0 - 1, y1 - y0 - 1, bg);
+ 		}
+-		gfx_rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1, ui_col.line);
++		gfx_rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1, random_style() && focus ? STYLE_TEXT : ui_col.line);
+ #if CONFIG_UI_KAWAII
+ 		if (kawaii()) {
+ 			gfx_fill(x0, y0, x1 - x0 + 1, y1 - y0 + 1, ui_col.bg);
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -162,6 +162,9 @@
+ 	bool knob_lock;		// the volume knob does nothing while the keys are locked (Knob when locked Off)
+ 	uint16_t auto_off_min;	// switch off after this long without use, 0 = never (Settings > Power saving)
+ 	uint16_t unread;	// unread messages
++	#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++	uint8_t preset_slot; // 0: no preview; 1..20: next free slot; 21: full
++#endif
+ 	const char *home_hint;	// the hint for Home's idle state, built from the board's keys ("OK Menu *Quick #Joe")
+ 	ui_banner_t banner;
+ #if CONFIG_DUAL_WATCH
+@@ -234,6 +237,12 @@
+ #if CONFIG_UI_KAWAII
+ bool ui_style_available(void);
+ void ui_visual_style_set(uint8_t style);
++#if CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++bool ui_random_style_shuffle(void);
++uint32_t ui_random_style_code(void);
++bool ui_random_style_preview(void);
++uint8_t ui_preset_next(void);
++#endif
+ bool ui_home_name_first_available(void);
+ void ui_home_name_first_set(bool on);
+ #endif
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -544,6 +544,11 @@
+ 	UI_STYLE_FACTORY_CENTERED,
+ #if CONFIG_UI_BUBBLES
+ 	UI_STYLE_BUBBLE_BLACK_RED,
++#if CONFIG_UI_RANDOM_STYLE
++	UI_STYLE_BUBBLE_RANDOM,
++	UI_STYLE_PRESET_FIRST,
++	UI_STYLE_PRESET_LAST = UI_STYLE_PRESET_FIRST + 19,
++#endif
+ #endif
+ 	UI_STYLE_COUNT };
+ #define UI_STYLE_DEFAULT 0
+@@ -555,6 +560,13 @@
+ };
+ int32_t ui_svc_setting_get(uint8_t id);
+ bool ui_svc_setting_set(uint8_t id, int32_t value);
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++#define UI_PRESET_COUNT 20u
++// Slot numbers are one-based. Zero code means absent; the 24-bit encoding names six safe palette inks.
++uint32_t ui_svc_preset_get(uint8_t slot);
++bool ui_svc_preset_write(uint8_t slot, uint32_t code);
++void ui_preset_name(uint8_t slot, char *out, size_t cap);
++#endif
+ // The RAM table behind the stub (defaults until set): for the settings no package stores
+ int32_t ui_svc_ram_get(uint8_t id);
+ bool ui_svc_ram_set(uint8_t id, int32_t value);
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -163,6 +163,36 @@
+ static bool data_id_post(uint16_t key, uint32_t id);	// a job too: the key's write is the housekeeping task's
+ #endif
+ 
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++static uint32_t preset_code(const settings_t *st, uint8_t slot)
++{
++	if (!slot || slot > UI_PRESET_COUNT) return 0;
++	const uint8_t *p = st->visual_presets[slot - 1u];
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16;
++}
++
++uint32_t ui_svc_preset_get(uint8_t slot)
++{
++	settings_t *st = settings_begin();
++	uint32_t code = preset_code(st, slot);
++	settings_end(hal_millis());
++	return code;
++}
++
++bool ui_svc_preset_write(uint8_t slot, uint32_t code)
++{
++	if (!slot || slot > UI_PRESET_COUNT || code > 0xffffffu || !storage_ready()) return false;
++	settings_t *st = settings_begin();
++	uint8_t *p = st->visual_presets[slot - 1u];
++	uint8_t style = UI_STYLE_PRESET_FIRST + slot - 1u;
++	p[0] = (uint8_t)code; p[1] = (uint8_t)(code >> 8); p[2] = (uint8_t)(code >> 16);
++	if (code) st->classic_style = style;
++	else if (st->classic_style == style) st->classic_style = UI_STYLE_BUBBLE_BLACK_RED;
++	settings_end(hal_millis());
++	return true; // the settings task commits the complete record; normal shutdown flushes it
++}
++#endif
++
+ int32_t ui_svc_setting_get(uint8_t id)
+ {
+ 	radio_settings_t rs;
+@@ -326,6 +356,11 @@
+ #if CONFIG_UI_KAWAII
+ 	case UI_SET_CLASSIC_STYLE:
+ 		settings_read(&st);
++		#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++		if (st.classic_style >= UI_STYLE_PRESET_FIRST && st.classic_style <= UI_STYLE_PRESET_LAST &&
++		    !preset_code(&st, st.classic_style - UI_STYLE_PRESET_FIRST + 1u))
++			return UI_STYLE_BUBBLE_BLACK_RED;
++#endif
+ 		return st.classic_style < UI_STYLE_COUNT ? st.classic_style : UI_STYLE_DEFAULT;
+ 	case UI_SET_HOME_NAME_FIRST:
+ 		settings_read(&st);
+@@ -607,6 +642,10 @@
+ 		return true;
+ #if CONFIG_UI_KAWAII
+ 	case UI_SET_CLASSIC_STYLE:
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++		if (value >= UI_STYLE_PRESET_FIRST && value <= UI_STYLE_PRESET_LAST &&
++		    !ui_svc_preset_get((uint8_t)(value - UI_STYLE_PRESET_FIRST + 1))) return false;
++#endif
+ 		st = settings_begin();
+ 		st->classic_style = value >= 0 && value < UI_STYLE_COUNT ? (uint8_t)value : UI_STYLE_DEFAULT;
+ 		settings_end(hal_millis());
+--- a/core/ui/ui_svc_stub.c
++++ b/core/ui/ui_svc_stub.c
+@@ -275,3 +275,20 @@
+ 
+ WEAK int32_t ui_svc_setting_get(uint8_t id) { return ui_svc_ram_get(id); }
+ WEAK bool ui_svc_setting_set(uint8_t id, int32_t value) { return ui_svc_ram_set(id, value); }
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++static uint32_t preset_codes[UI_PRESET_COUNT];
++WEAK uint32_t ui_svc_preset_get(uint8_t slot)
++{
++	return slot && slot <= UI_PRESET_COUNT ? preset_codes[slot - 1u] : 0;
++}
++WEAK bool ui_svc_preset_write(uint8_t slot, uint32_t code)
++{
++	if (!slot || slot > UI_PRESET_COUNT || code > 0xffffffu) return false;
++	preset_codes[slot - 1u] = code;
++	uint8_t style = UI_STYLE_PRESET_FIRST + slot - 1u;
++	if (code) ui_svc_setting_set(UI_SET_CLASSIC_STYLE, style);
++	else if (ui_svc_setting_get(UI_SET_CLASSIC_STYLE) == style)
++		ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++	return true;
++}
++#endif
+--- a/docs/spec/settings-store.md
++++ b/docs/spec/settings-store.md
+@@ -71,12 +71,12 @@
+ tried, up to 4 slots per record. No save erases a sector that holds a page of the set in force, or a page this save
+ already wrote: the walk passes over such a sector to the next one. When every sector is protected that way the save
+ fails, and the set in force stays. Erases go round the ring: 8 sectors (every board's ring today) hold 128 records,
+-so with two pages a sector is erased once every 64 saves.
++so with two pages a sector is erased once every 64 saves (about 43 saves for three pages).
+ 
+ ### 2.1 Pages
+ 
+ `settings_t` is longer than one slot's payload, so it is stored as pages: page k holds bytes `236 * k` on.
+-`SETTINGS_PAGES` is the number its size needs (2 now, 472 bytes); the page field allows 16 (3776 bytes). Each page is
++`SETTINGS_PAGES` is the number its size needs (2 by default, 472 bytes; 3 with Random visual presets, 532 bytes); the page field allows 16 (3776 bytes). Each page is
+ a record with its own length, so `settings_t` grows by appending fields, and a short page fills the fields it has.
+ 
+ | Rule | Why |
+@@ -358,3 +358,7 @@
+ | `cpsTest.c` `test_foreign` | a foreign region: reads answered, `X 1` and codeplug edits refused, flash unchanged; after a claim, CPS writes work |
+ | `tests/hil/test_cps.py` `test_storage_region` | on the radio: the region state matches the view, reads inside the window work and outside it are refused (skips with instructions when foreign) |
+ | `tests/hil/test_cps.py` `test_settings_survive_restart` | opt-in `--allow-reboot`: the channel position survives a restart |
++
++### Custom Random visual presets
++
++With CONFIG_UI_RANDOM_STYLE enabled, bytes 472–531 append twenty three-byte records. Each is a little-endian six-nibble palette code (text, signal, call, talkgroup, name/location, colour code/time slot). A zero code marks an unused slot. Each nibble selects one of sixteen contrast-tested vivid inks; the renderer rejects duplicate hue families or missing core hues. The existing CRC-protected settings journal stores these codes and selected visual style together. A two-page record from an earlier build leaves the added slots empty. Normal power-off flushes pending saves.
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -23,7 +23,14 @@
+ The host Bubble flows exercise the VFO round trip and check card colors on both portrait sizes.
+ The Black/Red Bubble style appends a persisted style value, preserves existing palette IDs,
+ and checks black canvas, red lettering, green RX and blue caller pixels during simulated RX.
+-The underlying theme still controls whether Bubble styles are available.
++The Random Bubble style appends a new value without moving previous IDs. CONFIG_UI_RANDOM_STYLE
++controls its availability. On entering Random, a time-mixed xorshift shuffle assigns six different
++vivid hues to text, signal, caller, talkgroup, name/location, and slot/color-code roles. Red, yellow, green
++and electric blue always appear, with two accent hues. Randomization changes the role assignments
++and chooses between two shades per family; even pure red maintains contrast on near-black rows. Dark
++backgrounds, dark selected rows with a bright outline, subtle gray section dividers remain fixed, with no outer perimeter;
++dark ink on filled status and edit pills is not semantically recolored. The palette remains stable
++until reentering the style or using the assignable Random colors hold action on Home. The first hold enters the persisted Random style; subsequent holds change only the volatile palette. The action is ignored during TX, typed entry, menus and key lock. The underlying theme still controls whether Bubble styles are available.
+ 
+ | File | What |
+ |---|---|
+@@ -805,3 +812,9 @@
+ sentence invalidates that source's received position; malformed or incomplete data is ignored. This path shares
+ position parsing code with APRS without requiring the APRS service, and does not inject packets into an RF or
+ Internet forwarding path. The UI and its service are omitted when `CONFIG_DSTAR` is off.
++
++#### Custom DM-32UV visual presets
++
++Long P2 on Home previews a new vivid Random theme. The hint gives the next free numbered preset (up to twenty). Hold OK, then choose Yes, save or Cancel/Back. Saving selects that exact stored palette and ends preview mode; subsequent long OK has its original channel-save behavior. Settings > Display > Visual style cycles through the stored presets as well as built-in styles. Settings > Display > Saved presets lists saved slots; OK selects one, hold OK asks to delete it. Deletion reuses the lowest free number on the next save and never renumbers another slot. A full bank prompts deletion rather than overwriting.
++
++With CONFIG_UI_TX_LAST_HEARD, the Black Red, Random and saved semantic styles show a five-entry received-station history below the normal voice TX information on portrait color screens. It is newest first, independent of the Recent mixed incoming/outgoing list, and a repeated received identity moves to the top. Callsigns come from received digital source identities or the ID database (numeric ID when not resolved); analog FM does not decode spoken callsigns. The list is shared across supported digital modes and channels and resets at boot. The TX state, target, timer, mode details, power and release-PTT hint remain. The internal dividers use RGB565(96,96,96) gray; no outer perimeter is drawn.
+--- a/docs/user/17-settings.md
++++ b/docs/user/17-settings.md
+@@ -307,4 +307,12 @@
+ Choose that option again and enter the PIN to relock without restarting. Switching the radio off also relocks
+ programming. Enter the startup PIN and the legacy programming unlock on the radio keypad. Host reads pause while the PIN prompt is open.
+ 
+-**Black/Red visual style:** choose this under Settings > Display > Visual style with the Dark or Pink/default theme. The display uses black and near-black cards, red text, green signal meters and blue received caller identities. Other palettes and saved color preferences are retained.
++**Black Red visual style:** choose this under Settings > Display > Visual style with the Dark or default theme. Black cards, red text, green meters, blue callsigns, yellow talkgroups, light green operator names and locations, purple time slot/color code, and subtle gray separators are fixed, with no perimeter border.
++
++**Random visual style:** on builds with the Random option, select it in the same menu. Six distinct vivid colors are shuffled when entering the style: red, yellow, green and electric blue are always present, plus two accent hues. Near-black menu selections preserve contrast even for saturated red. The palette stays steady while navigating or receiving calls. Hold the right Home key (P2, where provided as the default) to enter Random and hold it again to reshuffle; other programmable holds can be assigned Random colors under Settings > Keys. Short presses and menu navigation stay unchanged. You can also switch to another style and back. Dark backgrounds, contrast-safe selected rows, the internal gray separators without an outer border, and warning colors are retained. The preference for Random is saved; a numbered preset saves the exact shuffled colors.
++
++### Saving a random colour preset (custom DM-32UV build)
++
++On Home, hold P2 to generate a vivid Random style. The bottom hint shows the next free preset number. Hold OK and choose Yes, save to keep the exact colours, or Back/Cancel to continue previewing. The selected numbered preset returns after a normal restart. In Display, Visual style includes each saved preset and Saved presets opens the numbered list (OK selects, hold OK asks to delete). Twenty slots are available; removing one frees its number. Black Red remains unchanged.
++
++**Last heard on transmit:** When using Black Red, Random or a saved preset on a portrait color screen, hold PTT to see up to five most recently received stations, newest first. A repeat moves to the top and your own transmissions do not enter this list. Unresolved digital identities show their numeric ID. The list is shared across digital modes and channels, stays in memory until restart, and does not decode spoken FM callsigns. Release PTT to return to Home.
+--- a/docs/user/23-radios.md
++++ b/docs/user/23-radios.md
+@@ -427,6 +427,8 @@
+ | **PTT** | **PTT** |
+ | Channel knob | Channel knob |
+ 
++On the custom build with Random visual style, hold P2 on Home to enter Random or reshuffle its colors. P2 press still changes zone; Settings > Keys can reassign its hold.
++
+ No **Power level** key and no emergency key by default. Give them to P1 or P2 in Settings > Keys (emergency on a
+ hold), or change the power with **\***, **1**.
+ 
+--- a/hal/hal_input.h
++++ b/hal/hal_input.h
+@@ -37,6 +37,8 @@
+ 	ACT_DGID_DOWN,		// YSF: the previous DG-ID
+ 	ACT_TALKAROUND,		// toggle direct TX on a split FM or DMR channel
+ 	ACT_BCAST_FM,		// broadcast receiver shortcut
++	ACT_RANDOM_COLORS,	// assignable hold: shuffle the Home display palette
++	ACT_HOME_RANDOM_COLORS,	// default Home-arrow hold: original navigation elsewhere
+ 	ACT_COUNT
+ } input_action_t;
+ 
+--- a/tests/host/keyassignTest.c
++++ b/tests/host/keyassignTest.c
+@@ -168,7 +168,7 @@
+ 	// Stored in the codeplug's slots: append only, so every value that shipped keeps its number
+ 	CHECK(KEYFN_DEFAULT == 0 && KEYFN_NONE == 1 && KEYFN_MONITOR == 2 && KEYFN_TALK_TARGET == 3 &&
+ 	      KEYFN_POWER == 4 && KEYFN_ZONE_UP == 5 && KEYFN_ZONE_DOWN == 6 && KEYFN_SCAN == 7 && KEYFN_EMERGENCY == 8);
+-	CHECK(KEYFN_HEAR_ALL == 9 && KEYFN_MONITOR_LATCH == 10 && KEYFN_DMR_REPLAY == 20 && KEYFN_COUNT == 27);
++	CHECK(KEYFN_HEAR_ALL == 9 && KEYFN_MONITOR_LATCH == 10 && KEYFN_DMR_REPLAY == 20 && KEYFN_RANDOM_COLORS == 27 && KEYFN_COUNT == 28);
+ 	CHECK(KEYFN_SCAN_SKIP == 21 && KEYFN_MONITOR_TOGGLE == 22 && KEYFN_DGID_UP == 23 && KEYFN_DGID_DOWN == 24);
+ 	for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) {
+ 		uint16_t s[KEYASSIGN_SLOTS] = { 0 };
+@@ -396,6 +396,9 @@
+ 	CHECK(keyassign_home_allowed(KEYFN_BCAST_FM, true) == (CONFIG_BCAST_FM && CONFIG_VFO_FM));
+ 	CHECK(keyassign_home_allowed(KEYFN_SCAN_SKIP, false) && keyassign_home_allowed(KEYFN_SCAN_SKIP, true));
+ 	CHECK(keyassign_home_allowed(KEYFN_MONITOR_TOGGLE, false) && keyassign_home_allowed(KEYFN_MONITOR_TOGGLE, true));
++	CHECK(!keyassign_home_allowed(KEYFN_RANDOM_COLORS, false));
++	CHECK(keyassign_home_allowed(KEYFN_RANDOM_COLORS, true) ==
++	      (CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR));
+ 	CHECK(!keyassign_home_allowed(KEYFN_TONE_BURST, false) && !keyassign_home_allowed(KEYFN_EMERGENCY, true));
+ 
+ 	// P1 press: scan. P2 left alone
+@@ -429,6 +432,16 @@
+ 	keyassign_build(hb, HN, hside, 1, s, hm);
+ 	keyassign_build_home(hm, HN, home, 2, 1, s);
+ 	CHECK(hm[2].short_action == ACT_NAV_LEFT && !hm[2].raw_edges);
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++	keyassign_set(s, 2, false, KEYFN_DEFAULT);
++	keyassign_set(s, 2, true, KEYFN_RANDOM_COLORS);
++	keyassign_build_home(hm, HN, home, 2, 1, s);
++	CHECK(HE(ACT_HOME_KEY_2, GESTURE_PRESS, true) == ACT_NAV_RIGHT);
++	CHECK(HE(ACT_HOME_KEY_2, GESTURE_LONG, true) == ACT_RANDOM_COLORS);
++	CHECK(HE(ACT_HOME_KEY_2, GESTURE_REPEAT, true) == ACT_NONE);
++	CHECK(HE(ACT_HOME_KEY_2, GESTURE_PRESS, false) == ACT_NAV_RIGHT);
++	CHECK(HE(ACT_HOME_KEY_2, GESTURE_LONG, false) == ACT_USER_4);
++#endif
+ #undef HE
+ }
+ 
+--- a/tests/host/settingsTest.c
++++ b/tests/host/settingsTest.c
+@@ -1350,8 +1350,83 @@
+ }
+ #endif
+ 
+-int main(void)
++#if CONFIG_UI_RANDOM_STYLE
++static void test_visual_presets(void)
+ {
++	settings_t s;
++	CHECK(SETTINGS_PAGES == 3);
++	sim_flash_create(FLASH_SIZE, &map);
++	boot();
++	settings_read(&s);
++	// An older firmware's two complete pages must load with empty preset slots.
++	s.squelch = 4;
++	put_record(&map, 0, 1, 1, SETTINGS_LAYOUT | (1u << SETTINGS_PAGE_SHIFT), SETTINGS_PAGE_BYTES,
++	           (const uint8_t *)&s + SETTINGS_PAGE_BYTES, true, true);
++	put_record(&map, 0, 2, 2, SETTINGS_LAYOUT, SETTINGS_PAGE_BYTES, &s, true, true);
++	boot();
++	settings_read(&s);
++	CHECK(s.squelch == 4);
++	for (unsigned n = 0; n < 20; n++)
++		CHECK(s.visual_presets[n][0] == 0 && s.visual_presets[n][1] == 0 && s.visual_presets[n][2] == 0);
++	settings_t *w = settings_begin();
++	w->squelch = 6;
++	w->classic_style = 19;
++	for (unsigned n = 0; n < 20; n++) {
++		w->visual_presets[n][0] = (uint8_t)(n + 1);
++		w->visual_presets[n][1] = 0x54;
++		w->visual_presets[n][2] = 0x76;
++	}
++	settings_end(1);
++	CHECK(settings_flush());
++	boot();
++	settings_read(&s);
++	CHECK(s.squelch == 6 && s.classic_style == 19);
++	for (unsigned n = 0; n < 20; n++)
++		CHECK(s.visual_presets[n][0] == n + 1 && s.visual_presets[n][1] == 0x54 && s.visual_presets[n][2] == 0x76);
++	w = settings_begin();
++	memset(w->visual_presets[7], 0, 3);
++	settings_end(2);
++	CHECK(settings_flush());
++	boot();
++	settings_read(&s);
++	CHECK(s.visual_presets[7][0] == 0 && s.visual_presets[6][0] == 7 && s.visual_presets[8][0] == 9);
++	uint8_t *snapshot = malloc(FLASH_SIZE);
++	memcpy(snapshot, sim_flash_data, FLASH_SIZE);
++	uint32_t start = sim_flash_units();
++	w = settings_begin();
++	w->classic_style = 20;
++	w->visual_presets[7][0] = 0xab;
++	settings_end(3);
++	CHECK(settings_flush());
++	uint32_t total = sim_flash_units() - start;
++	for (uint32_t cut = 1; cut <= total; cut++) {
++		memcpy(sim_flash_data, snapshot, FLASH_SIZE);
++		boot();
++		w = settings_begin();
++		w->classic_style = 20;
++		w->visual_presets[7][0] = 0xab;
++		settings_end(3);
++		sim_flash_cut_after(cut);
++		settings_flush();
++		boot();
++		settings_read(&s);
++		CHECK((s.classic_style == 19 && !s.visual_presets[7][0]) ||
++		      (s.classic_style == 20 && s.visual_presets[7][0] == 0xab));
++	}
++	free(snapshot);
++	printf("Visual presets: %u power-cut positions\n", total);
++}
++#endif
++int main(int argc, char **argv)
++{
++#if CONFIG_UI_RANDOM_STYLE
++	if (argc > 1 && !strcmp(argv[1], "--visual-presets")) {
++		test_visual_presets();
++		printf("Visual presets flash reload/delete: %d failures\n", failures);
++		return failures != 0;
++	}
++#endif
++	(void)argc; (void)argv;
+ #if CONFIG_STARTUP_PIN
+ 	test_startup_pin();
+ #endif
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -198,6 +198,14 @@
+     return -1;
+ }
+ 
++int sim_text_y(const char *text)
++{
++	for (int i = 0; i < live_n; i++)
++		if (strcmp(live[i].s, text) == 0)
++			return live[i].y0;
++	return -1;
++}
++
+ void gfx_draw_trace(gfx_trace_kind_t kind, int x, int y, int w, int h, const int clip[4], const char *s)
+ {
+ 	int vw = gfx_width(), vh = gfx_height();
+@@ -3302,6 +3310,9 @@
+ 	ui_svc_setting_set(UI_SET_LARGE_TEXT, 0);
+ 	ui_svc_setting_set(UI_SET_GPS, 0);	// gps:on lasts one script
+ #if CONFIG_UI_KAWAII
++	#if CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++	for (uint8_t n = 1; n <= UI_PRESET_COUNT; n++) ui_svc_preset_write(n, 0);
++#endif
+ 	ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_DEFAULT);
+ 	ui_svc_setting_set(UI_SET_HOME_NAME_FIRST, 0);
+ #endif
+--- a/tests/host/sim/ui_sim.h
++++ b/tests/host/sim/ui_sim.h
+@@ -87,6 +87,7 @@
+ int sim_layout_issues(char out[][160], int max);
+ int sim_text_height(const char *text);
+ int sim_text_x(const char *text);
++int sim_text_y(const char *text);
+ 
+ // State for checks
+ typedef struct {
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -3318,6 +3318,320 @@
+ #endif
+ 
+ #if CONFIG_UI_KAWAII && CONFIG_UI_COLOR && CONFIG_UI_BUBBLES
++// Preview-only, 1-pixel rounded perimeter, radius 10 native pixels.
++static void rounded_perimeter(int w,int h,color_t c)
++{
++	const int r=10;
++	gfx_fill(r,0,w-2*r,1,c); gfx_fill(r,h-1,w-2*r,1,c);
++	gfx_fill(0,r,1,h-2*r,c); gfx_fill(w-1,r,1,h-2*r,c);
++	// Integer midpoint circle, only the outside quarter of each corner.
++	int x=r, y=0, d=1-r;
++	while (x>=y) {
++		int offsets[2][2]={{x,y},{y,x}};
++		for(int n=0;n<2;n++) {
++			int dx=offsets[n][0],dy=offsets[n][1];
++			gfx_fill(r-dx,r-dy,1,1,c);
++			gfx_fill(w-1-r+dx,r-dy,1,1,c);
++			gfx_fill(r-dx,h-1-r+dy,1,1,c);
++			gfx_fill(w-1-r+dx,h-1-r+dy,1,1,c);
++		}
++		y++;
++		if(d<0) d+=2*y+1;
++		else { x--; d+=2*(y-x)+1; }
++	}
++}
++static bool capture_border_pair(const char *dir, const char *screen)
++{
++	const color_t variants[] = { RGB565(255,255,255), RGB565(255,235,0) };
++	const char *labels[] = {"white","yellow"};
++	int w=gfx_width(), h=gfx_height();
++	for (unsigned i=0; i<2; i++) {
++		color_t c=variants[i];
++		rounded_perimeter(w,h,c);
++		for (int x=10; x<w-10; x++) if(gfx_get_pixel(x,0)!=c || gfx_get_pixel(x,h-1)!=c) return false;
++		for (int y=10; y<h-10; y++) if(gfx_get_pixel(0,y)!=c || gfx_get_pixel(w-1,y)!=c) return false;
++		if (gfx_get_pixel(0,0)==c || gfx_get_pixel(w-1,0)==c || gfx_get_pixel(0,h-1)==c || gfx_get_pixel(w-1,h-1)==c) return false;
++		char path[512];
++		snprintf(path,sizeof path,"%s/dm32-%s-%s.png",dir,labels[i],screen);
++		if (!sim_save_png(path,1)) return false;
++	}
++	return true;
++}
++static void border_preview_checks(void)
++{
++	const char *dir=getenv("DM32_BORDER_SHOTS");
++	char err[240]="";
++	if (!dir) { printf("Missing DM32_BORDER_SHOTS\n"); fails++; return; }
++	sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
++	ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++	ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++	if (!sim_run("reboot wait:300 expect:screen=home rx:9995599,11,g wait:400",err,sizeof err) ||
++	    !capture_border_pair(dir,"receive") ||
++	    !sim_run("rxend wait:300",err,sizeof err) ||
++	    !capture_border_pair(dir,"home") ||
++	    !sim_run("ok 1 wait:200 expect:screen=contacts down wait:200",err,sizeof err) ||
++	    !capture_border_pair(dir,"talkgroups")) { printf("FAIL border preview %s\n",err); fails++; return; }
++	printf("White and yellow 1-pixel perimeter checks passed on all 3 screens\n");
++}
++
++#if CONFIG_UI_TX_LAST_HEARD
++static void tx_last_heard_checks(void)
++{
++	const char *sizes[] = { "240x320", "240x320i10x5" };
++	const char *shots = getenv("TX_HEARD_SHOTS");
++	char path[256], err[256] = "";
++	const char *order[] = { "Q1ABC", "QD9XYZ", "Q2ABC", "Q9XYZ", "9995555" };
++	for (unsigned g = 0; g < sizeof sizes / sizeof sizes[0]; g++) {
++		sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
++		ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++		ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++#define HEARD_RUN(script) do { if (!sim_run(script, err, sizeof err)) { printf("FAIL TX history [%s] %s: %s\n", sizes[g], script, err); fails++; return; } } while (0)
++#define HEARD_CHECK(expr) do { if (!(expr)) { printf("FAIL TX history [%s] line %d: %s\n", sizes[g], __LINE__, #expr); fails++; return; } } while (0)
++		HEARD_RUN("pttdown wait:300 expect:shows=Last_heard expect:shows=No_calls_heard_yet pttup wait:300");
++		HEARD_CHECK(ui_tx_heard_get(0) == NULL);
++		HEARD_RUN("rx:9995678,11,g rxend wait:300 rx:9991234,11,g rxend wait:300 rx:9995555,11,g rxend wait:300 rx:9993333,11,g rxend wait:300 rx:9994444,11,g rxend wait:300 rx:9995599,11,g rxend wait:300 rx:9991234,91,g rxend wait:300");
++		for (unsigned i = 0; i < UI_TX_HEARD_MAX; i++) {
++			HEARD_CHECK(ui_tx_heard_get(i) && !strcmp(ui_tx_heard_get(i), order[i]));
++		}
++		HEARD_CHECK(ui_tx_heard_get(UI_TX_HEARD_MAX) == NULL);
++		HEARD_RUN("pttdown wait:300 expect:shows=Last_heard expect:shows=Q1ABC expect:shows=QD9XYZ expect:shows=Q2ABC expect:shows=Q9XYZ expect:shows=9995555 expect:shows=TS1 expect:shows=TG_91 expect:hides=Q1XYZ");
++		for (unsigned i = 0; i < UI_TX_HEARD_MAX; i++) HEARD_CHECK(sim_text_y(order[i]) >= 0);
++		for (unsigned i = 1; i < UI_TX_HEARD_MAX; i++) HEARD_CHECK(sim_text_y(order[i-1]) < sim_text_y(order[i]));
++		HEARD_CHECK(gfx_get_pixel(30,0) == 0);
++		HEARD_CHECK(gfx_get_pixel(0,30) == 0);
++		HEARD_CHECK(gfx_get_pixel(gfx_width()-1,30) == 0);
++		HEARD_CHECK(gfx_get_pixel(30,gfx_height()-1) == 0);
++		if (shots) {
++			snprintf(path, sizeof path, "%s/black-red-transmit-last-heard%s.png", shots, g ? "-indexed" : "");
++			HEARD_CHECK(sim_save_png(path,1));
++		}
++		HEARD_RUN("pttup wait:300 expect:screen=home expect:hides=Last_heard");
++		HEARD_CHECK(!strcmp(ui_tx_heard_get(0), "Q1ABC"));
++		if (shots) {
++			snprintf(path, sizeof path, "%s/black-red-home-no-border%s.png", shots, g ? "-indexed" : "");
++			HEARD_CHECK(sim_save_png(path,1));
++		}
++#if CONFIG_UI_RANDOM_STYLE
++		ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_RANDOM);
++		ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_RANDOM);
++		HEARD_RUN("pttdown wait:300 expect:shows=Last_heard expect:shows=Q1ABC expect:shows=9995555");
++		HEARD_CHECK(!strcmp(ui_tx_heard_get(0), "Q1ABC") && gfx_get_pixel(30,0) == 0);
++		if (shots) {
++			snprintf(path, sizeof path, "%s/random-transmit-last-heard%s.png", shots, g ? "-indexed" : "");
++			HEARD_CHECK(sim_save_png(path,1));
++		}
++		HEARD_RUN("pttup wait:300");
++#endif
++#if CONFIG_YSF
++		HEARD_RUN("dlmode:ysf ysfrx:Q1ABC ysfrxend wait:300 ysfrx:G4TEST ysfrxend wait:300");
++		HEARD_CHECK(ui_tx_heard_get(0) && !strcmp(ui_tx_heard_get(0), "G4TEST"));
++		HEARD_CHECK(ui_tx_heard_get(1) && !strcmp(ui_tx_heard_get(1), "Q1ABC"));
++		HEARD_RUN("pttdown wait:300 expect:shows=Last_heard expect:shows=G4TEST pttup wait:300");
++#endif
++#if CONFIG_P25
++		HEARD_RUN("dlmode:p25 p25rx:3101234,7 airsrc:K1TEST wait:300 p25rxend wait:300");
++		HEARD_CHECK(ui_tx_heard_get(0) && !strcmp(ui_tx_heard_get(0), "K1TEST"));
++		HEARD_RUN("pttdown wait:300 expect:shows=Last_heard expect:shows=K1TEST pttup wait:300");
++#endif
++#if CONFIG_NXDN
++		HEARD_RUN("nxdn dlmode:nxdn nxdnrx:22,3100 airsrc:G7TEST wait:300 nxdnrxend wait:300");
++		HEARD_CHECK(ui_tx_heard_get(0) && !strcmp(ui_tx_heard_get(0), "G7TEST"));
++		HEARD_RUN("pttdown wait:300 expect:shows=Last_heard expect:shows=G7TEST pttup wait:300");
++#endif
++		// A complete boot resets both UI history and the radio view. The
++		// simulator's soft "reboot" only reinitializes the UI and keeps RF data.
++		sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
++		HEARD_CHECK(ui_tx_heard_get(0) == NULL);
++	}
++	puts("Last Heard: five newest received stations, repeat move-to-front, ID fallback, outgoing excluded, border-free edges, TX details, release, Random, YSF/P25/NXDN and reset passed.");
++#undef HEARD_RUN
++#undef HEARD_CHECK
++}
++#endif
++
++#if CONFIG_UI_RANDOM_STYLE && CONFIG_UI_BUBBLE_FONT
++static void random_shortcut_checks(void)
++{
++	char err[240] = "";
++	const input_event_t p2 = { ACT_HOME_RANDOM_COLORS, GESTURE_LONG, 0, false };
++	const input_event_t assigned = { ACT_RANDOM_COLORS, GESTURE_LONG, 0, false };
++	const input_event_t repeat = { ACT_HOME_RANDOM_COLORS, GESTURE_REPEAT, 0, false };
++	sim_reset(sim_geom_find("240x320i10x5"), SIM_MAP_K);
++	ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++	ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++	if (!sim_run("wait:300 expect:screen=home", err, sizeof err)) { fails++; return; }
++	ui_app_key(&p2);
++	if (ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != UI_STYLE_BUBBLE_RANDOM ||
++	    !sim_run("wait:300 expect:screen=home", err, sizeof err)) {
++		printf("FAIL P2 activates Random on Home: %s\n", err); fails++; return;
++	}
++	// A repeated gesture must not recolor; a second long press must regenerate the palette.
++	ui_colors_t first = ui_col;
++	ui_app_key(&repeat);
++	if (memcmp(&first, &ui_col, sizeof first)) { puts("FAIL P2 repeat reshuffled"); fails++; }
++	bool changed = false;
++	for (unsigned i=0; i<8; i++) {
++		ui_app_key(&p2);
++		if (memcmp(&first, &ui_col, sizeof first)) changed = true;
++	}
++	if (!changed) { puts("FAIL P2 hold never changed palette"); fails++; }
++	ui_app_key(&assigned);
++	ui_colors_t latest = ui_col;
++	if (!sim_run("ok wait:200 expect:screen=hub", err, sizeof err)) { fails++; return; }
++	ui_app_key(&assigned);
++	if (memcmp(&latest, &ui_col, sizeof latest)) { puts("FAIL random hold recolored a menu"); fails++; }
++	if (!sim_run("back wait:200 expect:screen=home long:quick wait:200 expect:locked=1", err,sizeof err)) {
++		printf("FAIL lock precondition: %s\n",err); fails++; return;
++	}
++	ui_app_key(&p2);
++	if (memcmp(&latest, &ui_col, sizeof latest)) { puts("FAIL random hold recolored locked radio"); fails++; }
++	if (!sim_run("long:quick wait:200 expect:locked=0 pttdown wait:200", err, sizeof err)) {
++		printf("FAIL TX precondition: %s\n",err); fails++; return;
++	}
++	ui_app_key(&p2);
++	if (memcmp(&latest, &ui_col, sizeof latest)) { puts("FAIL random hold recolored TX"); fails++; }
++	if (!sim_run("pttup wait:200", err, sizeof err)) { fails++; return; }
++	puts("P2 hold and assignable Random colors: Home activation, reshuffle, repeat, menu, lock and TX checks passed.");
++}
++
++static void numbered_preset_checks(void)
++{
++	char err[240] = "", path[256];
++	const char *dir = getenv("RANDOM_PRESET_SHOTS");
++	const input_event_t p2 = { ACT_HOME_RANDOM_COLORS, GESTURE_LONG, 0, false };
++	sim_reset(sim_geom_find("240x320i10x5"), SIM_MAP_K);
++	for (uint8_t i = 1; i <= UI_PRESET_COUNT; i++) ui_svc_preset_write(i, 0);
++	ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++	ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++	ui_app_key(&p2);
++	uint32_t first = ui_random_style_code();
++#define PRESET_EXPECT(script) do { if (!sim_run(script, err, sizeof err)) { printf("FAIL presets: %s: %s\n", script, err); fails++; return; } } while (0)
++#define PRESET_CHECK(cond) do { if (!(cond)) { printf("FAIL presets line %d: %s\n", __LINE__, #cond); fails++; return; } } while (0)
++#define PRESET_SHOT(name) do { if (dir) { snprintf(path, sizeof path, "%s/%s.png", dir, name); PRESET_CHECK(sim_save_png(path,1)); } } while (0)
++	PRESET_EXPECT("wait:300 expect:shows=Hold_OK_to_save_Preset_1");
++	PRESET_SHOT("1-random-preview");
++	PRESET_EXPECT("long:ok wait:200 expect:screen=preset-confirm expect:shows=Save_colour_preset? expect:shows=Preset_1");
++	PRESET_SHOT("2-confirm-save");
++	PRESET_EXPECT("back wait:200 expect:screen=home expect:shows=Hold_OK_to_save_Preset_1");
++	PRESET_CHECK(!ui_svc_preset_get(1));
++	PRESET_EXPECT("long:ok ok wait:200 expect:screen=home");
++	PRESET_CHECK(ui_svc_preset_get(1) == first && ui_svc_setting_get(UI_SET_CLASSIC_STYLE) == UI_STYLE_PRESET_FIRST && ui_st.preset_slot == 0);
++	PRESET_EXPECT("reboot wait:300 expect:screen=home");
++	PRESET_CHECK(ui_random_style_code() == first && ui_svc_setting_get(UI_SET_CLASSIC_STYLE) == UI_STYLE_PRESET_FIRST);
++	PRESET_SHOT("3-saved-preset-1");
++	ui_app_key(&p2);
++	uint32_t second = ui_random_style_code();
++	PRESET_CHECK(first != second);
++	PRESET_EXPECT("wait:200 expect:shows=Hold_OK_to_save_Preset_2 long:ok ok wait:200");
++	PRESET_CHECK(ui_svc_preset_get(2) == second);
++	ui_app_key(&p2);
++	PRESET_EXPECT("wait:200 expect:shows=Hold_OK_to_save_Preset_3 long:ok ok wait:200");
++	PRESET_EXPECT("ok 7 2 down down down down down down down down down expect:focus=Saved_presets ok wait:200 expect:screen=presets expect:shows=PRESET_1 expect:shows=PRESET_2 expect:shows=PRESET_3");
++	PRESET_SHOT("4-saved-presets");
++	PRESET_EXPECT("down ok wait:200 expect:screen=home");
++	PRESET_CHECK(ui_random_style_code() == second && ui_svc_setting_get(UI_SET_CLASSIC_STYLE) == UI_STYLE_PRESET_FIRST + 1);
++	PRESET_EXPECT("ok 7 2 down down down down down down down down down ok down long:ok wait:200 expect:screen=preset-confirm expect:shows=Delete_preset? expect:shows=Preset_2");
++	PRESET_SHOT("5-delete-confirm");
++	PRESET_EXPECT("back expect:screen=presets long:ok down ok wait:200 expect:screen=presets");
++	PRESET_CHECK(ui_svc_preset_get(2) == 0 && ui_svc_setting_get(UI_SET_CLASSIC_STYLE) == UI_STYLE_BUBBLE_BLACK_RED);
++	PRESET_EXPECT("back back back back wait:200 expect:screen=home");
++	ui_app_key(&p2);
++	PRESET_EXPECT("wait:200 expect:shows=Hold_OK_to_save_Preset_2");
++	for (uint8_t i = 1; i <= UI_PRESET_COUNT; i++) PRESET_CHECK(ui_svc_preset_write(i, first));
++	ui_app_key(&p2);
++	PRESET_EXPECT("wait:200 expect:shows=Presets_full:_delete_one long:ok wait:200 expect:screen=home");
++	PRESET_CHECK(ui_svc_preset_get(UI_PRESET_COUNT) == first);
++	for (uint8_t i = 1; i <= UI_PRESET_COUNT; i++) ui_svc_preset_write(i, 0);
++	puts("Numbered presets: preview, cancel, save, reboot, menu, delete, reuse, full OK");
++#undef PRESET_EXPECT
++#undef PRESET_CHECK
++#undef PRESET_SHOT
++}
++static void random_style_checks(void)
++{
++	const char *dir = getenv("RANDOM_UI_SHOTS");
++	const char *sizes[] = { "240x320", "240x320i10x5" };
++	char err[240] = "", path[512];
++	color_t palettes[60][2] = {{0}};
++	unsigned distinct = 0;
++	for (unsigned g = 0; g < 2; g++) {
++		for (unsigned i = 0; i < (g ? 12u : 60u); i++) {
++			char prefix[48];
++			snprintf(prefix, sizeof prefix, "random-%s%02u-", g ? "indexed-" : "", i+1);
++			sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
++			ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++			ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++			if (i == 0 && g == 0) {
++				// Verify the real Settings > Display > Visual style chooser, including the saved value.
++				if (!sim_run("ok 7 2 down down down down down down down down "
++				             "expect:shows=Black_Red", err, sizeof err)) {
++					printf("FAIL Black Red menu entry: %s\n", err); fails++; return;
++				}
++				if (dir) {
++					snprintf(path, sizeof path, "%s/black-red-setting.png", dir);
++					if (!sim_save_png(path,1)) fails++;
++				}
++				if (!sim_run("ok expect:shows=Random", err, sizeof err) ||
++				    ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != UI_STYLE_BUBBLE_RANDOM) {
++					printf("FAIL Random menu selection: %s\n", err); fails++;
++					return;
++				}
++				if (dir) {
++					snprintf(path, sizeof path, "%s/random-setting.png", dir);
++					if (!sim_save_png(path,1)) fails++;
++				}
++				// Reset the fixture after navigating settings so all gallery images use the same DMR channel.
++				sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
++				ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++				ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++			}
++			ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_RANDOM);
++			ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_RANDOM);
++			sim_set_shot_dir(dir, prefix);
++			if (!sim_run("wait:300 expect:screen=home rx:9995599,11,g wait:400 expect:shows=QD9XYZ", err, sizeof err)) {
++				printf("FAIL Random RX: %s\n", err); fails++; return;
++			}
++			color_t ink = ui_col.fg, meter = ui_col.rx;
++			if (!ink || !meter || ink == meter || gfx_get_pixel(30,0) != 0 ||
++			    gfx_get_pixel(15,112) != RGB565(96,96,96)) {
++				printf("FAIL Random colors/border-free edge/divider on %s\n", sizes[g]); fails++;
++			}
++			if (!g) {
++				bool unique = true;
++				for (unsigned j=0; j<i; j++)
++					if (palettes[j][0] == ink && palettes[j][1] == meter) unique = false;
++				if (unique) distinct++;
++				palettes[i][0] = ink; palettes[i][1] = meter;
++			}
++			if (dir) {
++				if (!sim_run("shot:receive rxend wait:300 shot:home ok 1 wait:200 expect:screen=contacts down wait:200 shot:talkgroups",
++				             err, sizeof err)) {
++					printf("FAIL Random screenshots: %s\n", err); fails++; return;
++				}
++			} else if (!sim_run("rxend wait:300 ok 1 wait:200 expect:screen=contacts down wait:200", err, sizeof err)) {
++				printf("FAIL Random contacts: %s\n", err); fails++; return;
++			}
++			if (ui_col.fg != ink || ui_col.rx != meter) {
++				printf("FAIL Random colors changed while navigating\n"); fails++;
++			}
++			if (!sim_run(dir && i < 4 && !g ? "back wait:200 quick wait:200 shot:quick" :
++			             "back wait:200 quick wait:200", err, sizeof err)) {
++				printf("FAIL Random Quick: %s\n", err); fails++; return;
++			}
++			// Re-select fixed style and verify that the original palette returns unchanged.
++			ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++			ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++			if (ui_col.fg != RGB565(255,64,64) || ui_col.rx != RGB565(0,255,64)) {
++				printf("FAIL Black Red restore\n"); fails++;
++			}
++		}
++	}
++	printf("Random: %u distinct text/meter combinations in 60 RGB examples; 12 indexed examples.\n", distinct);
++	if (distinct < 32) { printf("FAIL Random palette diversity\n"); fails++; }
++	if (!fails) puts("Random preset selection, stable colors, border-free edges, dividers, navigation and Black Red restore passed.");
++}
++#endif
++
+ static void bubble_checks(void)
+ {
+ 	static const char *const sizes[] = { "240x320", "240x320i10x5" };
+@@ -3325,6 +3639,9 @@
+ 		UI_STYLE_BUBBLE_PINK, UI_STYLE_BUBBLE_TAN, UI_STYLE_BUBBLE_OLIVE, UI_STYLE_BUBBLE_NAVY,
+ 		UI_STYLE_BUBBLE_DARK, UI_STYLE_BUBBLE_PURPLE, UI_STYLE_BUBBLE_BLUE, UI_STYLE_BUBBLE_GRAY,
+ 		UI_STYLE_BUBBLE_GREEN, UI_STYLE_BUBBLE_SKY, UI_STYLE_BUBBLE_LIGHT_PINK, UI_STYLE_BUBBLE_BLACK_RED,
++#if CONFIG_UI_RANDOM_STYLE
++		UI_STYLE_BUBBLE_RANDOM,
++#endif
+ 	};
+ 	static const struct { const char *name, *script; } steps[] = {
+ 		{ "home", "battery:100 wait:300 expect:screen=home" },
+@@ -3357,28 +3674,39 @@
+ 		printf("FAIL Light Pink selection/reboot: %s\n", err);
+ 		fails++;
+ 	}
+-	// The customised style must retain all four requested colors during an incoming call.
+-	sim_reset(sim_geom_find(sizes[0]), SIM_MAP_K);
+-	ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
+-	ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
+-	sim_set_shot_dir(getenv("BLACK_RED_UI_SHOTS"), "black-red-");
+-	if (!sim_run("reboot wait:300 expect:screen=home rx:9995599,3100,g wait:400", err, sizeof err)) {
+-		printf("FAIL Black/Red reception: %s\n", err);
+-		fails++;
+-	} else {
+-		const color_t colors[] = {0, RGB565(255,64,64), RGB565(0,255,64), RGB565(77,163,255)};
+-		unsigned pixels[4] = {0};
++	// Verify the custom palette on both the full RGB and indexed display geometries.
++	for (unsigned g=0; g<2; g++) {
++		sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
++		ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++		ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++		sim_set_shot_dir(getenv("BLACK_RED_UI_SHOTS"), g ? "dm32-indexed-" : "dm32-");
++		if (!sim_run("reboot wait:300 expect:screen=home rx:9995599,11,g wait:400", err, sizeof err)) {
++			printf("FAIL custom reception: %s\n", err); fails++; continue;
++		}
++		const color_t colors[] = {0, RGB565(255,64,64), RGB565(0,255,64), RGB565(77,163,255),
++		                         RGB565(255,235,0), RGB565(144,238,144), RGB565(201,163,255)};
++		unsigned pixels[7] = {0};
+ 		for (int y=0; y<gfx_height(); y++) for (int x=0; x<gfx_width(); x++)
+-			for (unsigned k=0; k<4; k++) if (gfx_get_pixel(x,y)==colors[k]) pixels[k]++;
+-		printf("Black/Red RX pixel counts (black/red/green/blue): %u/%u/%u/%u\n",
+-		       pixels[0],pixels[1],pixels[2],pixels[3]);
+-		for (unsigned k=0; k<4; k++) if (!pixels[k]) { printf("FAIL Black/Red RX color %u missing\n",k); fails++; }
++			for (unsigned k=0; k<7; k++) if (gfx_get_pixel(x,y)==colors[k]) pixels[k]++;
++		printf("DM32 palette [%s]: %u/%u/%u/%u/%u/%u/%u\n", sizes[g],pixels[0],pixels[1],pixels[2],pixels[3],pixels[4],pixels[5],pixels[6]);
++		for(unsigned k=0;k<7;k++) if (!pixels[k]) { printf("FAIL DM32 RX color %u missing\n",k); fails++; }
+ 		if (getenv("BLACK_RED_UI_SHOTS") &&
+-		    !sim_run("shot:rx rxend wait:300 ok wait:200 expect:screen=hub shot:menu back wait:200 quick wait:200 expect:screen=quick shot:quick", err, sizeof err)) {
+-			printf("FAIL Black/Red screenshots: %s\n", err);
+-			fails++;
++		    !sim_run("shot:receive rxend wait:300 shot:home ok 1 wait:200 expect:screen=contacts down wait:200 shot:talkgroups", err, sizeof err)) {
++			printf("FAIL DM32 screenshots: %s\n", err); fails++;
++		} else if (getenv("BLACK_RED_UI_SHOTS")) {
++			unsigned yellow_rows[3] = {0};
++			// Three visible contact numbers occupy three independent card rows.
++			for (int y=0; y<gfx_height(); y++) for (int x=0; x<gfx_width(); x++) {
++				if (gfx_get_pixel(x,y) == RGB565(255,235,0)) {
++					int row=(y-80)/50;
++					if (row>=0 && row<3 && y>=80) yellow_rows[row]++;
++				}
++			}
++			printf("DM32 talkgroup list [%s] yellow row pixels: %u/%u/%u\n", sizes[g], yellow_rows[0], yellow_rows[1], yellow_rows[2]);
++			for (unsigned k=0;k<3;k++) if (!yellow_rows[k]) { printf("FAIL talkgroup row %u not yellow\n",k); fails++; }
+ 		}
+ 	}
++
+ 	for (unsigned g = 0; g < sizeof sizes / sizeof sizes[0]; g++) {
+ 		color_t seen[sizeof styles / sizeof styles[0]] = { 0 };
+ 		for (unsigned index = 0; index < sizeof styles / sizeof styles[0]; index++) {
+@@ -3631,7 +3959,14 @@
+     if (argc > 1 && !strcmp(argv[1], "--factory-centered")) { factory_centered_checks(); return fails != 0; }
+ #endif
+ #if CONFIG_UI_KAWAII && CONFIG_UI_COLOR && CONFIG_UI_BUBBLES
++    #if CONFIG_UI_RANDOM_STYLE && CONFIG_UI_BUBBLE_FONT
++    if (argc > 1 && !strcmp(argv[1], "--random-style")) { random_shortcut_checks(); random_style_checks(); numbered_preset_checks(); return fails != 0; }
++#endif
++#if CONFIG_UI_TX_LAST_HEARD
++    if (argc > 1 && !strcmp(argv[1], "--tx-last-heard")) { tx_last_heard_checks(); return fails != 0; }
++#endif
+     if (argc > 1 && !strcmp(argv[1], "--bubbles")) { bubble_checks(); return fails != 0; }
++    if (argc > 1 && !strcmp(argv[1], "--border-preview")) { border_preview_checks(); return fails != 0; }
+ #endif
+ #if CONFIG_UI_COLOR
+     if (argc > 1 && !strcmp(argv[1], "--black-orange")) { black_orange_checks(); return fails != 0; }

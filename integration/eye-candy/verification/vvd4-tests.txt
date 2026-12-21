@@ -1,0 +1,28 @@
+Original DM32-UV multimode, indexed and proportional UI. Target linked and static stack check passed.
+
+Vivid fixes: 18/18 unique backgrounds, two readable status pills and moving menu focus on every color; USA, India, Italy alternate-ID live flag pixels, centered group and no unmatched flag passed.
+
+P2 hold and assignable Random colors: Home activation, reshuffle, repeat, menu, lock and TX checks passed.
+Random: 48 distinct text/meter combinations in 60 RGB examples; 12 indexed examples.
+Random preset selection, stable colors, border-free edges, dividers, navigation and Black Red restore passed.
+Numbered presets: preview, cancel, save, reboot, menu, delete, reuse, full OK
+Random Writing/Background: all 18 backgrounds, white ink, P1/P2 and 4/5 holds, reassignable actions, save/reload, legacy preset, menu/TX/lock safety and real caller flag pixel tests passed.
+
+Last Heard: five newest received stations, repeat move-to-front, ID fallback, outgoing excluded, border-free edges, TX details, release, Random, YSF/P25/NXDN and reset passed.
+
+DM32 palette [240x320]: 23289/1806/1650/1851/114/1184/160
+DM32 palette [240x320i10x5]: 23232/2790/1600/2151/239/1764/345
+Startup and loader photos, owner text and loader instructions passed in Bubble and Classic styles
+Bubble styles and Classic Pink passed on both screen geometries
+
+Visual presets: 612 power-cut positions
+Visual presets flash reload/delete: 0 failures
+
+# keyassignTest: 465 checks, PASSED
+
+1531 anti-alias pixels changed from 1/3 to 2/3 coverage; no other pixel levels changed; glyph bitmap lengths unchanged across all four sizes.
+
+Separate non-target compact-font mode retains prior RX color assertion failure (see source archive). No radio hardware test.
+
+Visually inspected 93 freshly rendered simulator views: 18 IDLE, 18 RX, 18 moving-menu-focus views; 16 white-writing examples, 18 random-background examples, and five preset preview/save/delete views. No clipped or overlapping callsign/flag groups, unreadable status square, missing menu focus or missing footer was observed in those selected images. Some bright backgrounds naturally reuse black or contrasting writing colors for legibility. All images excluded from both ZIPs.
+Fresh extraction of the complete archived source successfully rebuilt with build-custom.sh and C-SKY GCC 14.2.0; stack check also passed. The final distributed BIN and JSON are taken directly from that clean source rebuild. An earlier incremental build had identical size but 55 differing machine-code bytes; the clean-source build is authoritative.
