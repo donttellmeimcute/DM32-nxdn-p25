@@ -723,6 +723,9 @@ def main():
 	# NXDN and dPMR: the receive filter their standards give (root raised cosine and inverse sinc) in the soft modem
 	run('git', 'apply', '--binary', PATCH_DIR / 'nxdn-rx-filter.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'dstar-rfb-bt55.patch', cwd=tree)
+	# Host UI simulator: uiSim --live (a script a line, the screen after each) and uiSimAll, every mode in the Bubble UI,
+	# for tools/ui_live.py
+	run('git', 'apply', '--binary', PATCH_DIR / 'sim-live.patch', cwd=tree)
 	if args.extended_fm or args.extended_tx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)
 	if args.extended_tx:

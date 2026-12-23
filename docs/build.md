@@ -114,6 +114,10 @@ equipment. Deterministic synthetic audio is the portable primary regression
 input. Optional locally generated speech and its provenance are documented in
 the codec report; no perceptual quality or on-radio claim follows from it.
 
+To try the UI by hand, `python3 tools/ui_live.py` opens the host UI simulator in a window (Tk) after
+`tools/build_current.py`: the DM-32UV's screen in the full image's Bubble UI, its keys as buttons or keyboard keys,
+a channel of each mode and calls heard. `--self-test` runs it without a window (CI does).
+
 Results are recorded in `results/validation.json`, `tests/protocol/results.json`
 and `experiments/codec/results/`. Full local logs are under `logs/`.
 Timing values from host tests, particularly instrumented builds, must not be
