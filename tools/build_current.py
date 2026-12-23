@@ -723,6 +723,9 @@ def main():
 	# NXDN and dPMR: the receive filter their standards give (root raised cosine and inverse sinc) in the soft modem
 	run('git', 'apply', '--binary', PATCH_DIR / 'nxdn-rx-filter.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'dstar-rfb-bt55.patch', cwd=tree)
+	# Spec: the codeplug keys 0x000A (zone scan), 0x000B (D-STAR suffix), 0x1E00 (zone priority) and 0x1F00 (P25 list
+	# members 33-64), so tools/check_keys.py agrees
+	run('git', 'apply', '--binary', PATCH_DIR / 'codeplug-key-docs.patch', cwd=tree)
 	if args.extended_fm or args.extended_tx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)
 	if args.extended_tx:
