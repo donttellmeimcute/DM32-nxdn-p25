@@ -723,6 +723,9 @@ def main():
 	# NXDN and dPMR: the receive filter their standards give (root raised cosine and inverse sinc) in the soft modem
 	run('git', 'apply', '--binary', PATCH_DIR / 'nxdn-rx-filter.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'dstar-rfb-bt55.patch', cwd=tree)
+	# DM-32 start task: room for what LTO inlines into it (the full image had 0 bytes past stack-check's margin, the DMR
+	# and FM preset with --lto 44 bytes short)
+	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-lto-start-stack.patch', cwd=tree)
 	if args.extended_fm or args.extended_tx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)
 	if args.extended_tx:
