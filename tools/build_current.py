@@ -727,6 +727,9 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)
 	if args.extended_tx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-tx.patch', cwd=tree)
+	# AUTO digital reception: kept through alerts, resumed after a retune, its RX mapping saved as a storage job, the mode
+	# found on Home for an AUTO memory, the channel editor's RX only restored past AUTO
+	run('git', 'apply', '--binary', '-C2', PATCH_DIR / 'auto-digital-fixes.patch', cwd=tree)
 	if args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'pocsag-ric.patch', cwd=tree)
