@@ -723,6 +723,9 @@ def main():
 	# NXDN and dPMR: the receive filter their standards give (root raised cosine and inverse sinc) in the soft modem
 	run('git', 'apply', '--binary', PATCH_DIR / 'nxdn-rx-filter.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'dstar-rfb-bt55.patch', cwd=tree)
+	# Recent on every digital mode (CONFIG_RECENT_ALL_MODES, on by default): P25, NXDN, YSF, D-STAR and M17 calls heard
+	# and our own calls in the one Recent list, and Home's last calls on tall screens
+	run('git', 'apply', '--binary', PATCH_DIR / 'recent-all-modes.patch', cwd=tree)
 	if args.extended_fm or args.extended_tx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)
 	if args.extended_tx:
