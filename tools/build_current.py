@@ -550,6 +550,8 @@ def main():
 	ap.add_argument('--tetra', action='store_true', help='experimental receive-only TETRA, English and Spanish')
 	ap.add_argument('--tetra-board', choices=('dm32', 'dm1801pro'), default='dm32',
 	                help='select the handheld for --tetra')
+	ap.add_argument('--eye-candy', action='store_true',
+	                help='apply Eye Candy (DM32 Vivid vvd4) theme, font, preset, and caller-flag overlay')
 	args = ap.parse_args()
 	if args.modem_free:
 		if (args.tetra or args.tetra_board != 'dm32' or args.p25_phase2 or args.dstar_tx_gmsk or
@@ -560,6 +562,12 @@ def main():
 		if args.tree and args.tree.resolve() in {
 		        (ROOT / 'build' / name).resolve() for name in ('tetra', 'tetra-dm1801pro', 'current', 'p25-phase2')}:
 			ap.error('--modem-free needs a dedicated build tree')
+	if args.eye_candy:
+		if (args.tetra or args.modem_free or args.p25_phase2 or args.extended_fm or
+		    args.extended_tx or args.bench_tx_1p25m):
+			ap.error('--eye-candy is a separate DM32 UI profile')
+		if args.tree is None:
+			args.tree = ROOT / 'build' / 'eye-candy'
 	if args.tetra_board != 'dm32' and not args.tetra:
 		ap.error('--tetra-board requires --tetra')
 	if args.tetra:
@@ -747,6 +755,9 @@ def main():
 		for patch in patches:
 			run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
 		run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
+	if args.eye_candy:
+		run('git', 'apply', '--binary', ROOT / 'integration/eye-candy/eye-candy.patch', cwd=tree)
+		run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Apply after the optional mode overlays. Default follows M17/D-STAR in config/features.mk
 	# so direct make, release manifests and the mode presets all see the same audio path.
 	if args.tetra_board == 'dm32':
@@ -821,6 +832,10 @@ def main():
 		               LANG_ES='y', LANG_DEFAULT_ES='y')
 		if args.tetra_board == 'dm1801pro':
 			options.update(UI_KAWAII='n', MONITOR_SCAN='n', CW='n')
+	if args.eye_candy:
+		version += '-eyecandy'
+		preset = 'custom'
+		options.update(M17='n', DSTAR='n', M17_HIFI_DEC='n', DSTAR_TX_EQ='n', DSTAR_TX_GMSK='n')
 	make_args = ('BOARD=' + args.tetra_board, 'CROSS=' + args.cross, 'GITVERSION=' + version, 'GITDIRTY=',
 	             'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset,
 	             *variant, *bench_options, *extended_options, *lto_options,
