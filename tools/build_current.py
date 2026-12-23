@@ -723,6 +723,9 @@ def main():
 	# NXDN and dPMR: the receive filter their standards give (root raised cosine and inverse sinc) in the soft modem
 	run('git', 'apply', '--binary', PATCH_DIR / 'nxdn-rx-filter.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'dstar-rfb-bt55.patch', cwd=tree)
+	# Bubble UI: lists with a body or a header (Find, Roaming, My radio, messages, questions) as bubbles too; a
+	# smaller face for characters the large faces lack; scroll marks clear of the title; values only the room labels leave
+	run('git', 'apply', '--binary', PATCH_DIR / 'ui-bubble-lists.patch', cwd=tree)
 	if args.extended_fm or args.extended_tx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)
 	if args.extended_tx:

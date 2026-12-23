@@ -1,0 +1,348 @@
+diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
+index f624cc0..a63637c 100644
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -327,6 +327,17 @@ static int cu_draw(const cu_sface_t *fc, int x, int base, const char *s, color_t
+ 	return x;
+ }
+ 
++// Whether a face has every glyph of s (the larger faces hold a subset: no parentheses, for one)
++static bool cu_complete(const cu_sface_t *fc, const char *s)
++{
++	for (; *s; s++) {
++		const cu_sglyph_t *g = cu_glyph(fc, (uint8_t)*s);
++		if (g != NULL && g->adv == 0)
++			return false;
++	}
++	return true;
++}
++
+ // Text of up to px pixels vertically centered on cy (its capitals centered); x is its left edge, centre or right
+ // edge. Shrunk through the faces, then cut with dots, to fit max_w. Returns the width drawn
+ static int cu_text_px(int px, int x, int cy, const char *s, color_t c, int align, int max_w)
+@@ -343,7 +354,8 @@ static int cu_text_px(int px, int x, int cy, const char *s, color_t c, int align
+ 				str_copy(cu_buf.alternate, sizeof cu_buf.alternate, s);
+ 				more = false;
+ 			}
+-			if (cu_sw(&cu_saira[i], cu_buf.alternate) <= max_w || (i == 0 && !more)) {
++			if ((cu_sw(&cu_saira[i], cu_buf.alternate) <= max_w && cu_complete(&cu_saira[i], cu_buf.alternate)) ||
++			    (i == 0 && !more)) {
+ 				fc = &cu_saira[i];
+ 				shown = cu_buf.alternate;
+ 			}
+@@ -1111,20 +1123,105 @@ static __attribute__((noinline)) bool cu_home(const radio_view_t *v, const ui_st
+ // ---- lists: the menu and every submenu ---------------------------------------------------------------------
+ 
+ #if CONFIG_UI_BUBBLE_FONT
++#define CU_LIST_TOP	(CU_BODY_Y + 17)	// below the title
++#define CU_HEADER_H	26	// a list's header line (the Find query), an outlined pill
++#define CU_BODY_LINE	17	// a body line in the smallest face
++
++static int cu_wrap_width(const char *s)
++{
++	return cu_sw(&cu_saira[0], s);
++}
++
++static int cu_list_bottom(void)
++{
++	return gfx_height() - CU_BAR_H - CU_STRIP_Y - CU_GAP;
++}
++
++// Where a list's body card may end: half the room below y (a message keeps its replies in view), all of it without rows
++static int cu_body_end(const ui_list_t *l, int y)
++{
++	return l->count ? y + (cu_list_bottom() - y) / 2 + CU_BODY_LINE : cu_list_bottom();
++}
++
++// A list's body (a help line, a message, an info page) in a rounded card from y: word-wrapped in the smallest face (a
++// wide language's text in the layout's tiny font, which has its glyphs), the last line that fits cut at its end, so
++// nothing is dropped silently. Returns the y below the card; *all says whether the whole text fit
++static int cu_body(const char *t, int y, int y_end, bool draw, bool *all)
++{
++	const font_t *f = NULL;
++	int pitch = CU_BODY_LINE;
++#if CONFIG_LANG_ZH
++	if (lang_wide(lang_current())) {
++		f = ui_layout.tiny;
++		pitch = f->h;
++	}
++#endif
++	int x = CU_STRIP_X_PAD + 10, max_w = gfx_width() - 2 * x, room = (y_end - y - 10) / pitch, n = 0;
++	char *line = cu_buf.page.list.text;
++	const size_t cap = sizeof cu_buf.page.list.text;
++	const char *p = t;
++	while (*p && n < room) {
++		p = wrap_line(f, p, max_w, line, cap);
++		n++;
++	}
++	*all = *p == 0;
++	if (n == 0)
++		return y;
++	int h = n * pitch + 10;
++	if (!draw)
++		return y + h;
++	cu_bubble(CU_STRIP_X_PAD, y, gfx_width() - 2 * CU_STRIP_X_PAD, h, 9, CU_BOX);
++	for (int i = 0; i < n; i++) {
++		const char *next = wrap_line(f, t, max_w, line, cap);
++		bool cut = i == n - 1 && *next;
++		int ly = y + 5 + i * pitch;
++		if (f != NULL) {
++			if (cut)
++				fit_end(f, t, max_w, line, cap);
++			gfx_text(f, x, ly, line, CU_TAN);
++		} else {
++			cu_text_px(15, x, ly + pitch / 2, cut ? t : line, CU_TAN, CU_LEFT, max_w);
++		}
++		t = next;
++	}
++	return y + h;
++}
++
++// ui_list_body_fits where cu_list draws the list; -1 where it doesn't
++static int cu_list_body_fits(const ui_list_t *l)
++{
++	if (!custom_ui_enabled() || gfx_width() < 200 || gfx_height() < 300)
++		return -1;
++	int top = CU_LIST_TOP + (l->header != NULL ? CU_HEADER_H + CU_GAP : 0);
++	bool all = true;
++	if (l->body != NULL)
++		cu_body(l->body, top, cu_body_end(l, top), false, &all);
++	return all;
++}
++
+ static __attribute__((noinline)) bool cu_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l)
+ {
+ 	cu_pal();
+-	if (l->body != NULL || l->header != NULL || gfx_width() < 200 || gfx_height() < 300)
+-		return false;	// text pages and search results keep their own layout
++	if (gfx_width() < 200 || gfx_height() < 300)
++		return false;
+ 	const ui_layout_t *L = &ui_layout;
+-	int w = gfx_width(), h = gfx_height();
+-	int top = CU_BODY_Y + 17, bot = h - CU_BAR_H - CU_STRIP_Y - CU_GAP;
+-	int rowh = 45, step = rowh + CU_GAP;
++	int w = gfx_width();
++	int top = CU_LIST_TOP, bot = cu_list_bottom();
++	gfx_clear(CU_BG);
++	cu_strip(v, s, v->state, NULL);
++	// A header (the Find query) in an outlined pill, a body in a card; the rows below them are a size smaller
++	if (l->header != NULL) {
++		cu_bubble_outline(CU_STRIP_X_PAD, top, w - 2 * CU_STRIP_X_PAD, CU_HEADER_H, 9, 2, CU_LINE, CU_BG);
++		cu_text(L->tiny, CU_STRIP_X_PAD + 10, top + CU_HEADER_H / 2, l->header, CU_HEARD, CU_LEFT, w - 2 * CU_STRIP_X_PAD - 20);
++		top += CU_HEADER_H + CU_GAP;
++	}
++	bool all, small = l->header != NULL || l->body != NULL;
++	if (l->body != NULL)
++		top = cu_body(l->body, top, cu_body_end(l, top), true, &all) + CU_GAP;
++	int rowh = small ? 32 : 45, step = rowh + CU_GAP;
+ 	int rows = (bot - top + CU_GAP) / step;
+ 	if (rows < 1)
+ 		rows = 1;
+-	gfx_clear(CU_BG);
+-	cu_strip(v, s, v->state, NULL);
+ 
+ 	uint16_t first = l->top != NULL ? *l->top : 0;
+ 	if (l->focus < first)
+@@ -1151,7 +1248,7 @@ static __attribute__((noinline)) bool cu_list(const radio_view_t *v, const ui_st
+ 		color_t bg = focus ? ((it->flags & UI_ITEM_EDIT) ? CU_AMBER : CU_SEL) : CU_BOX;
+ 		color_t fg = focus ? ((it->flags & UI_ITEM_EDIT) ? CU_ONCOL : CU_INK) : (it->flags & UI_ITEM_DIM) ? CU_LINE : (it->flags & UI_ITEM_WARN) ? CU_WARN : CU_TAN;
+ 		color_t vfg = focus ? ((it->flags & UI_ITEM_EDIT) ? CU_ONCOL : CU_INK) : (it->flags & UI_ITEM_TEMP) ? CU_WARN : CU_DIM;
+-		cu_bubble_sel(CU_STRIP_X_PAD, y, w - 2 * CU_STRIP_X_PAD, rowh, 11, bg);
++		cu_bubble_sel(CU_STRIP_X_PAD, y, w - 2 * CU_STRIP_X_PAD, rowh, small ? 9 : 11, bg);
+ 
+ 		sbuf_t b;
+ 		sb_init(&b, frame->text, sizeof frame->text);
+@@ -1169,28 +1266,45 @@ static __attribute__((noinline)) bool cu_list(const radio_view_t *v, const ui_st
+ 		} else {
+ 			str_copy(frame->val, sizeof frame->val, it->value);
+ 		}
+-		int avail = w - 2 * CU_STRIP_X_PAD - 28;
+-		int vw = 0;
++		int lx = small ? 9 : 12, rx = small ? 9 : 14, avail = w - 2 * CU_STRIP_X_PAD - lx - rx - 2;
++		int vw = 0, vmax = avail - cu_wrap_width(frame->label) - 10;	// the label whole in the smallest face
++		vmax = vmax > avail / 2 ? avail / 2 : vmax < avail / 3 ? avail / 3 : vmax;
+ 		if (frame->val[0]) {
+-			vw = cu_text_px(22, w - CU_STRIP_X_PAD - 14, y + rowh / 2, frame->val, vfg, CU_RIGHT, avail / 2) + 10;
++			vw = cu_text_px(22, w - CU_STRIP_X_PAD - rx, y + rowh / 2, frame->val, vfg, CU_RIGHT, vmax) + (small ? 6 : 10);
+ 		}
+-		cu_text_px(31, CU_STRIP_X_PAD + 12, y + rowh / 2, frame->label, fg, CU_LEFT, avail - vw);
++		cu_text_px(small ? 22 : 31, CU_STRIP_X_PAD + lx, y + rowh / 2, frame->label, fg, CU_LEFT, avail - vw);
+ 	}
+ 
+ 	const char *title = l->name != NULL ? l->name : l->prefix;
+-	frame->title[0] = 0;
++	frame->title[0] = frame->label[0] = 0;
+ 	if (title != NULL)
+ 		cu_upper(frame->title, sizeof frame->title, title);
+-	if (s->toast == NULL)
+-		cu_text(L->tiny, w / 2, CU_STRIP_Y + CU_STRIP_H + 9, frame->title, CU_HEARD, CU_CENTER, w - 24);
++	// The prefix ("Link", "Directory") dim before the name when both fit, as the other styles show it
++	if (l->name != NULL && l->prefix != NULL) {
++		cu_upper(frame->text, sizeof frame->text, l->prefix);
++		sbuf_t b;
++		sb_init(&b, frame->label, sizeof frame->label);
++		sb_str(&b, frame->text);
++		sb_chr(&b, ' ');
++	}
++	int cy = CU_STRIP_Y + CU_STRIP_H + 9, tw = 0, pw = cu_tw(L->tiny, frame->label);
++	if (pw + cu_tw(L->tiny, frame->title) > w - 48)
++		pw = 0;
++	if (s->toast == NULL) {
++		tw = pw + cu_tw(L->tiny, frame->title);
++		if (pw)
++			cu_text(L->tiny, w / 2 - tw / 2, cy, frame->label, CU_DIM, CU_LEFT, pw);
++		tw = pw + cu_text(L->tiny, w / 2 - tw / 2 + pw, cy, frame->title, CU_HEARD, CU_LEFT, w - 48 - pw);
++	}
++	// The scroll marks beside the title, clear of it, in the title's colour (outside the bubbles)
++	int off = tw / 2 + 10 > 52 ? tw / 2 + 10 : 52;
+ 	cu_bottom(s, l->hint, false);
+-	int cy = CU_STRIP_Y + CU_STRIP_H + 9;
+ 	if (first > 0)
+ 		for (int k = 0; k < 7; k++)
+-			gfx_hline(w / 2 - 52 - k / 2, cy - 4 + k, 2 * (k / 2) + 1, CU_TAN);
++			gfx_hline(w / 2 - off - k / 2, cy - 4 + k, 2 * (k / 2) + 1, CU_HEARD);
+ 	if (first + rows < l->count)
+ 		for (int k = 0; k < 7; k++)
+-			gfx_hline(w / 2 + 52 - (6 - k) / 2, cy - 4 + k, 2 * ((6 - k) / 2) + 1, CU_TAN);
++			gfx_hline(w / 2 + off - (6 - k) / 2, cy - 4 + k, 2 * ((6 - k) / 2) + 1, CU_HEARD);
+ 	ui_draw_banner(s);
+ 	return true;
+ }
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 0240cca..8786529 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -125,6 +125,8 @@ static bool cu_home_dual(const radio_view_t *v, const ui_state_t *s);
+ #endif
+ #if CONFIG_UI_BUBBLE_FONT
+ static bool cu_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l);
++static int cu_list_body_fits(const ui_list_t *l);
++static int cu_wrap_width(const char *s);
+ #else
+ static void cu_compact_palette(void);
+ #endif
+@@ -5547,6 +5549,16 @@ static int list_bottom(const ui_state_t *s)
+ 	return s == NULL || s->hints || s->toast ? ui_layout.hint_y : gfx_height();
+ }
+ 
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_BUBBLE_FONT
++// The width wrap_line measures: in the font f, or with f NULL in the Bubble style's smallest face (a list's body)
++static int wrap_width(const font_t *f, const char *s)
++{
++	return f != NULL ? gfx_text_width(f, s) : cu_wrap_width(s);
++}
++#else
++#define wrap_width gfx_text_width
++#endif
++
+ // One line of word-wrapped text: copies into line what fits in max_w pixels (breaking at the last space, or inside a
+ // word longer than the line, never shortening), returns where the next line starts
+ static const char *wrap_line(const font_t *f, const char *t, int max_w, char *line, size_t cap)
+@@ -5563,7 +5575,7 @@ static const char *wrap_line(const font_t *f, const char *t, int max_w, char *li
+ 		memcpy(line + n, t + n, (size_t)seq);
+ 		n += seq;
+ 		line[n] = 0;
+-		if (gfx_text_width(f, line) > max_w) {
++		if (wrap_width(f, line) > max_w) {
+ 			n -= seq;
+ 			line[n] = 0;
+ 			break;
+@@ -5592,7 +5604,7 @@ static const char *wrap_line(const font_t *f, const char *t, int max_w, char *li
+ 	while (t[n] && t[n] != '\n' && n < (int)cap - 1) {
+ 		line[n] = t[n];
+ 		line[n + 1] = 0;
+-		if (gfx_text_width(f, line) > max_w)
++		if (wrap_width(f, line) > max_w)
+ 			break;
+ 		if (t[n] == ' ')
+ 			cut = n;
+@@ -5779,6 +5791,11 @@ static int list_body_end(const ui_list_t *l, int y, int y_end)
+ 
+ bool ui_list_body_fits(const ui_state_t *s, const ui_list_t *l)
+ {
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_BUBBLE_FONT
++	int bubble = cu_list_body_fits(l);	// the Bubble style's card, where it draws the list
++	if (bubble >= 0)
++		return bubble != 0;
++#endif
+ 	const font_t *f = ui_layout.small;
+ 	int y = list_top(NULL, NULL, l, false);
+ 	int y_end = list_body_end(l, y, list_bottom(s));
+diff --git a/docs/spec/ui.md b/docs/spec/ui.md
+index 316ef1c..0d4b1df 100644
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -22,6 +22,18 @@ talk, chip and activity rows inside rounded cards. Large text uses its existing
+ The renderer restores the shared layout and colors before drawing the footer and banners.
+ The host Bubble flows exercise the VFO round trip and check card colors on both portrait sizes.
+ 
++Bubble lists (`cu_list` in `custom_ui.inc`, 240 px wide and 300 px high or more) take every list screen, also those with
++a body or a header. A header (the Find query) is an outlined pill under the title; a body (a message, Roaming's site,
++a confirmation's question, My radio's codeplug line) is word-wrapped in a rounded card in the smallest Bubble face (a
++wide language's text in the layout's tiny font), up to half the room below it when the list has rows, its last line
++cut at the end when more is left (`ui_list_body_fits` measures the card, so a message too long for it offers Full
++message). Rows below a body or header are smaller pills (32 px); other lists keep the 45 px pills. A row's value gets
++the room its label leaves in the smallest face (up to half the row), so a label is cut only when its value needs
++half; a text alternate's empty last form leaves the value out, as elsewhere. A face that lacks a character of the
++text (the larger faces have no parentheses, quotes, `&`, `<` or `+`) is passed over for a smaller one. The title shows
++its prefix dim before the name ("TO Q1ABC JOE") when both fit; the scroll marks sit clear of the title.
++Classic styles and the compact Bubble build (`CONFIG_UI_BUBBLE_FONT=n`) draw lists as before.
++
+ | File | What |
+ |---|---|
+ | `gfx.c`, `fonts.c`, `fmt.c` | drawing in a viewport inside the display's safe-area insets, fonts, number / text formatting |
+diff --git a/docs/user/06-home-screen.md b/docs/user/06-home-screen.md
+index 96e686a..b95bd67 100644
+--- a/docs/user/06-home-screen.md
++++ b/docs/user/06-home-screen.md
+@@ -14,6 +14,9 @@ During a zone scan or after a temporary change, the channel card shows the
+ standard channel fields, including the scan status or unsaved setting. Trunked channels keep
+ their system information. The selected palette stays active while you hold PTT.
+ On FM the card shows the decoded MDC-1200 ID during reception and the last ID after the call.
++Menus and lists use the same style: Find, Roaming, My radio, the message view and the confirmation questions show
++their text in a rounded card under the title and their rows as rounded pills, with the status bubble on top and the
++key hints at the bottom.
+ 
+ ## Regions, top to bottom
+ 
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 67f2343..c625b7c 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -3405,6 +3405,36 @@ static void bubble_checks(void)
+ 				}
+ 			}
+ 		}
++#if CONFIG_UI_BUBBLE_FONT
++		// Lists with a body (a message, a site, a question) or a header (the Find query) are bubbles too: the strip's
++		// bubble, the text in a card or pill, the rows as pills (docs/spec/ui.md, Bubble lists)
++		static const struct { const char *name, *keys; } lists[] = {
++			{ "list-find", "5 6 3 expect:screen=find expect:shows=Find:_563" },
++			{ "list-message", "msg:9991234,Meet_at_the_north_lot_in_15_minutes. ctx expect:shows=Meet_at_the_north" },
++			{ "list-roaming", "ok 6 3 1 wait:4000 expect:screen=roaming expect:shows=Site_1_of_3:_COUNTY_DMR" },
++			{ "list-my-radio", "ok 7 0 ok expect:screen=dmr-id expect:shows=Saved_in_the_codeplug" },
++			{ "list-zone-delete", "ok 4 ctx up up up up ok 4 expect:screen=zonedel expect:shows=Delete_Local_repeaters?" },
++			{ "list-compose", "call:9991234,91,g wait:11000 ctx 3 expect:screen=compose expect:shows=\"ON_MY_WAY\"" },
++		};
++		for (unsigned index = 0; index < sizeof styles / sizeof styles[0]; index++) {
++			for (unsigned i = 0; i < sizeof lists / sizeof lists[0]; i++) {
++				char prefix[24], issues[1][160], cmd[320];
++				sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
++				ui_svc_setting_set(UI_SET_CLASSIC_STYLE, styles[index]);
++				ui_apply_setting(UI_SET_CLASSIC_STYLE, styles[index]);
++				snprintf(prefix, sizeof prefix, "bubble-%u-%u-", index, g);
++				sim_set_shot_dir(shots, prefix);
++				snprintf(cmd, sizeof cmd, "%s%s%s", lists[i].keys, shots ? " shot:" : "", shots ? lists[i].name : "");
++				err[0] = 0;
++				if (!sim_run(cmd, err, sizeof err) || gfx_get_pixel(gfx_width() / 2, 5) != seen[index] ||
++				    sim_layout_issues(issues, 1)) {
++					printf("FAIL Bubble %s [%s] style %u: %s %s\n", lists[i].name, sizes[g], styles[index], err,
++						sim_layout_issues(issues, 1) ? issues[0] : "not drawn as bubbles");
++					fails++;
++				}
++			}
++		}
++#endif
+ 		if (seen[0] == seen[1] || seen[0] == seen[sizeof styles / sizeof styles[0] - 1]) {
+ 			printf("FAIL Bubble palettes resolved to the same fill on %s\n", sizes[g]);
+ 			fails++;
