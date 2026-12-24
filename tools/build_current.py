@@ -767,6 +767,8 @@ def main():
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'zone-bulk-lang.patch', cwd=tree)
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'lossless-ui-decode.patch', cwd=tree)
+	# Distinct optional raw Packet KISS mode; defaults remain off in the overlay.
+	run('git', 'apply', '--binary', PATCH_DIR / 'packet-kiss.patch', cwd=tree)
 	if args.modem_free:
 		# Keep the shared iMet decoder and the stock monitor, UI and TX path intact in all other builds.
 		run('git', 'apply', '--binary', PATCH_DIR / 'signal-tools-imet.patch', cwd=tree)
