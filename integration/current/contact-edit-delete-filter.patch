@@ -1,0 +1,493 @@
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index da7f0f2..7bd33c8 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -14,6 +14,7 @@
+ // Boards without a QUICK key get long SELECT = QUICK on Home; without CONTEXT, the Hub starts with "Last caller"
+ // (information-architecture.md 7.5).
+ #include <string.h>
++#include <strings.h>
+ #include "board.h"
+ #include "radio/radio_bcast.h"
+ #include "ui_app.h"
+@@ -55,7 +56,6 @@
+ #define REFRESH_FAST_MS		250
+ #define UI_EVENTS		4
+ #define UI_FILTER_MAX		128
+-#define UI_FILTER_KEYS		10
+ 
+ // Critical section around the event queue (ui.c: the RTOS's; the simulator: nothing)
+ void ui_crit_enter(void);
+@@ -286,6 +286,7 @@ static uint16_t filter_n;		// the rows in the list
+ #define WALK_I		filter_idx[UI_FILTER_MAX - 2]	// past UI_FILTER_MAX: the cursor's row
+ #define WALK_RAW	filter_idx[UI_FILTER_MAX - 1]	// and its raw row
+ static char filter_keys[UI_FILTER_KEYS + 1];
++static bool filter_lit;		// filter_keys is text to find in the row, not T9 keys
+ 
+ uint16_t ui_filter_count(void) { return filter_n; }
+ const char *ui_filter_text(void) { return filter_keys; }
+@@ -316,10 +317,21 @@ uint16_t ui_filter_raw(uint16_t i)
+ 	return raw;
+ }
+ 
++static bool filter_has(const char *label, const char *text)
++{
++	size_t n = strlen(text);
++	for (; *label; label++)
++		if (strncasecmp(label, text, n) == 0)
++			return true;
++	return false;
++}
++
+ static bool filter_row(uint16_t raw, const char *label, void *ctx)
+ {
+ 	(void)ctx;
+-	if (label == NULL || (filter_keys[0] != 0 && !ui_t9_match(label, filter_keys)))
++	const ui_filter_def_t *f = ui_scr[stack[sp].scr]->filter;
++	if (label == NULL || (raw >= f->pinned && filter_keys[0] != 0 &&
++	    !(filter_lit ? filter_has(label, filter_keys) : ui_t9_match(label, filter_keys))))
+ 		return true;
+ 	if (filter_n < UI_FILTER_MAX)
+ 		filter_idx[filter_n] = raw;
+@@ -355,9 +367,36 @@ void ui_filter_rebuild(void)
+ void ui_filter_reset(void)
+ {
+ 	filter_keys[0] = 0;
++	filter_lit = false;
+ 	ui_filter_rebuild();
+ }
+ 
++char *ui_filter_edit(void)
++{
++	if (!filter_lit)
++		filter_keys[0] = 0;	// T9 keys aren't text
++	return filter_keys;
++}
++
++static void filter_focus_first(void);
++
++void ui_filter_kept(void)
++{
++	filter_lit = filter_keys[0] != 0;
++	ui_filter_rebuild();
++	filter_focus_first();
++	update_focus_target();
++	dirty = true;
++}
++
++// With keys typed the cursor starts on the first match, past the pinned rows (New contact, Filter)
++static void filter_focus_first(void)
++{
++	const ui_filter_def_t *f = ui_scr[stack[sp].scr]->filter;
++	stack[sp].focus = filter_keys[0] && f != NULL && filter_n > f->pinned ? f->pinned : 0;
++	stack[sp].top = 0;
++}
++
+ static void filter_type(char key)
+ {
+ 	size_t n = strlen(filter_keys);
+@@ -368,9 +407,10 @@ static void filter_type(char key)
+ 		filter_keys[n] = key;
+ 		filter_keys[n + 1] = 0;
+ 	}
++	if (!filter_keys[0])
++		filter_lit = false;
+ 	ui_filter_rebuild();
+-	stack[sp].focus = 0;
+-	stack[sp].top = 0;
++	filter_focus_first();
+ 	update_focus_target();
+ 	dirty = true;
+ }
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 180b56d..6a3dfe1 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -205,10 +205,15 @@ static const ui_scr_def_t hub_screen = {
+ // ======================= Actions on a station or talkgroup =======================
+ 
+ enum { A_TALK, A_PRIVATE, A_MESSAGE, A_CHECK, A_ALERT, A_POSITION, A_SAVE_CONTACT, A_SPEAK, A_SAVE_CHANNEL,
+-       A_MAKE_DEFAULT, A_POLL };
++       A_MAKE_DEFAULT, A_POLL, A_DELETE_CONTACT };
+ 
+ #if CONFIG_CONTACT_EDIT
+-static void rename_contact(uint16_t slot);
++static void edit_contact(uint16_t slot);
++// A stored contact's actions (opened from Contacts, arg = its slot) also edit and delete it
++#define ACT_OWN()	(ui_target.saved && ui_frame()->arg)
++static uint16_t del_armed;	// the slot whose Delete was pressed once: the next press deletes
++#else
++#define ACT_OWN()	false
+ #endif
+ 
+ static uint8_t act_list(uint8_t *out)
+@@ -220,11 +225,15 @@ static uint8_t act_list(uint8_t *out)
+ 		out[n++] = A_MESSAGE;
+ 		if (CONFIG_CONTACT_EDIT && (!ui_target.saved || ui_frame()->arg) && ui_target.id != 0xFFFFFFu)
+ 			out[n++] = A_SAVE_CONTACT;
++		if (CONFIG_CONTACT_EDIT && ACT_OWN())
++			out[n++] = A_DELETE_CONTACT;
+ 	} else {
+ 		static const uint8_t person[] = { A_TALK, A_PRIVATE, A_MESSAGE, A_CHECK, A_ALERT, A_POSITION,
+ 						  A_SAVE_CONTACT, A_SPEAK };
+ 		memcpy(out, person, sizeof person);
+ 		n = sizeof person;
++		if (CONFIG_CONTACT_EDIT && ACT_OWN())
++			out[n++] = A_DELETE_CONTACT;
+ #if CONFIG_DMR_TRUNK_TX
+ 		if (ui_view()->t3.on)
+ 			out[n++] = A_POLL;	// short data polling: a trunked system's service (dmr-trunking.md 7.6)
+@@ -308,8 +317,8 @@ static void act_item(uint16_t i, ui_item_t *it)
+ 			it->flags |= UI_ITEM_DIM;
+ 		break;
+ 	case A_SAVE_CONTACT:
+-		if (CONFIG_CONTACT_EDIT && ui_target.saved && ui_frame()->arg) {
+-			sb_str(&b, TR(ZONE_ROW_RENAME, "Rename"));
++		if (CONFIG_CONTACT_EDIT && ACT_OWN()) {
++			sb_str(&b, TR(ACT_ROW_EDIT_CONTACT, "Edit contact"));
+ 			break;
+ 		}
+ 		sb_str(&b, ui_target.saved ? TR(ACT_ROW_IN_CONTACTS, "In contacts") :
+@@ -317,6 +326,16 @@ static void act_item(uint16_t i, ui_item_t *it)
+ 		if (ui_target.saved || !CONFIG_CONTACT_EDIT)
+ 			it->flags |= UI_ITEM_DIM;
+ 		break;
++#if CONFIG_CONTACT_EDIT
++	case A_DELETE_CONTACT:
++		if (del_armed == ui_frame()->arg) {
++			sb_str(&b, TR(ACT_ROW_DELETE_SURE, "Sure? OK deletes"));
++			it->flags |= UI_ITEM_WARN;
++		} else {
++			sb_str(&b, TR(ACT_ROW_DELETE_CONTACT, "Delete contact"));
++		}
++		break;
++#endif
+ 	case A_SPEAK:
+ 		sb_str(&b, TR(ACT_ROW_SPEAK_STATUS, "Speak status"));
+ 		it->flags |= UI_ITEM_DIM;
+@@ -346,6 +365,10 @@ static void act_select(uint16_t i, bool hold)
+ 	uint8_t n = act_list(l);
+ 	if (i >= n)
+ 		return;
++#if CONFIG_CONTACT_EDIT
++	if (l[i] != A_DELETE_CONTACT)
++		del_armed = 0;
++#endif
+ 	ui_target_t t;
+ 	char name[24];
+ 	ui_sb_target(name, sizeof name, &ui_target);
+@@ -406,8 +429,8 @@ static void act_select(uint16_t i, bool hold)
+ 		break;
+ 	case A_SAVE_CONTACT:
+ #if CONFIG_CONTACT_EDIT
+-		if (ui_target.saved && ui_frame()->arg) {
+-			rename_contact(ui_frame()->arg);
++		if (ACT_OWN()) {
++			edit_contact(ui_frame()->arg);
+ 			break;
+ 		}
+ 		if (!ui_target.saved) {
+@@ -418,6 +441,19 @@ static void act_select(uint16_t i, bool hold)
+ 		ui_toast(ui_target.saved ? TR(ACT_TOAST_ALREADY_IN_CONTACTS, "Already in your contacts") :
+ 			TR(ACT_TOAST_ADD_CONTACTS_IN_QDMR, "Add contacts in qdmr"));
+ 		break;
++#if CONFIG_CONTACT_EDIT
++	case A_DELETE_CONTACT:
++		if (del_armed != ui_frame()->arg) {
++			del_armed = ui_frame()->arg;	// asks once: the row now says so
++		} else if (ui_svc_write_contact(del_armed, NULL, false)) {
++			del_armed = 0;
++			ui_pop();	// back to Contacts, which lists it gone once the job has written
++			ui_toast(TR(ACT_TOAST_CONTACT_DELETED, "Contact deleted"));
++		} else {
++			ui_toast(TR(TOAST_CANT_SAVE_NOW, "Couldn't save now: try again"));
++		}
++		break;
++#endif
+ 	case A_SPEAK:
+ 		ui_toast(TR(WHY_VOICE_PROMPTS_NOT_IN_BUILD, "Voice prompts: not in this build"));
+ 		break;
+@@ -698,9 +734,13 @@ static void contacts_item(uint16_t i, ui_item_t *it)
+ 
+ // Contacts: with the contact editor raw row 0 is New contact, first so a long list (and a typed filter's first matches)
+ // keeps it in reach; the contacts follow it
+-#define CONTACTS_NEW	(CONFIG_CONTACT_EDIT ? 1u : 0u)
++#if CONFIG_CHANNEL_EDIT
++void ui_menu_text_open(char *target, uint8_t max, void (*kept)(void));
++#endif
++#define CONTACTS_NEW	(CONFIG_CONTACT_EDIT ? 2u : 1u)	// raw rows before the contacts: New contact (editor), Filter
+ 
+ static bool contacts_is_new(uint16_t i) { return CONFIG_CONTACT_EDIT && i < ui_filter_count() && ui_filter_raw(i) == 0; }
++static bool contacts_is_filter(uint16_t i) { return i < ui_filter_count() && ui_filter_raw(i) == CONTACTS_NEW - 1u; }
+ static uint16_t contacts_list_raw_count(void) { return (uint16_t)(contacts_raw_count() + CONTACTS_NEW); }
+ 
+ static bool contacts_list_raw_label(uint16_t raw, char *buf, uint8_t len)
+@@ -711,6 +751,10 @@ static bool contacts_list_raw_label(uint16_t raw, char *buf, uint8_t len)
+ 		return true;
+ 	}
+ #endif
++	if (raw == CONTACTS_NEW - 1u) {
++		str_copy(buf, len, TR(CONTACT_ROW_FILTER, "Filter"));
++		return true;
++	}
+ 	return contacts_raw_label((uint16_t)(raw - CONTACTS_NEW), buf, len);
+ }
+ 
+@@ -721,12 +765,14 @@ static void contacts_list_raw_each(ui_raw_fn fn, void *ctx, bool labels)
+ 	if (!fn(0, TR(CONTACT_ROW_NEW, "New contact"), ctx))
+ 		return;
+ #endif
++	if (!fn(CONTACTS_NEW - 1u, TR(CONTACT_ROW_FILTER, "Filter"), ctx))
++		return;
+ 	contacts_rows(CONTACTS_NEW, fn, ctx, true);
+ }
+ 
+ static bool contacts_list_target(uint16_t i, ui_target_t *t)
+ {
+-	if (i >= ui_filter_count() || contacts_is_new(i))
++	if (i >= ui_filter_count() || contacts_is_new(i) || contacts_is_filter(i))
+ 		return false;
+ 	return contact_target_raw((uint16_t)(ui_filter_raw(i) - CONTACTS_NEW), t);
+ }
+@@ -736,7 +782,10 @@ static void contacts_list_item(uint16_t i, ui_item_t *it)
+ 	ui_target_t t;
+ 	if (contacts_is_new(i))
+ 		str_copy(it->label, sizeof it->label, TR(CONTACT_ROW_NEW, "New contact"));
+-	else if (contacts_list_target(i, &t))
++	else if (contacts_is_filter(i)) {
++		str_copy(it->label, sizeof it->label, TR(CONTACT_ROW_FILTER, "Filter"));
++		str_copy(it->value, sizeof it->value, ui_filter_text());
++	} else if (contacts_list_target(i, &t))
+ 		contact_row(&t, it);
+ }
+ 
+@@ -751,7 +800,9 @@ static void contacts_select(uint16_t i, bool hold)
+ 		return;
+ 	}
+ #endif
+-	if (contacts_list_target(i, &t))
++	if (CONFIG_CHANNEL_EDIT && contacts_is_filter(i))
++		ui_menu_text_open(ui_filter_edit(), UI_FILTER_KEYS, ui_filter_kept);
++	else if (contacts_list_target(i, &t))
+ 		ui_talk(&t, hold);
+ }
+ 
+@@ -760,6 +811,9 @@ static void contacts_context(uint16_t i)
+ 	ui_target_t t;
+ 	if (contacts_list_target(i, &t)) {
+ 		uint16_t slot = (uint16_t)(ui_filter_raw(i) - CONTACTS_NEW + 1u);
++#if CONFIG_CONTACT_EDIT
++		del_armed = 0;
++#endif
+ 		ui_open_actions(&t);
+ 		if (CONFIG_CONTACT_EDIT && ui_frame()->scr == SCR_ACTIONS)
+ 			ui_frame()->arg = slot;
+@@ -775,7 +829,7 @@ static const ui_scr_def_t contacts_screen = {
+ 	.count = ui_filter_count, .item = contacts_list_item, .select = contacts_select, .context = contacts_context,
+ 	.target = contacts_list_target,
+ 	.filter = &(const ui_filter_def_t){ .raw_count = contacts_list_raw_count, .raw_label = contacts_list_raw_label,
+-		.raw_each = contacts_list_raw_each },
++		.raw_each = contacts_list_raw_each, .pinned = CONTACTS_NEW },
+ };
+ #else
+ static uint16_t none_count(void) { return 0; }
+@@ -5277,28 +5331,18 @@ static uint8_t ct_edit = CT_NONE;	// the row whose editor is open (the ID)
+ // once, and RAM is short
+ _Static_assert(CT_ID_DIGITS <= CE_DIGITS, "the ID's digits fit ced_digits");
+ 
+-static void rename_kept(void)
+-{
+-	if (!ct.name[0]) {
+-		ui_toast(TR(TOAST_NAME_FIRST, "Give it a name first"));
+-		return;
+-	}
+-	if (ui_frame()->scr != SCR_ACTIONS || !ui_svc_write_contact(ui_frame()->arg, &ct, true)) {
+-		ui_toast(TR(TOAST_CANT_SAVE_NOW, "Couldn't save now: try again"));
+-		return;
+-	}
+-	strcpy(ui_target.name, ct.name);
+-	ui_toast(TR(ZONE_TOAST_RENAMED, "Renamed"));
+-}
++static uint16_t ct_slot;		// the stored contact being edited (its slot), 0 for a new one
+ 
+-static void rename_contact(uint16_t slot)
++static void edit_contact(uint16_t slot)
+ {
+ 	if (!codeplug_contact(slot, &ct) || ct.id != ui_target.id ||
+ 	    (ct.type != CONTACT_PRIVATE) != ui_target.group) {
+ 		ui_toast(TR(TOAST_CANT_SAVE_NOW, "Couldn't save now: try again"));
+ 		return;
+ 	}
+-	ui_menu_text_open(ct.name, CODEPLUG_NAME_LEN, rename_kept);
++	ct_slot = slot;
++	ct_edit = CT_NONE;
++	ui_push(SCR_CONTACT_EDIT, 0);
+ }
+ 
+ void ui_new_contact(const ui_target_t *t)
+@@ -5315,6 +5359,7 @@ void ui_new_contact(const ui_target_t *t)
+ 			sb_str(&b, "TG ");
+ 		sb_u32(&b, t->id, 1);	// "TG 3100", "9991234": a name to save with, or to type over
+ 	}
++	ct_slot = 0;
+ 	ct_edit = CT_NONE;
+ 	ui_push(SCR_CONTACT_EDIT, 0);
+ }
+@@ -5374,7 +5419,7 @@ static bool ct_scan(uint16_t index, const contact_t *c, void *ctx)
+ 			sc->free = index;
+ 		return true;
+ 	}
+-	if (c->id == ct.id && (c->type != CONTACT_PRIVATE) == sc->group) {
++	if (c->id == ct.id && (c->type != CONTACT_PRIVATE) == sc->group && index != ct_slot) {
+ 		*sc->dup = *c;
+ 		sc->dup_found = true;
+ 		return false;
+@@ -5398,7 +5443,7 @@ static const char *ct_problem(uint16_t *slot)
+ 		return TR(CONTACT_WHY_TALKGROUP_MAX, "Talkgroups go up to 16777214");
+ 	ct_scan_t sc = { .group = group, .dup = &c };
+ 	bool read = codeplug_contacts_each(ct_scan, &sc);
+-	*slot = sc.free;
++	*slot = ct_slot ? ct_slot : sc.free;
+ 	if (sc.dup_found) {
+ 		sbuf_t b;
+ 		sb_init(&b, toast_msg, sizeof toast_msg);
+@@ -5429,7 +5474,10 @@ static void ct_save(void)
+ 	sb_str(&b, TR(CONTACT_TOAST_SAVED, "Saved contact "));
+ 	sb_str(&b, ct.name);
+ 	ui_pop();
+-	if (ui_frame()->scr == SCR_ACTIONS && ui_target.id == ct.id && ui_target.group == (ct.type != CONTACT_PRIVATE)) {
++	if (ui_frame()->scr == SCR_ACTIONS && (ct_slot || (ui_target.id == ct.id &&
++	    ui_target.group == (ct.type != CONTACT_PRIVATE)))) {
++		ui_target.id = ct.id;
++		ui_target.group = ct.type != CONTACT_PRIVATE;
+ 		ui_target.saved = true;		// the actions it came from: In contacts, under its new name
+ 		strcpy(ui_target.name, ct.name);
+ 	} else if (ui_frame()->scr != SCR_CONTACTS) {
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index fe84069..cb6292b 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -139,6 +139,8 @@ typedef struct {
+ 	// Optional: whether a raw row exists, without its label. Past the first UI_FILTER_MAX rows of an unfiltered list
+ 	// the cursor steps row by row, so a list of 1024 channels read a name a row
+ 	bool (*raw_used)(uint16_t raw);
++	// Optional: the first raw rows are actions (New contact, Filter): they stay in the list whatever is typed
++	uint8_t pinned;
+ } ui_filter_def_t;
+ 
+ typedef struct {
+@@ -241,6 +243,10 @@ uint16_t ui_filter_count(void);
+ uint16_t ui_filter_raw(uint16_t i);
+ const char *ui_filter_text(void);
+ void ui_filter_reset(void);
++#define UI_FILTER_KEYS	16
++// A filter typed as text (name or ID anywhere in the row), not as keypad keys: the editor's target, then once kept
++char *ui_filter_edit(void);
++void ui_filter_kept(void);
+ void ui_filter_rebuild(void);
+ void ui_menus_save_failed(void);	// a codeplug write failed: what waited for it is dropped (ui_menus.c)
+ #if CONFIG_ZONE_EDIT
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 94fa8bd..9a1f0a4 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -175,7 +175,7 @@ bool ui_svc_write_channel_air_own(uint16_t number, const channel_t *ch, uint16_t
+ #endif
+ #if CONFIG_CONTACT_EDIT
+ // Store a contact (the contact editor, ui.md 2.4) at index 1..CODEPLUG_CONTACTS_MAX, as a storage job. false: a write
+-// is still going on, or no codeplug storage in this build
++// is still going on, or no codeplug storage in this build. rename: only the name changes. c NULL: delete the contact
+ bool ui_svc_write_contact(uint16_t index, const contact_t *c, bool rename);
+ #endif
+ // The zone editor (ui.md 2.2): op is queued and runs as a storage job (zone_edit_apply), in order; the radio follows
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 38ae409..511e93e 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -1938,7 +1938,8 @@ bool ui_svc_write_channel_air_own(uint16_t number, const channel_t *ch, uint16_t
+ static void write_contact_job(void *ctx)
+ {
+ 	(void)ctx;
+-	if (!(job.temp ? codeplug_rename_contact(job.channel, &job.contact) : codeplug_set_contact(job.channel, &job.contact))) {
++	if (!(job.temp == 2 ? codeplug_delete_contact(job.channel) : job.temp ? codeplug_rename_contact(job.channel, &job.contact) :
++	      codeplug_set_contact(job.channel, &job.contact))) {
+ 		save_failed(TRN(STORE_ERR_CODEPLUG_WRITE, "Couldn't write the codeplug: not saved"));
+ 	}
+ }
+@@ -1949,8 +1950,9 @@ bool ui_svc_write_contact(uint16_t index, const contact_t *c, bool rename)
+ 		return false;
+ 	}
+ 	job.channel = index;
+-	job.contact = *c;
+-	job.temp = rename;
++	if (c != NULL)
++		job.contact = *c;
++	job.temp = c == NULL ? 2 : rename;
+ 	return cp_post(write_contact_job);
+ }
+ #endif
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index c7b107c..693bd8e 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -4821,6 +4821,7 @@ codeplug_source_t codeplug_reload(void) { cp_reloads++; cp_serial++; return sour
+ // The contact editor's write (ui_svc_storage.c); the radio core's tests don't add contacts
+ bool codeplug_set_contact(uint16_t index, const contact_t *c) { (void)index; (void)c; return false; }
+ bool codeplug_rename_contact(uint16_t index, const contact_t *c) { (void)index; (void)c; return false; }
++bool codeplug_delete_contact(uint16_t index) { (void)index; return false; }
+ bool codeplug_set_channel(uint16_t n, const channel_t *ch)
+ {
+ 	if (cp_write_fails || n < 1 || n > NCH) {
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 09ebfb3..14244db 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -1345,13 +1345,20 @@ static uint8_t n_ct_edits;
+ #if CONFIG_CONTACT_EDIT
+ bool ui_svc_write_contact(uint16_t index, const contact_t *c, bool rename)
+ {
+-	if (rename)
+-		for (uint8_t i = 0; i < n_ct_edits; ++i)
+-			if (sim_ct_edits[i].index == index) {
++	(void)rename;
++	for (uint8_t i = 0; i < n_ct_edits; ++i)
++		if (sim_ct_edits[i].index == index) {	// a stored contact: rewritten, or deleted (c NULL)
++			if (c != NULL)
+ 				sim_ct_edits[i].c = *c;
+-				sim_rec.codeplug_writes++;
+-				return true;
+-			}
++			else
++				sim_ct_edits[i] = sim_ct_edits[--n_ct_edits];
++			sim_rec.codeplug_writes++;
++			return true;
++		}
++	if (c == NULL) {	// a contact the sim started with
++		sim_rec.codeplug_writes++;
++		return true;
++	}
+ 	if (n_ct_edits == SIM_CONTACT_EDITS)
+ 		return false;
+ 	sim_ct_edits[n_ct_edits].index = index;
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index e610869..79927b6 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1634,8 +1634,15 @@ static const flow_t flows[] = {
+ 	  "screen=contacts writes=1 toast=Saved_contact_A", 13, true },
+ 	{ "C Contacts lists the new contact", "ok 1 ok ok 2 ok down ok 9 9 9 ok long:ok", "9 9 9",
+ 	  "screen=contacts shows=TG_999", 3, true },
+-	{ "Rename a saved talkgroup in place", "ok 1 down ctx", "4 2 ok",
+-	  "screen=actions writes=1 toast=Renamed", 3, true },
++	// New contact, then Filter, then the contacts
++	{ "Edit a saved talkgroup", "ok 1 down down ctx", "4 ok 2 ok long:ok",
++	  "screen=actions writes=1 toast=Saved_contact_USAA", 5, true },
++	{ "Delete a saved talkgroup asks twice", "ok 1 down down ctx", "5 5",
++	  "screen=contacts writes=1 toast=Contact_deleted", 2, true },
++	{ "Delete once only asks", "ok 1 down down ctx", "5", "screen=actions writes=0 shows=Sure?", 1, false },
++	{ "Filter finds a contact by typed text", "ok 1", "down ok 5 ok", "screen=contacts shows=Joe", 4, false },
++	{ "Filter keeps New contact and Filter in the list", "ok 1", "down ok 5 ok", "shows=Filter shows=New_contact", 4,
++	  false },
+ 	// A caller who isn't a contact: Save as contact is item 7 of the actions, and they show In contacts after
+ 	{ "C save a caller as a contact", "call:9991999,91,g wait:11000 ctx", "7", "screen=contactedit shows=9991999", 1,
+ 	  false },
