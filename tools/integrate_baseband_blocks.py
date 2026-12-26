@@ -45,8 +45,6 @@ def refine_waterfalls(edit):
     edit(p, 'static uint8_t audio_hist[24][48], audio_next, audio_count, audio_seq;',
          '#define AUDIO_HIST_ROWS 128u\n'
          'static uint8_t audio_hist[AUDIO_HIST_ROWS][48], spec_smooth[96], spec_peak[96];\n'
-         'static uint8_t wf_lut_b0[320], wf_lut_f[320];\n'
-         'static int wf_lut_w;\n'
          'static uint8_t audio_next, audio_count, audio_seq, audio_epoch, spec_decay;')
     edit(p,'audio_seq = ui_view()->cw.audio_fft_seq;',
          'audio_seq = ui_view()->cw.audio_fft_seq;\n    audio_epoch=ui_view()->cw.audio_fft_epoch;')
@@ -138,17 +136,10 @@ def refine_waterfalls(edit):
             color_t tc=(t==3u)?RGB565(64,88,120):RGB565(18,30,54);
             gfx_vline(tx,top,trace,tc);
         }
-        /* Precompute px -> (b0, frac) once per screen width (eliminates ~30k divides/frame). */
+        /* Exact rational step for px -> (b0, frac), no LUT and no divide in the pixel loops. */
         int span_x=w>1?w-1:1;
         int lut_w=w<=320?w:320;
-        if(wf_lut_w!=lut_w){
-            for(int px=0;px<lut_w;++px){
-                unsigned pos=(unsigned)px*(bins-1u)*256u/(unsigned)span_x;
-                wf_lut_b0[px]=(uint8_t)(pos>>8);
-                wf_lut_f[px]=(uint8_t)(pos&255u);
-            }
-            wf_lut_w=lut_w;
-        }
+        unsigned wf_mul=(bins-1u)*256u, wf_step=wf_mul/(unsigned)span_x, wf_rem0=wf_mul%(unsigned)span_x;
         /* Continuous linearly-interpolated spectrum curve + royal-blue skirt + MAX HOLD. */
         if(audio_count && v->cw.samples_live){
             const uint8_t *row=audio_hist[(audio_next+AUDIO_HIST_ROWS-1u)%AUDIO_HIST_ROWS];
@@ -163,8 +154,11 @@ def refine_waterfalls(edit):
             }
             int prev_y=-1, prev_py=-1;
             int span_y=trace-2;
+            unsigned pos=0, rem_q8=0;
             for(int px=0;px<lut_w;++px){
-                unsigned b0=wf_lut_b0[px], frac=wf_lut_f[px];
+                unsigned b0=pos>>8, frac=pos&255u;
+                pos+=wf_step; rem_q8+=wf_rem0;
+                if(rem_q8>=(unsigned)span_x){ rem_q8-=(unsigned)span_x; ++pos; }
                 unsigned b1=(b0+1u<bins)?b0+1u:b0;
                 unsigned sv=(unsigned)spec_smooth[b0]*(256u-frac)+(unsigned)spec_smooth[b1]*frac;
                 unsigned pv=(unsigned)spec_peak[b0]*(256u-frac)+(unsigned)spec_peak[b1]*frac;
@@ -194,7 +188,7 @@ def refine_waterfalls(edit):
                 prev_py=py;
             }
         }
-        /* 1px-tall gap-free interpolated waterfall (LUT-accelerated, zero divides). */
+        /* 1px-tall gap-free interpolated waterfall (exact stepper, zero divides). */
         unsigned rows=(unsigned)wh<AUDIO_HIST_ROWS?(unsigned)wh:AUDIO_HIST_ROWS;
         unsigned age_limit=audio_count<rows?audio_count:rows;
         unsigned j=(audio_next+AUDIO_HIST_ROWS-1u)%AUDIO_HIST_ROWS;
@@ -206,11 +200,13 @@ def refine_waterfalls(edit):
             int y0=water+(int)age;
             if(y0>=bottom)break;
             int start=0;
-            unsigned prev_c=255u;
+            unsigned prev_c=255u, pos=0, rem_q8=0;
             for(int px=0;px<=lut_w;++px){
                 unsigned c=255u;
                 if(px<lut_w){
-                    unsigned b0=wf_lut_b0[px], frac=wf_lut_f[px];
+                    unsigned b0=pos>>8, frac=pos&255u;
+                    pos+=wf_step; rem_q8+=wf_rem0;
+                    if(rem_q8>=(unsigned)span_x){ rem_q8-=(unsigned)span_x; ++pos; }
                     unsigned b1=(b0+1u<bins)?b0+1u:b0;
                     unsigned v0=(row[b0/2u]>>((b0&1u)*4u))&15u;
                     unsigned v1=(row[b1/2u]>>((b1&1u)*4u))&15u;

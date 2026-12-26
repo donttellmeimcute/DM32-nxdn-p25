@@ -773,6 +773,8 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'signal-tools-imet.patch', cwd=tree)
 		run('python3', ROOT / 'tools/integrate_signal_tools.py', tree, cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'signal-tools-tests.patch', cwd=tree)
+	# P0 space optimizations with no dual-watch impact: bit-exact table dedup/packing and view_none placeholder
+	run('git', 'apply', '--binary', PATCH_DIR / 'space-opt-p0.patch', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	if args.tetra:
 		patches = ['tetra-rx.patch', 'tetra-es.patch', 'tetra-channels.patch', 'tetra-sim-kv.patch', 'tetra-aach-rm.patch', 'tetra-scan-raster.patch', 'tetra-reacquire.patch']
