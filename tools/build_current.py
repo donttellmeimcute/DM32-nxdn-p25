@@ -767,6 +767,8 @@ def main():
 	# Pack the final generated UI assets, without dropping languages or visual styles.
 	run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'zone-bulk-lang.patch', cwd=tree)
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)
+	# dPMR: the radio task reads no codeplug key at every poll
+	run('git', 'apply', '--binary', PATCH_DIR / 'dpmr-idle-flash-reads.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'lossless-ui-decode.patch', cwd=tree)
 	if args.modem_free:
 		# Keep the shared iMet decoder and the stock monitor, UI and TX path intact in all other builds.
