@@ -1,0 +1,114 @@
+diff --git a/core/radio/monitor_cw.h b/core/radio/monitor_cw.h
+index c552c74..ed4204d 100644
+--- a/core/radio/monitor_cw.h
++++ b/core/radio/monitor_cw.h
+@@ -9,3 +9,3 @@
+ enum mc_mode { MC_UNKNOWN, MC_FM, MC_DMR, MC_P25, MC_NXDN48, MC_NXDN96, MC_YSF, MC_M17, MC_DSTAR, MC_CW, MC_DPMR };
+-enum mc_filter { MC_ANALOG=1, MC_DIGITAL=2, MC_BOTH=3, MC_MORSE=4, MC_FREQ_COPY=8, MC_SKIP_UNKNOWN=16 };
++enum mc_filter { MC_ANALOG=1, MC_DIGITAL=2, MC_BOTH=3, MC_MORSE=4, MC_FREQ_COPY=8, MC_SKIP_UNKNOWN=16, MC_SKIP_SAVED=32 };
+ enum mc_action { MC_IDLE, MC_TUNE, MC_PROBE, MC_FOUND, MC_STOP };
+@@ -67,3 +67,3 @@ static inline enum mc_action mc_advance(struct mc_scan *s, uint32_t now, mc_allo
+ static inline enum mc_action mc_start(struct mc_scan *s, const struct mc_cfg *c, uint32_t now, mc_allowed allowed, void *ctx) {
+-    if (!allowed || c->list_count>MC_LIST_MAX || !c->lo || c->hi<c->lo || c->step<10 || c->settle<25 || c->dwell<75 || !c->verify || c->threshold < -150 || c->threshold > -30 || (c->filter != MC_FREQ_COPY && (!(c->filter & 7u) || (c->filter & ~(7u | MC_SKIP_UNKNOWN))))) return mc_stop(s);
++    if (!allowed || c->list_count>MC_LIST_MAX || !c->lo || c->hi<c->lo || c->step<10 || c->settle<25 || c->dwell<75 || !c->verify || c->threshold < -150 || c->threshold > -30 || (c->filter != MC_FREQ_COPY && (!(c->filter & 7u) || (c->filter & ~(7u | MC_SKIP_UNKNOWN | MC_SKIP_SAVED))))) return mc_stop(s);
+     s->cfg=*c; s->hz=0; return mc_advance(s,now,allowed,ctx);
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 32adc0d..906e050 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -11480,2 +11480,16 @@ static void monitor_copy_tick(radio_sm_t *sm, uint32_t now_ms)
+ 
++// "Skip saved": exact RX-frequency match against the stored channels.
++static bool monitor_hz_saved(uint32_t hz)
++{
++	if (!hz)
++		return false;
++	uint16_t count = codeplug_channel_count();
++	for (uint32_t n = 1; n <= count; n++) {
++		channel_t ch;
++		if (codeplug_channel((uint16_t)n, &ch) && ch.rx_hz == hz)
++			return true;
++	}
++	return false;
++}
++
+ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -11612,3 +11626,10 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
++	// A normal Frequency Scan passes over a frequency already stored in a channel.
++	if (action == MC_FOUND && (scan->cfg.filter & MC_SKIP_SAVED) &&
++	    scan->cfg.filter != MC_FREQ_COPY && !sm->monitor_scan_visit &&
++	    monitor_hz_saved(scan->hz)) {
++		monitor_command(sm, RADIO_MONITOR_SKIP, now_ms);
++		return;
++	}
+ #if CONFIG_SCAN
+ 	if (sm->monitor_scan_visit && action == MC_TUNE) {
+ 		monitor_next_scan_stop(sm, now_ms);
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+index b17ea69..bd8c250 100644
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -867,3 +867,3 @@ bool radio_req_monitor_scan_start(uint32_t lo_hz, uint32_t hi_hz, uint32_t step_
+ 	    threshold_dbm > -30 || (filter != MC_FREQ_COPY && (!(filter & (MC_BOTH | MC_MORSE)) ||
+-	    (filter & ~(MC_BOTH | MC_MORSE | MC_SKIP_UNKNOWN)))))
++	    (filter & ~(MC_BOTH | MC_MORSE | MC_SKIP_UNKNOWN | MC_SKIP_SAVED)))))
+ 		return false;
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index cd204c8..2b9fb19 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -8560,2 +8560,5 @@ static uint32_t monitor_band_lo, monitor_band_hi;
+ static bool monitor_skip_unknown;
++// Row index for the optional "Skip saved" toggle (kept compatible with the MS_CENTER overlay).
++#define MS_SKIP_SAVED MS_CONFIG_COUNT
++static bool monitor_skip_saved;
+ static int16_t monitor_threshold = -75;
+@@ -8700,3 +8703,3 @@ static uint16_t monitor_count(void)
+ 		return MCOPY_COUNT;
+-	return monitor_active() ? (ui_view()->monitor_scan.auto_digital ? MS_ACTIVE_COUNT : MS_VOICE) : MS_CONFIG_COUNT;
++	return monitor_active() ? (ui_view()->monitor_scan.auto_digital ? MS_ACTIVE_COUNT : MS_VOICE) : MS_CONFIG_COUNT + 1;
+ }
+@@ -8709,3 +8712,3 @@ static void monitor_config_item(uint16_t i, ui_item_t *it)
+ 		TRN(MSCAN_STEP, "Frequency step"), TRN(MSCAN_THRESHOLD, "RSSI threshold"), TRN(LABEL_MODE, "Mode"),
+-		TRN(MSCAN_SKIP_UNKNOWN, "Skip unknown"),
++		TRN(MSCAN_SKIP_UNKNOWN, "Skip unknown"), TRN(MSCAN_SKIP_SAVED, "Skip saved"),
+ 	};
+@@ -8746,2 +8749,3 @@ static void monitor_config_item(uint16_t i, ui_item_t *it)
+ 	case MS_SKIP_UNKNOWN: sb_str(&b, monitor_skip_unknown ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off")); break;
++	case MS_SKIP_SAVED: sb_str(&b, monitor_skip_saved ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off")); break;
+ 	case MS_FILTER: sb_str(&b, monitor_filter_name()); break;
+@@ -9065,3 +9069,4 @@ static void monitor_select(uint16_t i, bool hold)
+ 		    !radio_req_monitor_scan_start(monitor_lo, monitor_hi, monitor_steps[monitor_step],
+-						  monitor_threshold, filters[monitor_filter] | (monitor_skip_unknown ? MC_SKIP_UNKNOWN : 0)))
++						  monitor_threshold, filters[monitor_filter] | (monitor_skip_unknown ? MC_SKIP_UNKNOWN : 0) |
++						  (monitor_skip_saved ? MC_SKIP_SAVED : 0)))
+ 			ui_toast(TR(MSCAN_START_FAILED, "Sweep couldn't start"));
+@@ -9101,2 +9106,3 @@ static void monitor_adjust(int direction)
+ 	case MS_SKIP_UNKNOWN: monitor_skip_unknown = !monitor_skip_unknown; break;
++	case MS_SKIP_SAVED: monitor_skip_saved = !monitor_skip_saved; break;
+ 	case MS_FILTER:
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 46b6272..0817da7 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -15225,2 +15225,20 @@ static void test_monitor_scan(void)
+ 	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++	// "Skip saved" passes over a saved channel's RX frequency; without it the same frequency holds.
++	chans[8].rx_hz = cfg.lo;
++	struct mc_cfg saved = cfg;
++	saved.hi = saved.lo;
++	saved.filter |= MC_SKIP_SAVED;
++	hw.st.rssi_dbm = -72;
++	hw.st.noise = 20;
++	CHECK(radio_sm_monitor_start(&sm, &saved, now));
++	run(4300);
++	CHECK(sm.view.monitor_scan.state != MC_HELD && !hw.audio);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++	struct mc_cfg known = saved;
++	known.filter &= (uint8_t)~MC_SKIP_SAVED;
++	CHECK(radio_sm_monitor_start(&sm, &known, now));
++	run(4300);
++	CHECK(sm.view.monitor_scan.state == MC_HELD && hw.rx_hz == cfg.lo && hw.audio);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++	chans[8].rx_hz = 444100000;
+ 	struct mc_cfg analog = cfg;
