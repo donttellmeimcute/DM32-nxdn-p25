@@ -773,6 +773,10 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'signal-tools-imet.patch', cwd=tree)
 		run('python3', ROOT / 'tools/integrate_signal_tools.py', tree, cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'signal-tools-tests.patch', cwd=tree)
+	# AUTO digital display overlay, after the upstream auto-receive-jobs and RDS/home overlays
+	run('git', 'apply', '--binary', '-C1', '--unidiff-zero', PATCH_DIR / 'auto-digital-display.patch', cwd=tree)
+	# Show T3 MODEL/NET/SITE from C_SYS_Parms before C_ALOHA confirmation and accept PF=1 control PDUs
+	run('git', 'apply', '--binary', PATCH_DIR / 't3-slc-parameters.patch', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	if args.tetra:
 		patches = ['tetra-rx.patch', 'tetra-es.patch', 'tetra-channels.patch', 'tetra-sim-kv.patch', 'tetra-aach-rm.patch', 'tetra-scan-raster.patch', 'tetra-reacquire.patch']
