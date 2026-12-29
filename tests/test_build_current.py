@@ -22,6 +22,7 @@ class BuildTreeGuards(unittest.TestCase):
             applied = [c.args[-1].name for c in calls if c.args[:3] == ('git', 'apply', '--binary')]
             self.assertEqual(applied.count('packet-kiss.patch'), 1)
             self.assertLess(applied.index('lossless-ui-decode.patch'), applied.index('packet-kiss.patch'))
+            self.assertLess(applied.index('frequency-copy-lang.patch'), applied.index('packet-kiss.patch'))
             overlay = next(i for i, c in enumerate(calls) if c.args[-1] == build_current.PATCH_DIR / 'packet-kiss.patch')
             build = next(i for i, c in enumerate(calls) if c.args[0] == 'make')
             self.assertLess(overlay, build)

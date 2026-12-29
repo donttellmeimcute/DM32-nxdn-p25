@@ -13,7 +13,7 @@ index 11abc8a7..2232d954 100644
  CORE_DIRS += $(BOARD_USB_DIRS)
  endif
 diff --git a/config/features.mk b/config/features.mk
-index e4d90191..b289142e 100644
+index 5ca627ab..4a018478 100644
 --- a/config/features.mk
 +++ b/config/features.mk
 @@ -316,6 +316,8 @@ CONFIG_APRS_DMR ?= $(if $(and $(filter y,$(CONFIG_APRS)),$(filter y,$(CONFIG_DMR
@@ -25,15 +25,15 @@ index e4d90191..b289142e 100644
  # APRS iGate rules, RF <-> APRS-IS through the host helper tools/aprs_gate.py (needs APRS_RX and HOSTLINK)
  CONFIG_APRS_IGATE ?= $(if $(and $(filter y,$(CONFIG_APRS_RX)),$(filter y,$(CONFIG_HOSTLINK))),y,n)
  # P25 Phase 1 conventional (core/p25, docs/spec/p25.md): the one switch for everything P25 needs. It brings the air
-@@ -393,6 +395,7 @@ FEATURES += SIG_TONES TALKAROUND
+@@ -395,6 +397,7 @@ FEATURES += SIG_TONES TALKAROUND
  # tables copied to RAM), within the arena M17 already reserves. Needs M17; on with it
  CONFIG_M17_HIFI_DEC ?= $(CONFIG_M17)
  FEATURES += M17_HIFI_DEC
 +FEATURES += PACKET_KISS
  FEATURES += DSTAR_TX_EQ DSTAR_TX_GMSK
- 
- # The 9x18 font is drawn only in the 220 px and wider display class (core/ui/ui_screens.c), so a narrower panel can't
-@@ -439,6 +442,14 @@ endif
+ # Use the stored Mic AGC setting only where a software voice encoder is built in.
+ CONFIG_VOICE_MIC_AGC ?= $(if $(and $(filter dm32,$(BOARD)),$(filter y,$(CONFIG_M17) $(CONFIG_DSTAR))),y,n)
+@@ -444,6 +447,14 @@ endif
  
  # Dependencies
  feature_on = $(filter y,$(CONFIG_$(1)))
@@ -246,10 +246,10 @@ index ac07c09d..16ef387a 100644
  // The tone buffer of an RF job, lent while no job has it (the radio is not on an APRS transmission: aprs_rf_take
  // fills it, and the job's end frees it): a few bytes of tones for another signaling burst, without their own RAM
 diff --git a/core/aprs/aprs_ax25.c b/core/aprs/aprs_ax25.c
-index 3163deae..ba65ab2a 100644
+index 75961897..099f4e55 100644
 --- a/core/aprs/aprs_ax25.c
 +++ b/core/aprs/aprs_ax25.c
-@@ -1128,6 +1128,22 @@ uint8_t *aprs_rf_scratch(void)
+@@ -1136,6 +1136,22 @@ uint8_t *aprs_rf_scratch(void)
  }
  #endif
  
@@ -272,7 +272,7 @@ index 3163deae..ba65ab2a 100644
  bool aprs_rf_take(aprs_rf_job_t *job, uint32_t now_ms)
  {
  	LOCK();
-@@ -1140,7 +1156,7 @@ bool aprs_rf_take(aprs_rf_job_t *job, uint32_t now_ms)
+@@ -1148,7 +1164,7 @@ bool aprs_rf_take(aprs_rf_job_t *job, uint32_t now_ms)
  	hdlc_enc_t e;
  	uint8_t n = 0;
  	for (;;) {
@@ -353,7 +353,7 @@ index 864700b9..69ee141a 100644
  // checks, else 0. The frame is valid until the next call
  size_t hdlc_dec_bit(hdlc_dec_t *d, bool mark);
 diff --git a/core/config.h b/core/config.h
-index 877ba230..1cba5112 100644
+index 4ea9be62..16d91cc3 100644
 --- a/core/config.h
 +++ b/core/config.h
 @@ -7,6 +7,10 @@
@@ -364,8 +364,8 @@ index 877ba230..1cba5112 100644
 +#define CONFIG_PACKET_KISS 0
 +#endif
 +
- #ifndef CONFIG_FM
- #define CONFIG_FM			1
+ #ifndef CONFIG_AIR_RX_ADAPT
+ #define CONFIG_AIR_RX_ADAPT 0
  #endif
 diff --git a/core/hostlink/hostlink.c b/core/hostlink/hostlink.c
 index a2e67950..c7caec66 100644
@@ -919,7 +919,7 @@ index 00000000..e370f896
 +bool packet_settings_set(const packet_settings_t *cfg, uint32_t now_ms);
 +#endif
 diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
-index 2526bc21..09df8850 100644
+index fd42d720..4d66c884 100644
 --- a/core/radio/radio_sm.c
 +++ b/core/radio/radio_sm.c
 @@ -39,6 +39,14 @@
@@ -937,7 +937,7 @@ index 2526bc21..09df8850 100644
  #if CONFIG_MONITOR_SCAN
  #if CONFIG_DMR
  #include "codeplug/codeplug_records.h"
-@@ -7087,6 +7095,247 @@ static void aprs_rf_service(radio_sm_t *sm, const radio_status_t *st, uint32_t n
+@@ -7187,6 +7195,247 @@ static void aprs_rf_service(radio_sm_t *sm, const radio_status_t *st, uint32_t n
  static inline void aprs_rf_abort(radio_sm_t *sm, uint32_t now_ms) { (void)sm; (void)now_ms; }
  #endif
  
@@ -1185,7 +1185,7 @@ index 2526bc21..09df8850 100644
  #if CONFIG_APRS
  // Every poll, before anything else: the engine, the "after PTT" trigger, a transmission to start
  static void aprs_poll(radio_sm_t *sm, uint32_t now_ms)
-@@ -9778,6 +10027,9 @@ static void use_settings(radio_sm_t *sm, const radio_settings_t *s, uint32_t now
+@@ -9899,6 +10148,9 @@ static void use_settings(radio_sm_t *sm, const radio_settings_t *s, uint32_t now
  // From radio_set_settings (the settings screen, the debug link): in effect at once, saved by the settings store
  void radio_sm_set_settings(radio_sm_t *sm, const radio_settings_t *s, uint32_t now_ms)
  {
@@ -1195,7 +1195,7 @@ index 2526bc21..09df8850 100644
  	use_settings(sm, s, now_ms);
  	tones_apply(&sm->set);	// a tone's key that is present holds against the change (codeplug-settings.md 5.2)
  	radio_to_settings(&sm->set, now_ms);
-@@ -11782,6 +12034,16 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -12136,6 +12388,16 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
  
  void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
  {
@@ -1209,10 +1209,10 @@ index 2526bc21..09df8850 100644
 +		}
 +	}
 +#endif
- #if CONFIG_MONITOR_SCAN
- 	if (req->type == RREQ_MONITOR_SCAN) {
- 		monitor_command(sm, req->arg, now_ms);
-@@ -13090,6 +13352,9 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ #if CONFIG_CW
+ 	// PTT cannot key or silently exit a data session. Restore the
+ 	// receiver before handing it to a scanner or changing channels.
+@@ -13508,6 +13770,9 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
  	}
  	follow_volume(sm);
  	battery_poll(sm, now_ms);
@@ -1222,7 +1222,7 @@ index 2526bc21..09df8850 100644
  #if CONFIG_BEEP
  	bool shared = voice_streaming();
  	if (sm->beep_due != BEEP_NONE && (int32_t)(now_ms - sm->beep_due_ms) >= 0) {
-@@ -13444,6 +13709,9 @@ static void sfr_rpt_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -13863,6 +14128,9 @@ static void sfr_rpt_tick(radio_sm_t *sm, uint32_t now_ms)
  
  void radio_sm_tick(radio_sm_t *sm, uint32_t now_ms)
  {
@@ -1233,10 +1233,10 @@ index 2526bc21..09df8850 100644
  	if (sm->monitor_session.owns_rx) {
  		monitor_tick(sm, now_ms);
 diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
-index 7f1c0060..4bb4da0e 100644
+index a7efff4e..45cea554 100644
 --- a/core/radio/radio_sm.h
 +++ b/core/radio/radio_sm.h
-@@ -38,6 +38,9 @@
+@@ -40,6 +40,9 @@
  #endif
  
  #define RADIO_SM_CW		(CONFIG_HOTSPOT || CONFIG_SFR_CWID)	// the CW keyer (radio_sm.c)
@@ -1246,7 +1246,7 @@ index 7f1c0060..4bb4da0e 100644
  // MDC-1200 IDs decoded from an FM channel's receive audio (radio-features.md 3.8): the board's AFSK receive path
  #define RADIO_MDC_RX		(CONFIG_MDC1200 && CONFIG_APRS_RX)
  #define RADIO_MDC_RX_LEAD_MS	1000u	// an ID heard this long before the squelch opened belongs to that reception
-@@ -731,6 +734,16 @@ typedef struct {
+@@ -746,6 +749,16 @@ typedef struct {
  	uint32_t aprs_listen_ms;	// start of the wait for a clear channel
  	uint32_t aprs_rand;		// p-persistence
  	aprs_rf_job_t aprs_job;
@@ -1264,7 +1264,7 @@ index 7f1c0060..4bb4da0e 100644
  	bool tx_no_ptt;		// on the air without PTT (a DMR data burst list): not the user's transmission, no "after PTT"
  #if CONFIG_SATELLITE_TLE
 diff --git a/core/settings/settings.c b/core/settings/settings.c
-index 1dde9d35..c157f341 100644
+index a60d0a4a..6d14a806 100644
 --- a/core/settings/settings.c
 +++ b/core/settings/settings.c
 @@ -29,7 +29,7 @@ _Static_assert(SETTINGS_PAGES <= SETTINGS_PAGES_MAX, "settings_t outgrew its pag
@@ -1277,7 +1277,7 @@ index 1dde9d35..c157f341 100644
  static settings_t live;			// under the quick lock
  static settings_t saved;		// what the newest record holds (or the defaults)
 diff --git a/core/settings/settings.h b/core/settings/settings.h
-index d74a2aa7..b9b437d6 100644
+index 6f9c2d5b..66cd6f0d 100644
 --- a/core/settings/settings.h
 +++ b/core/settings/settings.h
 @@ -15,6 +15,10 @@
@@ -1291,10 +1291,10 @@ index d74a2aa7..b9b437d6 100644
  
  #define SETTINGS_LAYOUT		1	// bumped only when a field changes meaning or moves (old records then reset)
  #define SETTINGS_SAVE_DELAY_MS	2000
-@@ -280,6 +284,11 @@ typedef struct {
- 	uint8_t rs_airband_step;	// radio_settings_t.airband_step + 1, 0 = the default (25 kHz); appended
+@@ -281,6 +285,11 @@ typedef struct {
  	uint8_t rs_scan_start;	// 0 low, 1 current, 2 last, formerly zero padding
- 	uint8_t reserved_airband[2];	// keeps the record free of padding (settings-store.md 3)
+ 	int8_t utc_quarters;	// local offset east of UTC in quarter hours
+ 	uint8_t reserved_airband;	// keeps the record free of padding (settings-store.md 3)
 +#if CONFIG_PACKET_KISS
 +	// Optional page 2. Missing/older records use Packet-only defaults; never an auto-start flag.
 +	uint8_t packet_stored, packet_txdelay, packet_persist, packet_slottime;
@@ -1304,10 +1304,10 @@ index d74a2aa7..b9b437d6 100644
  
  // Pages: settings_t is stored as records of SETTINGS_PAGE_BYTES each (settings-store.md 2.1). Only the pages its size
 diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
-index da7f0f2c..e5825a10 100644
+index 1906f3dd..da734d29 100644
 --- a/core/ui/ui_app.c
 +++ b/core/ui/ui_app.c
-@@ -164,7 +164,7 @@ static void update_focus_target(void)
+@@ -168,7 +168,7 @@ static void update_focus_target(void)
  		ui_svc_focus_target(0, false);
  }
  
@@ -1317,11 +1317,11 @@ index da7f0f2c..e5825a10 100644
  static void left(uint8_t from)
  {
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index 75e51a6e..01ed33e8 100644
+index 24ca489e..7b82c108 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
-@@ -45,6 +45,9 @@
- #include "dstar/dstar_codeplug.h"
+@@ -48,6 +48,9 @@
+ #include "dstar/radio_dstar.h"
  #endif
  #include "hal_time.h"
 +#if CONFIG_PACKET_KISS
@@ -1330,7 +1330,7 @@ index 75e51a6e..01ed33e8 100644
  #include "radio/tones.h"
  #include "radio/mic_gain.h"
  #include "radio/digital_rx_trim.h"
-@@ -58,7 +61,7 @@
+@@ -61,7 +64,7 @@
  #include "radio/monitor_cw.h"
  #endif
  #include "input/keyassign.h"
@@ -1339,16 +1339,16 @@ index 75e51a6e..01ed33e8 100644
  #include "hostlink/hostlink.h"
  #endif
  #include "rfoundry_about.h"
-@@ -8102,7 +8105,7 @@ static bool mixed_rx_start(void)
+@@ -8226,7 +8229,7 @@ static bool mixed_rx_start(void)
  // Internal tool IDs stay independent of the shortcuts assigned to visible rows.
  enum { T_SCAN, T_POSITION, T_HOTSPOT, T_USB_NET, T_SFR, T_ROAM, T_DIAG, T_APRS, T_BATTERY, T_ZONE_OFFER,
         T_ZONE_SCAN, T_RX_EXT, T_VFO_SCAN_LOW, T_VFO_SCAN_HIGH, T_TONE_SCAN, T_RSSI_GRAPH, T_MONITOR_SCAN, T_CW,
--       T_SATELLITE, T_NXDN_CHMAP, T_FREQ_COPY, T_DTMF, T_COUNT };
-+       T_SATELLITE, T_NXDN_CHMAP, T_FREQ_COPY, T_DTMF, T_PACKET_KISS, T_COUNT };
+-       T_SATELLITE, T_NXDN_CHMAP, T_FREQ_COPY, T_AIS, T_DTMF, T_COUNT };
++       T_SATELLITE, T_NXDN_CHMAP, T_FREQ_COPY, T_AIS, T_DTMF, T_PACKET_KISS, T_COUNT };
  
  // Defined with the generic settings groups below; appended to Tools so every existing tool keeps its number
  #if CONFIG_SCAN && CONFIG_UI_SETTINGS
-@@ -8113,6 +8116,7 @@ static void zone_scan_open(void);
+@@ -8237,6 +8240,7 @@ static void zone_scan_open(void);
  // input instead, is left out where the radio measures neither)
  static bool tool_shown(uint16_t i)
  {
@@ -1356,7 +1356,7 @@ index 75e51a6e..01ed33e8 100644
  	if (i == T_DTMF)
  		return CONFIG_DTMF_MEMORY && CONFIG_DTMF && ui_view()->ch.mode == RADIO_MODE_FM;
  	if (i == T_NXDN_CHMAP) {
-@@ -8219,6 +8223,11 @@ static void tools_item(uint16_t row, ui_item_t *it)
+@@ -8344,6 +8348,11 @@ static void tools_item(uint16_t row, ui_item_t *it)
  #endif
  	};
  	uint16_t i = tools_row(row);
@@ -1368,7 +1368,7 @@ index 75e51a6e..01ed33e8 100644
  	if (i >= T_COUNT)
  		return;
  	str_copy(it->label, sizeof it->label, i == T_BATTERY && board_volts() == BOARD_VOLTS_SUPPLY ?
-@@ -8306,6 +8315,9 @@ static void tools_select(uint16_t row, bool hold)
+@@ -8431,6 +8440,9 @@ static void tools_select(uint16_t row, bool hold)
  {
  	uint16_t tool = tools_row(row);
  	switch (tool) {
@@ -1378,7 +1378,7 @@ index 75e51a6e..01ed33e8 100644
  #if CONFIG_DTMF_MEMORY && CONFIG_DTMF
  	case T_DTMF:
  		ui_push(SCR_DTMF_MEMORY, 0);
-@@ -8413,6 +8425,63 @@ static const ui_scr_def_t dtmf_screen = {
+@@ -8539,6 +8551,63 @@ static const ui_scr_def_t dtmf_screen = {
  };
  #endif
  
@@ -1442,7 +1442,7 @@ index 75e51a6e..01ed33e8 100644
  static const ui_scr_def_t tools_screen = {
  	.name = "tools", .flags = SF_LIST | SF_NUMBERED | SF_FIELD | SF_HINT_FN, .prefix = TRN(TITLE_TOOLS, "Tools"),
  	.hint_fn = tools_hint,
-@@ -11687,6 +11756,9 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+@@ -12353,6 +12422,9 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
  #endif
  	[SCR_EMERGENCY] = &emergency_screen, [SCR_SCAN] = &scan_screen,
  	[SCR_ROAM] = &roam_screen, [SCR_APRS] = &ui_aprs_screen, [SCR_APRS_HEARD] = &ui_aprs_heard_screen,
@@ -1453,10 +1453,10 @@ index 75e51a6e..01ed33e8 100644
  #if CONFIG_APRS_RX
  	[SCR_APRS_FRAME] = &ui_aprs_frame_screen,
 diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
-index 21aec4db..a7332907 100644
+index 80784328..7f52a0d1 100644
 --- a/core/ui/ui_nav.h
 +++ b/core/ui/ui_nav.h
-@@ -90,6 +90,9 @@ typedef enum {
+@@ -94,6 +94,9 @@ typedef enum {
  #endif
  #if CONFIG_DTMF_MEMORY && CONFIG_DTMF
  	SCR_DTMF_MEMORY,
@@ -1466,7 +1466,7 @@ index 21aec4db..a7332907 100644
  #endif
  	SCR_COUNT
  } ui_scr_t;
-@@ -159,7 +162,7 @@ typedef struct {
+@@ -163,7 +166,7 @@ typedef struct {
  	bool (*key)(const input_event_t *ev);		// screen keys before the list's own (true: used)
  	void (*draw)(void);				// own drawing instead of the list
  	void (*enter)(void);				// on push
@@ -1557,13 +1557,13 @@ index e0b13529..25186359 100644
  // Radio task: start or stop the board's stream as the host side needs (every poll)
  void audio_mux_service(uint32_t now_ms);
 diff --git a/tests/host/Makefile b/tests/host/Makefile
-index 31ed66d0..841f48a1 100644
+index 8054ece8..018b5477 100644
 --- a/tests/host/Makefile
 +++ b/tests/host/Makefile
-@@ -280,7 +280,11 @@ sfrTest: $(SFRSRC) $(CORE)/dmr/sfr.h
- 	$(CC) $(CFLAGS) -DHAS_SFR -o $@ $(SFRSRC)
+@@ -284,7 +284,11 @@ TESTS   += rtcCalendarTest
+ rtcCalendarTest: rtcCalendarTest.c $(CORE)/rtc_calendar.h $(CORE)/position/position.c $(CORE)/position/nmea.c
+ 	$(CC) $(CFLAGS) -I$(ROOT)/hal -DCONFIG_RTC=1 -DCONFIG_GPS=1 -DCONFIG_GPS_SKY=0 -ffunction-sections -fdata-sections -Wl,--gc-sections -o $@ $(filter %.c,$^)
  
- # APRS protocol layers (AX.25, HDLC, AFSK, KISS, formats, NMEA and its satellites, beacon triggers, iGate rules)
 -TESTS   += aprsTest
 +TESTS   += aprsTest packetKissTest afskPacketTest
 +
@@ -1573,7 +1573,7 @@ index 31ed66d0..841f48a1 100644
  NMEALIB := $(CORE)/position/nmea.c $(CORE)/position/nmea_sky.c
  POSLIB  := $(CORE)/position/position.c $(NMEALIB)
  APRSLIB := $(CORE)/aprs/ax25.c $(CORE)/aprs/hdlc.c $(CORE)/aprs/afsk.c $(CORE)/aprs/kiss.c $(CORE)/aprs/aprs_fmt.c \
-@@ -289,6 +293,20 @@ APRSLIB := $(CORE)/aprs/ax25.c $(CORE)/aprs/hdlc.c $(CORE)/aprs/afsk.c $(CORE)/a
+@@ -293,6 +297,20 @@ APRSLIB := $(CORE)/aprs/ax25.c $(CORE)/aprs/hdlc.c $(CORE)/aprs/afsk.c $(CORE)/a
  aprsTest: aprsTest.c $(APRSLIB) $(NMEALIB) $(wildcard $(CORE)/aprs/*.h)
  	$(CC) $(CFLAGS) -o $@ aprsTest.c $(APRSLIB) $(NMEALIB) -lm
  
@@ -1594,7 +1594,7 @@ index 31ed66d0..841f48a1 100644
  # The MDC-1200 burst encoder (multi-mode derivative, core/mdc) and its tones through the 1200 baud modulator
  TESTS   += mdc1200Test
  mdc1200Test: mdc1200Test.c $(CORE)/mdc/mdc1200.c $(CORE)/mdc/mdc1200.h $(APRSLIB) $(CORE)/aprs/afsk.h
-@@ -596,6 +614,15 @@ APRSRT  := aprsRadioTest.c $(CORE)/radio/radio_sm.c $(CORE)/codeplug/codeplug_ke
+@@ -601,6 +619,15 @@ APRSRT  := aprsRadioTest.c $(CORE)/radio/radio_sm.c $(CORE)/radio/freq_copy.c $(
             $(CORE)/usbaudio/audio_mux.c $(CORE)/usbaudio/pcm_slip.c $(CORE)/ui/ui_svc_aprs.c \
             $(POSLIB) $(CORE)/ui/ui_svc_position.c
  
@@ -1610,7 +1610,7 @@ index 31ed66d0..841f48a1 100644
  aprsRadioTest: $(APRSRT) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/aprs/*.h)
  	$(CC) $(CFLAGS) $(CORE_HAL) -I. $(FMONLY) -o $@ $(APRSRT) -lm
  
-@@ -892,6 +919,12 @@ $(shell python3 $(ROOT)/tools/gen_about.py $(ROOT)/AUTHORS $(ROOT)/platform/stm3
+@@ -898,6 +925,12 @@ $(shell python3 $(ROOT)/tools/gen_about.py $(ROOT)/AUTHORS $(ROOT)/platform/stm3
  UIFLAGS := -std=gnu99 -Wall -Wextra -Wno-unused-parameter -Wshadow -g $(COVFLAGS) $(SANFLAGS) -I$(CORE) -I$(ROOT)/hal -I. -Iout/gen \
             '-DGFX_FB_BYTES=(320u*320u*2u)' -DGFX_MAX_ROWS=320 -DCONFIG_FONT_XL=1 -DFONT_BOTH -DGFX_INDEXED=1 -DGFX_FIT_TRACE
  UIDEPS  := $(UIAPP) $(ABOUT_H) $(LANG_H) $(wildcard $(CORE)/ui/*.h $(CORE)/ui/fonts/*.inc sim/ui_sim.h)
@@ -1623,7 +1623,7 @@ index 31ed66d0..841f48a1 100644
  uiFlowTest: UIFLAGS += -DCONFIG_M17=1
  TESTS   += uiFlowTest uiFlowTestNoColor uiFlowTestNxdnScrambler uiSim
  
-@@ -1673,6 +1706,11 @@ STORE   := $(CORE)/storage/storage.c $(CORE)/settings/settings.c sim/sim_flash.c
+@@ -1697,6 +1730,11 @@ STORE   := $(CORE)/storage/storage.c $(CORE)/settings/settings.c sim/sim_flash.c
  TESTS   += settingsTest
  
  PINTEST := $(CORE)/settings/settings_pin.c $(CORE)/crypto/aes256.c
@@ -1635,7 +1635,7 @@ index 31ed66d0..841f48a1 100644
  settingsTest: settingsTest.c $(STORE) $(PINTEST) $(wildcard $(CORE)/storage/*.h $(CORE)/settings/*.h sim/sim_flash.h)
  	$(CC) $(CFLAGS) -I$(ROOT)/hal -I. -DCONFIG_STARTUP_PIN=1 -Wshadow -o $@ settingsTest.c $(STORE) $(PINTEST)
  
-@@ -2192,3 +2230,29 @@ run: run-hrc-fm-rx
+@@ -2216,3 +2254,29 @@ run: run-hrc-fm-rx
  run-hrc-fm-rx: hrc7000FmRxTest
  	./hrc7000FmRxTest
  .PHONY: run-hrc-fm-rx
