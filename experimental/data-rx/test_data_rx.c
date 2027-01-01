@@ -71,6 +71,30 @@ static void page(unsigned rate, int sign, unsigned offset, bool numeric, unsigne
 	assert(!strcmp(rx.last.s, expected));
 }
 
+// A message that fills its batch to the last codeword, and the carrier gone after it: no address or idle word follows,
+// only the missing sync says that it is over. A word past repair in it still drops it
+static void page_to_batch_end(unsigned rate, int sign, unsigned flip)
+{
+	start(DATA_POCSAG);
+	for (unsigned i = 0; i < 576; ++i) bit(i);
+	msb(0x7cd215d8);
+	for (unsigned i = 0; i < 4; ++i) msb(0x7a89c197);
+	msb(codeword(12345 << 2));
+	for (unsigned i = 0; i < 11; ++i) msb(codeword(0x100000 | 0x84c2a) ^ (i == 10 ? flip : 0));	// "12345"
+	for (unsigned i = 0; i < 64; ++i) bit(i / 3);
+	for (unsigned k = 0; k / 8000 < size; k += rate)
+		sample(sign * (stream[k / 8000] ? 8000 : -8000) + 920);
+	if (flip) {
+		assert(!rx.last.sequence);
+		return;
+	}
+	char expected[96];
+	int n = snprintf(expected, sizeof expected, "98762/A %u ", rate);
+	for (unsigned i = 0; i < 11; ++i)
+		n += snprintf(expected + n, sizeof expected - n, "12345");
+	assert(rx.last.sequence == 1 && !strcmp(rx.last.s, expected));
+}
+
 static uint16_t check(uint16_t crc, unsigned c)
 {
 	for (int i = 0; i < 8; i++, c >>= 1)
@@ -245,6 +269,12 @@ int main(void)
 		filter = 1;
 		page(rates[j], 1, 0, false, 0);
 	}
+	filter = 0;
+	for (int j = 0; j < 3; ++j)
+		for (int sign = -1; sign <= 1; sign += 2) {
+			page_to_batch_end(rates[j], sign, 0);
+			page_to_batch_end(rates[j], sign, 7);
+		}
 	puts("POCSAG OK");
 	int hits = 0;
 	for (int i = 0; i < 6; ++i)

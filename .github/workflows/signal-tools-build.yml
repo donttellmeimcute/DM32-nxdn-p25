@@ -4,16 +4,42 @@ name: DM32 Signal Tools and TETRA
 on:
   push:
     branches: [main]
+    # Both profiles are built from the whole patch series, not only from the patches named after them.
     paths:
       - '.github/workflows/signal-tools-build.yml'
       - 'experiments/signal-tools/**'
-      - 'integration/current/signal-tools-*.patch'
-      - 'integration/current/dtmf-dcs-ctcss-only.patch'
-      - 'integration/current/radio-channel-delete.patch'
-      - 'integration/current/aprs-beacon-formats.patch'
-      - 'integration/current/aprs-rx-auto-tune.patch'
-      - 'integration/current/tetra-lora-aprs.patch'
+      - 'experimental/**'
+      - 'integration/current/**'
+      - 'integration/cps/**'
+      - 'integration/variants/**'
+      - 'src/dstar/**'
+      - 'src/voice_mic/**'
       - 'tools/build_current.py'
+      - 'tools/adapt_portrait_ui.py'
+      - 'tools/pack_ui_assets.py'
+      - 'tools/bootstrap_*.sh'
+      - 'tools/sources.py'
+      - 'sources.lock.json'
+      - 'tools/*signal*.py'
+      - 'tools/integrate_*.py'
+      - 'tools/check_signal_tools.sh'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/signal-tools-build.yml'
+      - 'experiments/signal-tools/**'
+      - 'experimental/**'
+      - 'integration/current/**'
+      - 'integration/cps/**'
+      - 'integration/variants/**'
+      - 'src/dstar/**'
+      - 'src/voice_mic/**'
+      - 'tools/build_current.py'
+      - 'tools/adapt_portrait_ui.py'
+      - 'tools/pack_ui_assets.py'
+      - 'tools/bootstrap_*.sh'
+      - 'tools/sources.py'
+      - 'sources.lock.json'
       - 'tools/*signal*.py'
       - 'tools/integrate_*.py'
       - 'tools/check_signal_tools.sh'

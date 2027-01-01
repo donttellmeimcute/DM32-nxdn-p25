@@ -66,7 +66,12 @@ class BackupGuardTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.guard.write(damaged)
     def test_real_upstream_dump_on_guarded_fake_radio(self):
         program=bytes(range(256))*32;data=b'\xff'*4096+bytes(range(255,-1,-1))*16
-        fake=self.m.FakeRadio({'progmem':program,'q128':data},stub_len=8192)
+        class Fake(self.m.FakeRadio):
+            # As pyserial's: the count. The guarded port refuses a short write
+            def write(self,frame):
+                super().write(frame)
+                return len(frame)
+        fake=Fake({'progmem':program,'q128':data},stub_len=8192)
         fake.running=True;fake.write_op=True
         guard=b.ReadOnlyPort(fake,self.m);guard.monitor=True
         guard.limits={'progmem':len(program),'q128':len(data)}

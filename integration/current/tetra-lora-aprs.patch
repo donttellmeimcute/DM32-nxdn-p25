@@ -1140,7 +1140,7 @@ diff --git a/core/lora/lora_tool.c b/core/lora/lora_tool.c
 new file mode 100644
 --- /dev/null
 +++ b/core/lora/lora_tool.c
-@@ -0,0 +1,935 @@
+@@ -0,0 +1,974 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Copyright (c) 2026 M17Forge contributors
 +// Copyright (c) 2026 lyra XE1POC (changes)
@@ -1149,6 +1149,7 @@ new file mode 100644
 +#pragma GCC optimize("Os")	// the receiver is core/lora
 +#include <string.h>
 +#include "FreeRTOS.h"
++#include "semphr.h"
 +#include "task.h"
 +#include "config.h"
 +#if CONFIG_LORA_TX
@@ -1204,6 +1205,7 @@ new file mode 100644
 +} lora_work_t;
 +
 +static lora_work_t *work;
++static SemaphoreHandle_t lock;		// work, between the UI's reads and the radio task taking it back
 +static volatile bool wanted;
 +static heard_t one;			// the UI's copy
 +static volatile uint32_t seq, total;
@@ -1275,6 +1277,21 @@ new file mode 100644
 +}
 +
 +static void barrier(void) { __sync_synchronize(); }
++
++// The UI's hold on work: power off and standby close the tool from the radio task, over a screen being drawn. Never kept
++// while waiting for another task (the storage job)
++static bool take(void)
++{
++	if (lock == NULL)
++		return false;
++	xSemaphoreTake(lock, portMAX_DELAY);
++	if (ready)
++		return true;
++	xSemaphoreGive(lock);
++	return false;
++}
++
++static void give(void) { xSemaphoreGive(lock); }
 +
 +// --- The provider's task ---
 +
@@ -1909,7 +1926,7 @@ new file mode 100644
 +	}
 +}
 +
-+static void draw(void)
++static void draw_tool(bool held)
 +{
 +	const font_t *f = ui_layout.small;
 +	int end = ui_layout.hint_y, y;
@@ -1919,7 +1936,7 @@ new file mode 100644
 +
 +	gfx_clear(ui_col.bg);
 +	y = ui_draw_top(ui_view(), &ui_st, "LoRa APRS", "") + 1;
-+	if (!ready) {
++	if (!held) {
 +		gfx_text(f, 0, y, TR(LORA_BUSY, "Receiver busy"), ui_col.dim);
 +		ui_draw_bottom(&ui_st, TR_NONE);
 +		return;
@@ -1995,6 +2012,25 @@ new file mode 100644
 +	ui_draw_banner(&ui_st);
 +}
 +
++static void draw(void)
++{
++	bool held = take();
++
++	draw_tool(held);
++	if (held)
++		give();
++}
++
++// The station shown, into one
++static bool pick_shown(void)
++{
++	if (!take())
++		return false;
++	bool got = pick(at);
++	give();
++	return got;
++}
++
 +static bool key(const input_event_t *ev)
 +{
 +	if (!ready)
@@ -2006,7 +2042,7 @@ new file mode 100644
 +	if (page)
 +		return key_page(ev, dir);
 +	if (ev->gesture == GESTURE_PRESS && ev->action == ACT_CONTEXT) {
-+		if (detail && pick(at)) {
++		if (detail && pick_shown()) {
 +			char call[10];
 +
 +			memcpy(call, one.text, one.call);
@@ -2038,6 +2074,8 @@ new file mode 100644
 +	if (work || !board.vocoder || !board.vocoder->lend_window || !board.vocoder->reclaim_window ||
 +	    !board.vocoder->call_on_stack)
 +		return false;
++	if (lock == NULL && (lock = xSemaphoreCreateMutex()) == NULL)
++		return false;
 +	lora_work_t *w = board.vocoder->lend_window(&size);
 +	if (!w || size < sizeof *w) {
 +		if (w)
@@ -2061,12 +2099,13 @@ new file mode 100644
 +{
 +	if (!work)
 +		return;
-+	ready = false;
-+	barrier();
 +	lora_release();
 +	aprs_lora_link(false);
++	xSemaphoreTake(lock, portMAX_DELAY);	// a screen being drawn is finished first
++	ready = false;
 +	work = NULL;
 +	board.vocoder->reclaim_window();
++	xSemaphoreGive(lock);
 +}
 +
 +static void enter(void) { wanted = true; }

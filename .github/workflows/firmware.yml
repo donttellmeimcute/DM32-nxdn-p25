@@ -66,8 +66,18 @@ jobs:
       - name: Check signal tools in release profiles
         run: python3 tools/test_signal_tools_defaults.py
 
-      - name: Check Phase 2 calibration and release packaging
-        run: python3 -m unittest discover -s tests -p 'test_*p25_phase2*.py'
+      # The backup and installer tests drive RadioFoundry's own simulated radio, at the commit tools/build_radiofoundry.py
+      # pins. Public source only: the tests that need the stock image or the reference decoders skip themselves
+      - name: Check the host tools, build profiles and release packaging
+        run: |
+          set -eu
+          UPSTREAM=research/upstream/radiofoundry
+          PIN=$(sed -n 's/^PIN = "\([0-9a-f]\{40\}\)"$/\1/p' tools/build_radiofoundry.py)
+          test -n "$PIN"
+          git init -q "$UPSTREAM"
+          git -C "$UPSTREAM" fetch -q --depth=1 https://github.com/RadioFoundry/RadioFoundry.git "$PIN"
+          git -C "$UPSTREAM" checkout -q --detach "$PIN"
+          python3 -m unittest discover -s tests -p 'test_*.py'
 
       - name: Build firmware
         run: python3 tools/build_current.py --jobs 4

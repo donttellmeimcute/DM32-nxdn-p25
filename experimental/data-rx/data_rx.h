@@ -115,10 +115,15 @@ static bool dr_repair(uint32_t *word)
 static void dr_page_word(dr_pocsag_t *p, uint32_t w, unsigned rate, data_text_t *t, data_text_t *out)
 {
 	if (p->slot == 16) {
-		if (dr_repair(&w) && w == 0x7cd215d8u)
+		if (dr_repair(&w) && w == 0x7cd215d8u) {
 			p->slot = 0;
-		else
-			p->lock = 0;
+			return;
+		}
+		// The transmission is over. Its last message can fill the batch, with no address or idle word after it.
+		if (p->addressed)
+			dr_publish(out, t);
+		p->addressed = false;
+		p->lock = 0;
 		return;
 	}
 	unsigned slot = p->slot++;

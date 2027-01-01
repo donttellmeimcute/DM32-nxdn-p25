@@ -16,13 +16,19 @@ class InstallerTests(unittest.TestCase):
         new=bytearray(old);new[f.START:f.START+4096]=b'\xa5'*4096
         new[f.START+4096:f.START+8192]=b'\xff'*4096
         data=b'private-data'*1024;data=data[:8192]
-        class Corrupt(self.m.FakeRadio):
+        class Fake(self.m.FakeRadio):
+            # As pyserial's: the count. The guarded port refuses a short write
             def write(self,frame):
                 super().write(frame)
+                return len(frame)
+        class Corrupt(Fake):
+            def write(self,frame):
+                count=super().write(frame)
                 if self.running and len(frame)>16 and frame[:2]==b'\x02\x05' and frame[16]==2:
                     image=bytearray(self.images['progmem']);image[f.START]&=0xfe
                     self.images['progmem']=bytes(image)
-        fake=(Corrupt if corrupt else self.m.FakeRadio)({'progmem':old,'q128':data})
+                return count
+        fake=(Corrupt if corrupt else Fake)({'progmem':old,'q128':data})
         fake.running=True
         fake.write_op=bulk
         guard=f.InstallPort(fake,self.m,old,bytes(new),skip_original=skip_original,bulk=bulk);guard.monitor=True
