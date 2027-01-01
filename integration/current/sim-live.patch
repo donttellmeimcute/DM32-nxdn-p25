@@ -1,0 +1,116 @@
+diff --git a/docs/spec/ui.md b/docs/spec/ui.md
+index 316ef1c..c478cb6 100644
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -662,8 +662,13 @@ make -C tests/host run-ui                                      # gfxTest, uiFlow
+ make -C tests/host ui-gallery                                  # docs/ux/screens/<class>/<screen>.png, sheets/<class>.png
+ make -C tests/host ui-sheets GEOM=128x64                       # contact sheet only, tests/host/out/sheets/
+ tests/host/uiSim --geom 160x120i5 --script "ok 4 down ok expect:zone=1" --out zone.png --scale 3
++tests/host/uiSimAll --geom 240x320i10x5 --out live.png --live                 # a script a line from stdin, live.png after each
+ ```
+ 
++`uiSim --live` (and `uiSimAll`, every mode in the Bubble UI) keeps running: it reads a line of script at a time, writes
++the screen to `--out` after each (whole: a temporary file renamed) and answers `ok` or `FAIL` and why, then `ready`;
++the line `reset` starts over from Home. A window around it shows the screen and sends keys.
++
+ The gallery draws a color page (Home with its filled status bar, the Channels list) once more in each highlight color
+ `UI_GALLERY_COLORS` names, as `<screen>__<color>.png` right after the page, on color displays only; screens that only
+ differ in color (`home_plain`) are left out at 128x64. The list is set in
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 31ed66d..a386cf8 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -939,6 +939,12 @@ uiFlowTestDstar: uiFlowTest.c $(UIDEPS) $(CORE)/dstar/dstar_codeplug.c $(CORE)/d
+ uiSimDstar: uiSim.c $(UIDEPS) $(CORE)/dstar/dstar_codeplug.c $(CORE)/aprs/aprs_fmt.c $(CJK)
+ 	$(CC) $(UIFLAGS) $(UI_LANG_FLAG) -DCONFIG_P25=1 -DCONFIG_NXDN=1 -DCONFIG_DSTAR=1 -o $@ uiSim.c $(UIAPP) $(CORE)/dstar/dstar_codeplug.c $(CORE)/aprs/aprs_fmt.c $(CJK) -lz -lm
+ 
++# uiSim with every mode's screens in the released look (the Bubble UI), to try the UI by hand: uiSimAll --live, with
++# tools/ui_live.py as its window
++uiSimAll: UIFLAGS += -DCONFIG_UI_KAWAII=1 -DCONFIG_FONT_AA=1 -DCONFIG_FONT_BIG=1 -DCONFIG_UI_BUBBLES=1 -DCONFIG_SPLASH_IMAGE=1 -DCONFIG_MDC1200=1
++uiSimAll: uiSim.c $(UIDEPS) $(CJK) $(CORE)/ui/custom_ui.inc $(CORE)/dstar/dstar_codeplug.c $(CORE)/dstar/dstar_codeplug.h $(CORE)/aprs/aprs_fmt.c
++	$(CC) $(UIFLAGS) -DCONFIG_RSSI_GRAPH=1 -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 -DCONFIG_YSF_WIRESX=1 -DCONFIG_DSTAR=1 -DCONFIG_M17=1 $(UI_LANG_FLAG) -o $@ uiSim.c $(UIAPP) $(CJK) $(CORE)/dstar/dstar_codeplug.c $(CORE)/aprs/aprs_fmt.c -lz -lm
++
+ uiFlowTestNxdnScrambler: uiFlowTest.c $(UIDEPS)
+ 	$(CC) $(UIFLAGS) -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 -DCONFIG_NXDN_SCRAMBLER=1 -o $@ uiFlowTest.c $(UIAPP) -lz -lm
+ 
+diff --git a/tests/host/uiSim.c b/tests/host/uiSim.c
+index 1794277..8144616 100644
+--- a/tests/host/uiSim.c
++++ b/tests/host/uiSim.c
+@@ -20,6 +20,11 @@
+ //                            normal and worst-case content, every display class, every theme on color ones: exit
+ //                            status 1 on any problem
+ //
++//   uiSim --live --out FILE.png [--geom G] [--scale N]
++//                            interactive: a script a line from stdin, FILE.png rewritten (whole, by a rename) after
++//                            each and a line of answer, "ok" or "FAIL" and why, then "ready"; the line "reset" starts
++//                            over from Home. tools/ui_live.py is a window for it (uiSimAll: every mode, the Bubble UI)
++//
+ // The script runs from Home after a reset (see tests/host/sim/ui_sim.c for the tokens); the screen at the end is
+ // written to --out. Exit status 1 if a key isn't on the key map or an expect: fails.
+ #include <stdio.h>
+@@ -661,12 +666,42 @@ static int run_sheets(const char *dir, const char *geom)
+ 	return fails != 0;
+ }
+ 
++// --live: a script a line from stdin, the screen saved to --out after each and a line of answer ("ok" or "FAIL" and
++// why). The line "reset" starts over. For a window that shows the picture and sends keys (tools/ui_live.py)
++static int run_live(const sim_geom_t *g, sim_map_t map, const char *out, int scale)
++{
++	char line[1024], err[256], tmp[1024];
++	if (out == NULL) {
++		fprintf(stderr, "--live needs --out\n");
++		return 2;
++	}
++	snprintf(tmp, sizeof tmp, "%s.tmp", out);
++	for (;;) {
++		bool ok = true;
++		if (!sim_save_png(tmp, scale) || rename(tmp, out) != 0) {	// whole or not there, for the reader
++			fprintf(stderr, "can't write %s\n", out);
++			return 2;
++		}
++		printf("ready\n");
++		fflush(stdout);
++		if (fgets(line, sizeof line, stdin) == NULL)
++			return 0;
++		line[strcspn(line, "\r\n")] = '\0';
++		if (strcmp(line, "reset") == 0)
++			sim_reset(g, map);
++		else
++			ok = sim_run(line, err, sizeof err);
++		printf(ok ? "ok\n" : "FAIL %s\n", err);
++	}
++}
++
+ int main(int argc, char **argv)
+ {
+ 	const sim_geom_t *g = &sim_geoms[0];
+ 	sim_map_t map = SIM_MAP_K;
+ 	const char *script = "", *out = NULL;
+ 	int scale = 2;
++	bool live = false;
+ 	for (int i = 1; i < argc; i++) {
+ 		const char *a = argv[i];
+ 		const char *v = i + 1 < argc ? argv[i + 1] : NULL;
+@@ -703,15 +738,19 @@ int main(int argc, char **argv)
+ 		} else if (strcmp(a, "--scale") == 0 && v != NULL) {
+ 			scale = atoi(v);
+ 			i++;
++		} else if (strcmp(a, "--live") == 0) {
++			live = true;
+ 		} else {
+-			fprintf(stderr, "usage: uiSim [--geom G] [--map K|M|V|F] [--script S] [--out F.png] [--scale N] | "
+-				"--gallery DIR | --sheets DIR [GEOM]\n");
++			fprintf(stderr, "usage: uiSim [--geom G] [--map K|M|V|F] [--script S] [--out F.png] [--scale N] "
++				"[--live] | --gallery DIR | --sheets DIR [GEOM]\n");
+ 			return 2;
+ 		}
+ 	}
+ 	char err[256];
+ 	sim_reset(g, map);
+ 	bool ok = sim_run(script, err, sizeof err);
++	if (live)
++		return run_live(g, map, out, scale);
+ 	if (!ok)
+ 		printf("FAIL %s\n", err);
+ 	printf("presses %d\n", sim_presses());
