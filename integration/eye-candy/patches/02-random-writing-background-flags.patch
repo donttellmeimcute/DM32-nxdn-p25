@@ -1,0 +1,1480 @@
+--- a/boards/dm32/board.c
++++ b/boards/dm32/board.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // Baofeng DM-32UV: board descriptor, IO mux and reset-time pin levels, key map
+ #include "board.h"
+ #include "config.h"
+@@ -65,10 +66,11 @@
+ 	{ KEY_RED, ACT_BACK, ACT_BACK, false, false, 'D' },
+ 	{ KEY_UP, ACT_NAV_UP, ACT_NAV_UP, false, true, 'B' },
+ 	{ KEY_DOWN, ACT_NAV_DOWN, ACT_NAV_DOWN, false, true, 'C' },
+-	{ KEY_LEFT, ACT_NAV_LEFT, ACT_USER_1, false, true, 0 },
+-#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++	#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++	{ KEY_LEFT, ACT_NAV_LEFT, ACT_HOME_RANDOM_BACKGROUND, false, true, 0 },
+ 	{ KEY_RIGHT, ACT_NAV_RIGHT, ACT_HOME_RANDOM_COLORS, false, true, 0 },
+ #else
++	{ KEY_LEFT, ACT_NAV_LEFT, ACT_USER_1, false, true, 0 },
+ 	{ KEY_RIGHT, ACT_NAV_RIGHT, ACT_USER_4, false, true, 0 },
+ #endif
+ 	{ KEY_STAR, ACT_QUICK, ACT_QUICK, false, false, '*' },
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -2,6 +2,7 @@
+ # Copyright (c) 2026 The RadioFoundry Authors
+ # Copyright (c) 2026 lyra XE1POC (changes)
+ # Copyright (c) 2026 Henri Lavikainen OH6HL (changes)
++# Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ ## Feature switches (y / n). Precedence: the make command line, then boards/<board>/config.mk, then the defaults here.
+ ##
+ ##   make BOARD=<radio> CONFIG_DMR=n         an FM-only build
+@@ -203,6 +204,7 @@
+ CONFIG_UI_RANDOM_STYLE ?= $(CONFIG_UI_BUBBLES)
+ # Five received station identities on the semantic-style voice transmit screen.
+ CONFIG_UI_TX_LAST_HEARD ?= $(CONFIG_UI_BUBBLES)
++CONFIG_UI_CALLER_FLAG ?= $(CONFIG_UI_BUBBLES)
+ # Phase 2 is composed from a separate overlay and needs the space occupied by the proportional font.
+ CONFIG_UI_BUBBLE_FONT ?= $(if $(wildcard core/radio/phase2_radio.inc),n,y)
+ # the Settings menu on the radio (off: settings keep their stored values and are set with qdmr; docs/spec/ui.md)
+@@ -419,7 +421,7 @@
+ 
+ # Tools > RSSI graph: a time history for the tuned receive frequency.
+ CONFIG_RSSI_GRAPH ?= n
+-FEATURES += RSSI_GRAPH UI_BUBBLES UI_BUBBLE_FONT UI_RANDOM_STYLE UI_TX_LAST_HEARD
++FEATURES += RSSI_GRAPH UI_BUBBLES UI_BUBBLE_FONT UI_RANDOM_STYLE UI_TX_LAST_HEARD UI_CALLER_FLAG
+ FEATURES += MONITOR_SCAN CW AUTO_DIGITAL
+ CONFIG_AUTO_DIGITAL = $(CONFIG_MONITOR_SCAN)
+ 
+--- a/core/config.h
++++ b/core/config.h
+@@ -2,6 +2,7 @@
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
+ // Copyright (c) 2026 Henri Lavikainen OH6HL (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // Feature switches (config/features.mk sets them for firmware builds; everything defaults on here, e.g. for host
+ // tests). Always defined to 0 or 1: test with #if CONFIG_X, never #ifdef. See docs/build-config.md.
+ #ifndef RFOUNDRY_CONFIG_H
+@@ -231,6 +232,9 @@
+ #endif
+ #ifndef CONFIG_UI_RANDOM_STYLE
+ #define CONFIG_UI_RANDOM_STYLE		CONFIG_UI_BUBBLES
++#endif
++#ifndef CONFIG_UI_CALLER_FLAG
++#define CONFIG_UI_CALLER_FLAG		CONFIG_UI_BUBBLES
+ #endif
+ #ifndef CONFIG_UI_TX_LAST_HEARD
+ #define CONFIG_UI_TX_LAST_HEARD		CONFIG_UI_BUBBLES
+--- a/core/input/keyassign.c
++++ b/core/input/keyassign.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // Side key assignment (keyassign.h, docs/spec/ui.md 3.1)
+ #include "config.h"
+ #if CONFIG_KEY_ASSIGN
+@@ -35,12 +36,13 @@
+ #endif
+ #if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
+ 	[KEYFN_RANDOM_COLORS] = ACT_RANDOM_COLORS,
++	[KEYFN_RANDOM_BACKGROUND] = ACT_RANDOM_BACKGROUND,
+ #endif
+ };
+ 
+ bool keyassign_allowed(uint8_t fn, bool hold)
+ {
+-	if (fn == KEYFN_RANDOM_COLORS)
++	if (fn == KEYFN_RANDOM_COLORS || fn == KEYFN_RANDOM_BACKGROUND)
+ 		return hold && CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR;
+ 	if (fn >= KEYFN_COUNT) {
+ 		return false;
+--- a/core/input/keyassign.h
++++ b/core/input/keyassign.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // Key assignment (docs/spec/ui.md 3.1): what the board's reassignable keys (board.side_keys) do on a press and on a
+ // long press, kept in the open-firmware codeplug's ten quick-key slots (open-firmware-cps.md 7.2, EEPROM 0x7524).
+ // Slot 0 holds KEYASSIGN_MARKER; without it the slots are another firmware's and the keys keep the board's key map.
+@@ -50,6 +51,7 @@
+ 	KEYFN_TALKAROUND,	// temporary direct TX on the receive frequency
+ 	KEYFN_BCAST_FM,		// temporary broadcast FM receiver
+ 	KEYFN_RANDOM_COLORS,	// regenerate the Random visual style (hold on Home)
++	KEYFN_RANDOM_BACKGROUND,	// change the paper color (hold on Home)
+ 	KEYFN_COUNT
+ } keyfn_t;
+ 
+--- a/core/settings/settings.c
++++ b/core/settings/settings.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // The settings store (settings.h, docs/spec/settings-store.md 2). The settings area is a ring of sectors, each split
+ // into SLOT_SIZE slots:
+ //   0   u32 magic "OSET"     4  u32 sequence number     8  u16 layout     10  u16 payload length n
+@@ -30,7 +31,7 @@
+ _Static_assert(offsetof(settings_t, dual_b) == SETTINGS_PAGE_BYTES, "page 1 starts at its first field");
+ _Static_assert(offsetof(settings_t, ref_trim_ppb) % 2 == 0, "ref_trim_ppb is aligned");
+ #if CONFIG_UI_RANDOM_STYLE
+-_Static_assert(sizeof(settings_t) == 532, "settings_t with visual presets changed size");
++_Static_assert(sizeof(settings_t) == 552, "settings_t with visual presets changed size");
+ #else
+ _Static_assert(sizeof(settings_t) == 472, "settings_t changed size: update docs/spec/settings-store.md 3 and this");
+ #endif
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // The radio's own settings, kept across power cycles (docs/spec/settings-store.md): where the radio was (zone,
+ // channel, VFO), the VFO's settings and the user's preferences. Stored as versioned records appended to a ring of
+ // flash sectors (board.flash->map settings area): a record is valid only once its commit word is programmed, so a
+@@ -283,6 +284,7 @@
+ #if CONFIG_UI_RANDOM_STYLE
+ 	// Six palette indices, four bits each, three bytes per slot. Zero means empty.
+ 	uint8_t visual_presets[20][3];
++	uint8_t visual_preset_high[20]; // appended: new 32-bit codes, zero for legacy palettes
+ #endif
+ } settings_t;
+ 
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -3,6 +3,7 @@
+ // Copyright (c) 2026 lyra XE1POC (changes)
+ // Copyright (c) 2026 Custom UI author (changes)
+ // Copyright (c) 2026 Custom Black/Red palette contributors (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ //
+ // Rounded bubbles on a dark background with selectable palettes. It is an optional choice under
+ // Settings > Display > Visual style, like Classic. Included at the end of ui_screens.c so it can use that file's
+@@ -162,8 +163,10 @@
+ 		cu_p.rx = STYLE_SIGNAL;
+ 		cu_p.rxink = 0;
+ 		if (random_style()) {
+-			cu_p.box = RGB565(8, 8, 8);
+-			cu_p.sel = RGB565(16, 16, 16);
++			#if CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++			cu_p.paper = cu_p.box = cu_p.sel = cu_p.tag = random_paper;
++			cu_p.warn = palette_contrast(palette_index(random_paper), 4) ? vivid[4] : STYLE_TEXT;
++#endif
+ 			cu_p.sel_line = STYLE_TEXT;
+ 			cu_p.ink = cu_p.dim = STYLE_TEXT;
+ 			cu_p.line = RGB565(160, 160, 160);
+@@ -787,6 +790,73 @@
+ 		sb_str(&b, " AGO");
+ }
+ 
++#if CONFIG_UI_CALLER_FLAG && CONFIG_DMR
++#include "caller_flags.inc"
++
++// The first three digits of a registered seven-digit amateur DMR source ID are the MCC.
++// The issuing country is not necessarily the caller's current physical location.
++static int cu_country_flag(uint32_t src)
++{
++	if (src < 1000000u || src > 9999999u) return -1;
++	uint16_t mcc = (uint16_t)(src / 10000u);
++	for (unsigned i = 0; i < sizeof call_flag_mcc / sizeof call_flag_mcc[0]; i++)
++		if (call_flag_mcc[i].mcc == mcc) return call_flag_mcc[i].flag;
++	return -1;
++}
++static void cu_flag_reserve(int flag)
++{
++	if (flag < 0) return;
++	const uint8_t *p = call_flag_runs + call_flag_offsets[flag];
++	unsigned n = 0;
++	uint16_t seen = 0;
++	while (n < CALL_FLAG_W * CALL_FLAG_H) {
++		unsigned run = *p++, ci = run & 15u;
++		n += (run >> 4) + 1u;
++		if (!(seen & (1u << ci))) {
++			seen |= 1u << ci;
++			gfx_reserve_color(call_flag_colors[ci]);
++		}
++	}
++}
++#define CU_FLAG_W 36
++static void cu_flag_draw(int x, int cy, int rowh, int flag)
++{
++	int h = rowh > 19 ? 18 : rowh - 2;
++	int y = cy - h / 2;
++	if (flag < 0) {
++		gfx_rect(x, y, CU_FLAG_W, h, CU_HEARD);
++		cu_text(ui_layout.small, x + CU_FLAG_W / 2, cy, "?", CU_HEARD, CU_CENTER, CU_FLAG_W);
++		return;
++	}
++	const uint8_t *p = call_flag_runs + call_flag_offsets[flag];
++	for (int py = 0; py < CALL_FLAG_H; py++) {
++		for (int px = 0; px < CALL_FLAG_W;) {
++			unsigned run = *p++;
++			int end = px + (run >> 4) + 1u;
++			int x0 = px * CU_FLAG_W / CALL_FLAG_W, x1 = end * CU_FLAG_W / CALL_FLAG_W;
++			int y0 = py * h / CALL_FLAG_H, y1 = (py+1) * h / CALL_FLAG_H;
++			gfx_fill(x+x0, y+y0, x1-x0, y1-y0, call_flag_colors[run & 15u]);
++			px = end;
++		}
++	}
++	gfx_rect(x-1, y-1, CU_FLAG_W+2, h+2, CU_HEARD);
++}
++static void cu_flag_reserve_latest(const radio_view_t *v, int rows)
++{
++	if (v->ch.mode != RADIO_MODE_DMR) return;
++	int n = 0;
++	for (uint8_t i = 0; i < ui_recent_count() && n < rows; i++) {
++		const ui_recent_t *r = ui_recent_get(i);
++		if (!r || r->mode != RADIO_MODE_DMR || r->channel != ui_recent_channel(v)) continue;
++		n++;
++		if (!r->out) {
++			cu_flag_reserve(cu_country_flag(r->src));
++			return;
++		}
++	}
++}
++#endif
++
+ // The rows under the main bubble: the last calls heard, newest first. Where the radio keeps no list (an air mode) the
+ // one last caller it does keep
+ static void cu_heard(const radio_view_t *v, const ui_state_t *s, int y, int rows)
+@@ -794,6 +864,9 @@
+ 	const font_t *f = ui_layout.small;
+ 	color_t hc = CU_HEARD;	// the list sits on the canvas between bubbles
+ 	int w = gfx_width(), rowh = f->h + 2, n = 0;
++#if CONFIG_UI_CALLER_FLAG && CONFIG_DMR
++	bool flagged = false;
++#endif
+ 	cu_heard_buf_t *frame = &cu_buf.page.heard;
+ 	sbuf_t b;
+ 	if (v->ch.mode == RADIO_MODE_DMR) {
+@@ -822,9 +895,18 @@
+ 			cu_age(frame->aged, sizeof frame->aged, s->now_ms - r->ms, true);
+ 			// the age gives up its "AGO" before it runs into the talkgroup
+ 			const char *shown = col2 + cu_tw(f, frame->mid) + 8 + cu_tw(f, frame->aged) <= ax ? frame->aged : frame->age;
+-			cu_text(f, ax, cy, shown, hc, CU_RIGHT, w / 3);
++#if CONFIG_UI_CALLER_FLAG && CONFIG_DMR
++			if (!r->out && !flagged) {
++				cu_flag_draw(ax - CU_FLAG_W, cy, rowh, cu_country_flag(r->src));
++				cu_text(f, col2, cy, frame->mid, semantic_style() ? STYLE_TG : hc, CU_LEFT, ax-col2-CU_FLAG_W-4);
++				flagged = true;
++			} else
++#endif
++			{
++				cu_text(f, ax, cy, shown, hc, CU_RIGHT, w / 3);
++				cu_text(f, col2, cy, frame->mid, semantic_style() ? STYLE_TG : hc, CU_LEFT, ax - col2 - cu_tw(f, shown) - 6);
++			}
+ 			cu_text(f, 6, cy, frame->up, r->out ? hc : caller_ink(hc), CU_LEFT, col2 - 10);
+-			cu_text(f, col2, cy, frame->mid, hc, CU_LEFT, ax - col2 - cu_tw(f, shown) - 6);
+ 			n++;
+ 		}
+ 		return;
+@@ -1058,6 +1140,14 @@
+ 	}
+ 
+ 	gfx_clear(CU_BG);
++#if CONFIG_UI_CALLER_FLAG && CONFIG_DMR
++	// Reserve flag colors and semantic writing before antialiasing fills the 16-color palette.
++	cu_flag_reserve_latest(v, 4);
++#endif
++#if CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++	if (random_style())
++		for (unsigned i = 0; i < ROLE_COUNT; i++) gfx_reserve_color(random_ink[i]);
++#endif
+ 	cu_strip(v, s, v->state, NULL);
+ 	int heard_rows = 4, heard_h = heard_rows * (L->small->h + 2);
+ 	int bar_y = h - CU_BAR_H - CU_STRIP_Y;
+@@ -1124,7 +1214,7 @@
+ 		}
+ 		cu_meter(cx - CU_METER_W / 2, sq_y, cu_rssi_segments(v->rssi_dbm, true), CU_RXC, CU_DIM);
+ 	} else {
+-		cu_text_px(40, cx, my + 48, frame->up, rx && !semantic_style() ? CU_RXC : CU_TAN, CU_CENTER, inner);
++		cu_text_px(40, cx, my + 48, frame->up, random_style() ? STYLE_NAME : rx && !semantic_style() ? CU_RXC : CU_TAN, CU_CENTER, inner);
+ 		cu_text(L->small, cx, my + 88, frame->l1, CU_TAN, CU_CENTER, inner);
+ 		cu_text(L->small, cx, my + 118, frame->buf, CU_TAN, CU_CENTER, inner);
+ 		cu_meter(cx - CU_METER_W / 2, sq_y,
+@@ -1144,7 +1234,7 @@
+ 	cu_strip(v, s, v->state, NULL);
+ 	cu_bubble(left, CU_BODY_Y, width, 160, 10, CU_BOX);
+ 	cu_channel_header(v, s, CU_BODY_Y + 16, width - 20);
+-	cu_text_px(40, center, CU_BODY_Y + 55, v->vfo ? frame->buf : v->ch.name, CU_TAN, CU_CENTER, width - 20);
++	cu_text_px(40, center, CU_BODY_Y + 55, v->vfo ? frame->buf : v->ch.name, random_style() ? STYLE_NAME : CU_TAN, CU_CENTER, width - 20);
+ 	if (!v->vfo)
+ 		cu_text(ui_layout.small, center, CU_BODY_Y + 92, frame->buf, CU_TAN, CU_CENTER, width - 20);
+ #if CONFIG_DMR
+--- a/core/ui/gfx.c
++++ b/core/ui/gfx.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // Frame buffer drawing: primitives, text, icons, and a flush that sends only the rows whose content changed
+ #include <string.h>
+ #include "gfx.h"
+@@ -317,6 +318,15 @@
+ 	return 0;
+ }
+ 
++void gfx_reserve_color(color_t c)
++{
++#if GFX_INDEXED
++	if (bpp == 4) (void)pal_index(c);
++#else
++	(void)c;
++#endif
++}
++
+ void gfx_hline(int x, int y, int w, color_t c) { gfx_fill(x, y, w, 1, c); }
+ void gfx_vline(int x, int y, int h, color_t c) { gfx_fill(x, y, 1, h, c); }
+ 
+--- a/core/ui/gfx.h
++++ b/core/ui/gfx.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // Drawing into the UI's frame buffer and sending changed rows to the display (hal_display_t).
+ // Works on any panel whose frame buffer fits GFX_FB_BYTES: RGB565 (bpp 16), 16 colors (bpp 4) or 1 bit per pixel (bpp 1,
+ // MSB left). At bpp 4 the drawing calls still take RGB565: gfx keeps a 16-entry palette of the colors in use (a screen
+@@ -52,6 +53,8 @@
+ // bpp 4 the palette (0 for an entry not set), bpp 1 the paper (0) and ink (1) of the UI gallery's screenshots, bpp 16
+ // 0
+ color_t gfx_palette(uint8_t i);
++// Reserve exact solid colors before anti-aliased edges on indexed screens.
++void gfx_reserve_color(color_t c);
+ #define GFX_PAPER	RGB565(0xC8, 0xD0, 0xB8)
+ #define GFX_INK		RGB565(0x14, 0x18, 0x10)
+ 
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // The UI's behavior (docs/ux/information-architecture.md, docs/spec/ui.md): the navigation stack, the keys with
+ // one meaning everywhere (P3), Home, quick settings, banners and interruptions, key lock, Recent. No RTOS: ui.c
+ // runs it in the UI task and the host simulator runs it on a PC.
+@@ -1287,7 +1288,8 @@
+ 	for (uint8_t i = 0; i < board.keymap_len; i++) {
+ 		const keymap_entry_t *k = &board.keymap[i];
+ 		if ((k->long_action == ev->action ||
+-		     (k->long_action == ACT_HOME_RANDOM_COLORS && ev->action == ACT_USER_4)) &&
++		     (k->long_action == ACT_HOME_RANDOM_COLORS && ev->action == ACT_USER_4) ||
++		     (k->long_action == ACT_HOME_RANDOM_BACKGROUND && ev->action == ACT_USER_1)) &&
+ 		    (k->short_action == ACT_NAV_LEFT || k->short_action == ACT_NAV_RIGHT))
+ 			return true;
+ 	}
+@@ -3248,12 +3250,22 @@
+ 		ev = &home_ev;
+ 	}
+ #if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
+-	if (ev->action == ACT_HOME_RANDOM_COLORS) {
++	if (ev->action == ACT_HOME_RANDOM_COLORS || ev->action == ACT_HOME_RANDOM_BACKGROUND) {
++		bool background = ev->action == ACT_HOME_RANDOM_BACKGROUND;
+ 		home_ev = *ev;
+-		home_ev.action = sp == 0 && !ui_st.entry ? ACT_RANDOM_COLORS : ACT_USER_4;
++		home_ev.action = sp == 0 && !ui_st.entry ?
++			(background ? ACT_RANDOM_BACKGROUND : ACT_RANDOM_COLORS) : (background ? ACT_USER_1 : ACT_USER_4);
+ 		ev = &home_ev;
+ 	}
+-	if (ev->action == ACT_RANDOM_COLORS && (ev->gesture != GESTURE_LONG ||
++	// Permanent number holds on the idle channel screen; keep VFO entry, menus and DTMF unchanged.
++	if (sp == 0 && !ui_st.entry && !view->vfo && !ui_st.locked && !ptt_held && view->state != RS_TX &&
++	    ev->gesture == GESTURE_LONG && ui_style_available() &&
++	    (ev->action == ACT_DIGIT_4 || ev->action == ACT_DIGIT_5)) {
++		home_ev = *ev;
++		home_ev.action = ev->action == ACT_DIGIT_4 ? ACT_RANDOM_BACKGROUND : ACT_RANDOM_COLORS;
++		ev = &home_ev;
++	}
++	if ((ev->action == ACT_RANDOM_COLORS || ev->action == ACT_RANDOM_BACKGROUND) && (ev->gesture != GESTURE_LONG ||
+ 	    sp != 0 || ui_st.entry || ptt_held || view->state == RS_TX))
+ 		return;	// one shuffle per hold, on Home only, never during transmit
+ #endif
+@@ -3364,16 +3376,18 @@
+ 		switch (ev->action) {
+ #if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
+ 		case ACT_RANDOM_COLORS:
++		case ACT_RANDOM_BACKGROUND: {
++			bool background = ev->action == ACT_RANDOM_BACKGROUND;
+ 			if (!ui_style_available() || (ui_theme_get() != UI_THEME_DARK && ui_theme_get() != UI_THEME_LIGHT)) {
+-				ui_toast(TR(KEYFN_TOAST_RANDOM_THEME, "Random colors: use Dark or Light"));
++				ui_toast(TR(KEYFN_TOAST_RANDOM_THEME, "Random style: use Dark or Light"));
+ 				return;
+ 			}
+ 			if (ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != UI_STYLE_BUBBLE_RANDOM) {
+-				if (ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_RANDOM))
+-					ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_RANDOM);
+-			} else {
+-				ui_random_style_shuffle();	// no repeated writes of the same style to flash
++				if (!ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_RANDOM))
++					return;
++				ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_RANDOM);
+ 			}
++			ui_random_style_shuffle(background); // no repeated writes of the same style to flash
+ #if CONFIG_UI_SETTINGS
+ 			if (ui_random_style_preview()) {
+ 				ui_st.toast = NULL;
+@@ -3381,6 +3395,7 @@
+ 			}
+ #endif
+ 			return;
++		}
+ #endif
+ 		case ACT_POWER:
+ 			radio_req_power(1);
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -2,6 +2,7 @@
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
+ // Copyright (c) 2026 Custom Black/Red palette contributors (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // The list screens and the screen table (information-architecture.md 4, 6, 8): the Hub with its six destinations,
+ // actions on a station, Contacts, Messages, Recent, Channels, Tools, Settings grouped by intent, the talk target
+ // picker, information pages and the one confirmation (factory reset, P7).
+@@ -9477,7 +9478,7 @@
+ 					KEYFN_DGID_UP, KEYFN_DGID_DOWN,
+ #endif
+ #if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
+-					KEYFN_RANDOM_COLORS,
++					KEYFN_RANDOM_COLORS, KEYFN_RANDOM_BACKGROUND,
+ #endif
+ };
+ static const tr_id_t n_keyfn_hold[] = { TRN(VALUE_DEFAULT, "Default"), TRN(KEYFN_VALUE_NOTHING, "Nothing"),
+@@ -9514,7 +9515,8 @@
+ 					     TRN(KEYFN_VALUE_DGID_UP, "DG-ID up"), TRN(KEYFN_VALUE_DGID_DOWN, "DG-ID down"),
+ #endif
+ #if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
+-					TRN(KEYFN_VALUE_RANDOM_COLORS, "Random colors"),
++					TRN(KEYFN_VALUE_RANDOM_COLORS, "Random Writing"),
++					TRN(KEYFN_VALUE_RANDOM_BACKGROUND, "Random Background"),
+ #endif
+ };
+ #endif
+@@ -10144,7 +10146,9 @@
+ 			   (press == ACT_NAV_LEFT || press == ACT_NAV_RIGHT);
+ 		#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
+ 		if (a == ACT_HOME_RANDOM_COLORS || a == ACT_RANDOM_COLORS)
+-			return TR(KEYFN_VALUE_RANDOM_COLORS, "Random colors");
++			return TR(KEYFN_VALUE_RANDOM_COLORS, "Random Writing");
++		if (a == ACT_HOME_RANDOM_BACKGROUND || a == ACT_RANDOM_BACKGROUND)
++			return TR(KEYFN_VALUE_RANDOM_BACKGROUND, "Random Background");
+ #endif
+ 		if (a == ACT_NAV_LEFT || a == ACT_USER_1 || a == ACT_ZONE_DOWN)	// ui_home_key
+ 			return vfo ? TR(KEYFN_VALUE_PREV_ZONE_VFO, "Prev zone/VFO") : TR(KEYFN_VALUE_PREV_ZONE, "Prev zone");
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -3,6 +3,7 @@
+ // Copyright (c) 2026 lyra XE1POC (changes)
+ // Copyright (c) 2026 Henri Lavikainen OH6HL (changes)
+ // Copyright (c) 2026 Custom Black/Red palette contributors (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // Home, quick settings and the boot splash, laid out from the display size (docs/ux/information-architecture.md 3, 5;
+ // docs/ux/wireframes). Regions top to bottom: status strip, place, talk target, activity, hint row.
+ #include <string.h>
+@@ -105,11 +106,35 @@
+ #endif
+ 
+ #if CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
+-// Shuffle six distinct vivid hue families; every ink must read against near-black paper.
++// Six independently randomized ink roles plus background. Codes keep old 24-bit presets readable.
+ enum { ROLE_TEXT, ROLE_SIGNAL, ROLE_CALL, ROLE_TG, ROLE_NAME, ROLE_SLOT, ROLE_COUNT };
+-static color_t random_ink[ROLE_COUNT];
++#define PALETTE_RADIX 18u
++#define PALETTE_NEW 0x80000000u
++static color_t random_ink[ROLE_COUNT], random_paper;
+ static uint32_t random_code;
+ static uint32_t palette_rng = 0xa31e5c79u;
++static const color_t vivid[PALETTE_RADIX] = {
++	RGB565(0,0,0),
++	RGB565(255,0,0),
++	RGB565(255,51,0),
++	RGB565(255,128,0),
++	RGB565(255,191,0),
++	RGB565(255,255,0),
++	RGB565(128,255,0),
++	RGB565(0,255,0),
++	RGB565(0,255,128),
++	RGB565(0,255,255),
++	RGB565(0,191,255),
++	RGB565(0,128,255),
++	RGB565(0,64,255),
++	RGB565(128,0,255),
++	RGB565(191,0,255),
++	RGB565(255,0,255),
++	RGB565(255,0,128),
++	RGB565(255,255,255)
++};
++// Relative luminance of the RGB565-quantized colors, scaled by 10000.
++static const uint16_t vivid_luma[PALETTE_RADIX] = { 0, 2126, 2342, 3710, 5819, 9278, 7639, 7152, 7318, 7874, 4415, 2306, 1097, 1209, 1806, 2848, 2292, 10000 };
+ static bool random_style(void)
+ {
+ 	return ui_style >= UI_STYLE_BUBBLE_RANDOM && ui_style < UI_STYLE_COUNT && semantic_style();
+@@ -120,6 +145,12 @@
+ 	palette_rng ^= palette_rng >> 17;
+ 	palette_rng ^= palette_rng << 5;
+ 	return palette_rng;
++}
++static bool palette_contrast(unsigned a, unsigned b)
++{
++	unsigned x = vivid_luma[a], y = vivid_luma[b];
++	if (x < y) { unsigned t = x; x = y; y = t; }
++	return 2u * (x + 500u) >= 9u * (y + 500u); // at least 4.5:1
+ }
+ static const color_t readable[][2] = {
+ 		{ RGB565(255, 0, 0),   RGB565(255, 64, 64) },   // red
+@@ -131,7 +162,7 @@
+ 		{ RGB565(185, 75, 255),RGB565(185, 95, 255) },  // violet
+ 		{ RGB565(255, 0, 255), RGB565(255, 40, 150) },  // magenta/pink
+ 	};
+-static bool palette_decode(uint32_t code)
++static bool legacy_palette_decode(uint32_t code)
+ {
+ 	uint8_t families = 0;
+ 	for (unsigned i = 0; i < ROLE_COUNT; i++) {
+@@ -145,39 +176,71 @@
+ 		random_ink[i] = readable[n >> 1][n & 1u];
+ 	}
+ 	random_code = code;
++	random_paper = 0;
+ 	return true;
+ }
+ 
+-static void random_palette(void)
+-{
+-	// Keep the four bold core hues in every combination, then select two contrasting accents.
+-	// Each pair offers a different saturation/brightness. All have at least 4.5:1 contrast
+-	// against the selected-row background RGB565(16,16,16), including quantization.
+-
+-	uint8_t choices[sizeof readable / sizeof readable[0]];
+-	for (unsigned i = 0; i < sizeof choices; i++)
+-		choices[i] = i;
++
++static uint8_t palette_index(color_t c)
++{
++	for (uint8_t i = 0; i < PALETTE_RADIX; i++) if (vivid[i] == c) return i;
++	return 0; // old shades are regenerated when first shuffled
++}
++static bool palette_decode(uint32_t code)
++{
++	if (!(code & PALETTE_NEW))
++		return legacy_palette_decode(code);
++	uint32_t n = code & ~PALETTE_NEW;
++	unsigned paper = n % PALETTE_RADIX;
++	n /= PALETTE_RADIX;
++	uint8_t roles[ROLE_COUNT];
++	for (unsigned i = 0; i < ROLE_COUNT; i++) {
++		roles[i] = n % PALETTE_RADIX;
++		n /= PALETTE_RADIX;
++		if (!palette_contrast(paper, roles[i])) return false;
++	}
++	if (n) return false;
++	random_paper = vivid[paper];
++	for (unsigned i = 0; i < ROLE_COUNT; i++) random_ink[i] = vivid[roles[i]];
++	random_code = code;
++	return true;
++}
++static uint8_t palette_choose(uint8_t paper, uint32_t used)
++{
++	uint8_t choices[PALETTE_RADIX], n = 0;
++	// Prefer distinct vivid inks; black is the readable fallback on bright backgrounds.
++	for (uint8_t i = 1; i < PALETTE_RADIX; i++)
++		if (!(used & (1u << i)) && palette_contrast(paper, i)) choices[n++] = i;
++	if (!n && palette_contrast(paper, 0) && !(used & 1u)) return 0;
++	if (!n) for (uint8_t i = 0; i < PALETTE_RADIX; i++)
++		if (palette_contrast(paper, i)) choices[n++] = i;
++	return n ? choices[palette_next() % n] : 0;
++}
++static void random_palette(bool background)
++{
+ 	palette_rng ^= hal_millis();
+ 	if (!palette_rng) palette_rng = 0xa31e5c79u;
+-	// Shuffle only the optional accents first, then shuffle the six assigned roles.
+-	for (unsigned i = 4; i < ROLE_COUNT; i++) {
+-		unsigned j = i + palette_next() % (sizeof choices - i);
+-		uint8_t take = choices[j];
+-		choices[j] = choices[i];
+-		choices[i] = take;
++	uint8_t paper = palette_index(random_paper), roles[ROLE_COUNT];
++	if (background) {
++		uint8_t next = 1u + palette_next() % 17u;
++		if (next == paper) next = next % 17u + 1u;
++		paper = next;
++	}
++	uint32_t used = 0;
++	for (unsigned i = 0; i < ROLE_COUNT; i++) {
++		uint8_t prior = palette_index(random_ink[i]);
++		roles[i] = background && palette_contrast(paper, prior) ? prior : palette_choose(paper, used);
++		used |= 1u << roles[i];
+ 	}
+ 	uint32_t code = 0;
+-	for (unsigned i = 0; i < ROLE_COUNT; i++) {
+-		unsigned j = i + palette_next() % (ROLE_COUNT - i);
+-		uint8_t take = choices[j];
+-		choices[j] = choices[i];
+-		choices[i] = take;
+-		code |= (uint32_t)(take * 2u + (palette_next() & 1u)) << (i * 4u);
+-	}
+-	// Each explicit shuffle visibly changes something, even if the PRNG repeats a complete permutation.
+-	if (code == random_code) {
+-		unsigned a = code & 15u, b = (code >> 8u) & 15u;
+-		code = (code & ~0xf0fu) | b | (a << 8);
++	for (unsigned i = ROLE_COUNT; i; i--) code = code * PALETTE_RADIX + roles[i-1];
++	code = PALETTE_NEW | (code * PALETTE_RADIX + paper);
++	// With many readable inks, don't repeat the same writing permutation on two successive holds.
++	if (!background && code == random_code && roles[0] != roles[1]) {
++		uint8_t a = roles[0]; roles[0] = roles[1]; roles[1] = a;
++		code = 0;
++		for (unsigned i = ROLE_COUNT; i; i--) code = code * PALETTE_RADIX + roles[i-1];
++		code = PALETTE_NEW | (code * PALETTE_RADIX + paper);
+ 	}
+ 	palette_decode(code);
+ }
+@@ -191,9 +254,16 @@
+ 		style = UI_STYLE_DEFAULT;
+ 	if (ui_style != style) {
+ 		bool was_semantic = semantic_style();
++#if CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++		uint8_t previous_style = ui_style;
++#endif
+ 		ui_style = style;
+ #if CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
+-		if (style == UI_STYLE_BUBBLE_RANDOM) random_palette();
++		if (style == UI_STYLE_BUBBLE_RANDOM && (!was_semantic || !random_code ||
++		    previous_style == UI_STYLE_BUBBLE_BLACK_RED)) {
++			random_paper = 0;
++			random_palette(false);
++		}
+ 		else if (style >= UI_STYLE_PRESET_FIRST && style <= UI_STYLE_PRESET_LAST &&
+ 		         !palette_decode(ui_svc_preset_get(style - UI_STYLE_PRESET_FIRST + 1u)))
+ 			ui_style = UI_STYLE_BUBBLE_BLACK_RED;
+@@ -227,11 +297,11 @@
+ 	sb_u32(&b, slot, 1);
+ }
+ 
+-bool ui_random_style_shuffle(void)
++bool ui_random_style_shuffle(bool background)
+ {
+ 	if (!ui_random_style_preview())
+ 		return false;
+-	random_palette();
++	random_palette(background);
+ 	ui_theme_set(ui_theme);
+ 	gfx_invalidate();
+ 	return true;
+@@ -652,9 +722,14 @@
+ 		ui_col.pill_fg = STYLE_TEXT;
+ 		ui_col.strip_warn = ui_col.warn = RGB565(255, 176, 64);
+ 		if (random_style()) {
++			#if CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
++			ui_col.bg = ui_col.strip_bg = ui_col.hint_bg = ui_col.idle = random_paper;
+ 			ui_col.dim = STYLE_TEXT;
+ 			ui_col.line = RGB565(160, 160, 160);
+-			ui_col.focus = RGB565(16, 16, 16);
++			ui_col.focus = random_paper;
++			ui_col.warn = ui_col.strip_warn = palette_contrast(palette_index(random_paper), 4) ? vivid[4] : STYLE_TEXT;
++			ui_col.pill_dark_fg = random_paper;
++#endif
+ 			ui_col.focus_fg = STYLE_TEXT;
+ 			ui_col.tx = RGB565(255, 40, 0);
+ 		}
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // Screen drawing (docs/ux/wireframes): layout from the display size, no task or input code, so host tests and the
+ // host simulator can render any screen at any geometry
+ #ifndef UI_SCREENS_H
+@@ -238,7 +239,7 @@
+ bool ui_style_available(void);
+ void ui_visual_style_set(uint8_t style);
+ #if CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
+-bool ui_random_style_shuffle(void);
++bool ui_random_style_shuffle(bool background);
+ uint32_t ui_random_style_code(void);
+ bool ui_random_style_preview(void);
+ uint8_t ui_preset_next(void);
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // The ui_svc.h calls storage-cps answers (docs/spec/settings-store.md, core/codeplug editing):
+ //   - settings: each UI setting is read from where it is kept across power cycles. The radio core's own settings
+ //     (key tones, tone volume, TX timeout, backlight time, battery saver) from radio_get_settings, which the radio
+@@ -168,7 +169,8 @@
+ {
+ 	if (!slot || slot > UI_PRESET_COUNT) return 0;
+ 	const uint8_t *p = st->visual_presets[slot - 1u];
+-	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16;
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
++	       (uint32_t)st->visual_preset_high[slot - 1u] << 24;
+ }
+ 
+ uint32_t ui_svc_preset_get(uint8_t slot)
+@@ -181,11 +183,12 @@
+ 
+ bool ui_svc_preset_write(uint8_t slot, uint32_t code)
+ {
+-	if (!slot || slot > UI_PRESET_COUNT || code > 0xffffffu || !storage_ready()) return false;
++	if (!slot || slot > UI_PRESET_COUNT || !storage_ready()) return false;
+ 	settings_t *st = settings_begin();
+ 	uint8_t *p = st->visual_presets[slot - 1u];
+ 	uint8_t style = UI_STYLE_PRESET_FIRST + slot - 1u;
+ 	p[0] = (uint8_t)code; p[1] = (uint8_t)(code >> 8); p[2] = (uint8_t)(code >> 16);
++	st->visual_preset_high[slot - 1u] = (uint8_t)(code >> 24);
+ 	if (code) st->classic_style = style;
+ 	else if (st->classic_style == style) st->classic_style = UI_STYLE_BUBBLE_BLACK_RED;
+ 	settings_end(hal_millis());
+--- a/core/ui/ui_svc_stub.c
++++ b/core/ui/ui_svc_stub.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // Weak stand-ins for everything in ui_svc.h that another package owns. Each reports "not available", except the
+ // settings store, which keeps values in RAM so the Settings screens work before storage-cps lands. A package that
+ // owns one of these defines it without the weak attribute and the linker takes that one.
+@@ -283,7 +284,7 @@
+ }
+ WEAK bool ui_svc_preset_write(uint8_t slot, uint32_t code)
+ {
+-	if (!slot || slot > UI_PRESET_COUNT || code > 0xffffffu) return false;
++	if (!slot || slot > UI_PRESET_COUNT) return false;
+ 	preset_codes[slot - 1u] = code;
+ 	uint8_t style = UI_STYLE_PRESET_FIRST + slot - 1u;
+ 	if (code) ui_svc_setting_set(UI_SET_CLASSIC_STYLE, style);
+--- a/docs/build-config.md
++++ b/docs/build-config.md
+@@ -1,5 +1,6 @@
+ <!-- SPDX-License-Identifier: MIT -->
+ <!-- Copyright (c) 2026 Henri Lavikainen OH6HL (changes) -->
++<!-- Copyright (c) 2026 Digital Analogue Ham (custom changes) -->
+ 
+ # Build configuration
+ 
+@@ -274,3 +275,5 @@
+    RAM), and any shared addition would then fail CI on unrelated pull requests.
+    A switch that needs a left-out one is off too: `tools/ci.sh` drops each switch the checks in `config/features.mk`
+    name until the set passes them (DMR not written takes all of DMR's family with it).
++
++Custom display switches: CONFIG_UI_RANDOM_STYLE=y enables Random Writing/Background and twenty presets. CONFIG_UI_CALLER_FLAG=y enables the single-line DMR recent-caller flag on Bubble color screens with the Bubble font.
+--- a/docs/spec/settings-store.md
++++ b/docs/spec/settings-store.md
+@@ -1,6 +1,7 @@
+ <!-- SPDX-License-Identifier: MIT -->
+ <!-- Copyright (c) 2026 The RadioFoundry Authors -->
+ <!-- Copyright (c) 2026 lyra XE1POC (changes) -->
++<!-- Copyright (c) 2026 Digital Analogue Ham (custom changes) -->
+ 
+ # Settings store and safe flash writes
+ 
+@@ -361,4 +362,4 @@
+ 
+ ### Custom Random visual presets
+ 
+-With CONFIG_UI_RANDOM_STYLE enabled, bytes 472–531 append twenty three-byte records. Each is a little-endian six-nibble palette code (text, signal, call, talkgroup, name/location, colour code/time slot). A zero code marks an unused slot. Each nibble selects one of sixteen contrast-tested vivid inks; the renderer rejects duplicate hue families or missing core hues. The existing CRC-protected settings journal stores these codes and selected visual style together. A two-page record from an earlier build leaves the added slots empty. Normal power-off flushes pending saves.
++With CONFIG_UI_RANDOM_STYLE enabled, bytes 472–531 retain the twenty original three-byte palette codes, and bytes 532–551 append the twenty high bytes. Old records leave the high bytes zero and preserve their six-nibble palette. New codes have bit 31 set and encode seven radix-18 digits: background in the lowest digit, then text, signal, caller, talkgroup, name, and slot/color code. Zero is empty. The settings journal saves or deletes the whole code and selected visual style atomically; old two-page and 532-byte records migrate with zero-filled appended bytes. Normal power-off flushes pending saves.
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -1,6 +1,7 @@
+ <!-- SPDX-License-Identifier: MIT -->
+ <!-- Copyright (c) 2026 The RadioFoundry Authors -->
+ <!-- Copyright (c) 2026 lyra XE1POC (changes) -->
++<!-- Copyright (c) 2026 Digital Analogue Ham (custom changes) -->
+ 
+ # The user interface
+ 
+@@ -23,14 +24,20 @@
+ The host Bubble flows exercise the VFO round trip and check card colors on both portrait sizes.
+ The Black/Red Bubble style appends a persisted style value, preserves existing palette IDs,
+ and checks black canvas, red lettering, green RX and blue caller pixels during simulated RX.
+-The Random Bubble style appends a new value without moving previous IDs. CONFIG_UI_RANDOM_STYLE
+-controls its availability. On entering Random, a time-mixed xorshift shuffle assigns six different
+-vivid hues to text, signal, caller, talkgroup, name/location, and slot/color-code roles. Red, yellow, green
+-and electric blue always appear, with two accent hues. Randomization changes the role assignments
+-and chooses between two shades per family; even pure red maintains contrast on near-black rows. Dark
+-backgrounds, dark selected rows with a bright outline, subtle gray section dividers remain fixed, with no outer perimeter;
+-dark ink on filled status and edit pills is not semantically recolored. The palette remains stable
+-until reentering the style or using the assignable Random colors hold action on Home. The first hold enters the persisted Random style; subsequent holds change only the volatile palette. The action is ignored during TX, typed entry, menus and key lock. The underlying theme still controls whether Bubble styles are available.
++The Random Bubble style keeps its existing persisted ID. CONFIG_UI_RANDOM_STYLE enables two Home-only
++hold actions, Random Writing and Random Background. Writing randomizes six contrast-checked ink roles
++(text, signal, caller, talkgroup, channel name/location, slot/color code) against the existing canvas.
++Background selects a different one of the 16 vivid colors or white, retaining readable inks and
++replacing conflicting ones. Black is permitted as a contrast fallback and as the initial canvas.
++The palette remains stable between holds. Numeric 4/5 holds on the channel Home screen select
++Background/Writing; short digit entry, menu input, VFO frequency entry, TX/DTMF and lock behavior are
++unchanged. The two Home-arrow defaults are board keymap actions; both can be overridden in Keys.
++Hold OK asks to save the exact seven-component palette into one of twenty numbered slots.
++Legacy preset codes are still decoded. The outer display perimeter remains border-free.
++CONFIG_UI_CALLER_FLAG enables a small flag in the newest received DMR row, to the right of the
++talkgroup. The 7-digit source ID prefix selects the registered country (ITU E.212 MCC logic);
++this is not live location. Unsupported IDs display a question mark. Older rows retain elapsed
++time, outgoing rows cannot replace the newest caller flag, and the footer is reserved for hints.
+ 
+ | File | What |
+ |---|---|
+--- a/docs/user/05-keys-and-navigation.md
++++ b/docs/user/05-keys-and-navigation.md
+@@ -1,4 +1,5 @@
+ <!-- SPDX-License-Identifier: MIT -->
++<!-- Copyright (c) 2026 Digital Analogue Ham (custom changes) -->
+ 
+ # Keys and Navigation
+ 
+@@ -35,7 +36,7 @@
+ | **Up**, **Down** | Move the focus. Home: next or previous channel (VFO: frequency step), or zone or talk target with **Settings > Keys > Up/Down on Home** (the channel knob stays on the channel). Editors: change the value | Repeats |
+ | **\*** | Quick settings. While you transmit on FM with **PTT**: its [touch tone](08-fm.md#touch-tones-dtmf) | Lock or unlock the keys |
+ | **#** | While you transmit on FM with **PTT**: its [touch tone](08-fm.md#touch-tones-dtmf). Otherwise: actions for the focused item. Home: actions for the last caller. VFO: tunes a frequency being typed, as **OK** | DMR channels: the talk target picker (pick a talkgroup, or type an ID). Recent is **OK**, **3** |
+-| **0** to **9** | Home: start Find. Lists: pick a numbered row, or type to filter. VFO: type a frequency. While you transmit with **PTT**: FM sends the key's [touch tone](08-fm.md#touch-tones-dtmf), DMR nothing | Home: speed dial (unavailable). While you transmit with **PTT**: as a press |
++| **0** to **9** | Home: start Find. Lists: pick a numbered row, or type to filter. VFO: type a frequency. While you transmit with **PTT**: FM sends the key's [touch tone](08-fm.md#touch-tones-dtmf), DMR nothing | Home: 4/5 hold selects Random Background/Writing on compatible builds. Other speed dial slots are unavailable. While you transmit with **PTT**: as a press |
+ | **Previous zone**, **Next zone** | Home: previous or next zone | |
+ | **Monitor** | FM: opens the squelch while held. DMR, P25 and NXDN: digital monitor (every talkgroup, every NAC or RAN) on or off | |
+ | **Talk target** | Talk target picker (DMR channels) | Dual watch on or off |
+--- a/docs/user/17-settings.md
++++ b/docs/user/17-settings.md
+@@ -1,4 +1,5 @@
+ <!-- SPDX-License-Identifier: MIT -->
++<!-- Copyright (c) 2026 Digital Analogue Ham (custom changes) -->
+ 
+ # Settings
+ 
+@@ -309,10 +310,10 @@
+ 
+ **Black Red visual style:** choose this under Settings > Display > Visual style with the Dark or default theme. Black cards, red text, green meters, blue callsigns, yellow talkgroups, light green operator names and locations, purple time slot/color code, and subtle gray separators are fixed, with no perimeter border.
+ 
+-**Random visual style:** on builds with the Random option, select it in the same menu. Six distinct vivid colors are shuffled when entering the style: red, yellow, green and electric blue are always present, plus two accent hues. Near-black menu selections preserve contrast even for saturated red. The palette stays steady while navigating or receiving calls. Hold the right Home key (P2, where provided as the default) to enter Random and hold it again to reshuffle; other programmable holds can be assigned Random colors under Settings > Keys. Short presses and menu navigation stay unchanged. You can also switch to another style and back. Dark backgrounds, contrast-safe selected rows, the internal gray separators without an outer border, and warning colors are retained. The preference for Random is saved; a numbered preset saves the exact shuffled colors.
+-
+-### Saving a random colour preset (custom DM-32UV build)
+-
+-On Home, hold P2 to generate a vivid Random style. The bottom hint shows the next free preset number. Hold OK and choose Yes, save to keep the exact colours, or Back/Cancel to continue previewing. The selected numbered preset returns after a normal restart. In Display, Visual style includes each saved preset and Saved presets opens the numbered list (OK selects, hold OK asks to delete). Twenty slots are available; removing one frees its number. Black Red remains unchanged.
++**Random visual style:** on builds with Random available, hold the Writing shortcut to shuffle six vivid text and meter colors, including white when readable, while keeping the background. Hold Background to choose a different vivid background including pure white; unreadable text is replaced with a contrasting ink, including black if necessary. The palette stays steady while navigating or receiving. Both actions are available as long-press choices under Settings > Keys. On the channel Home screen, hold 4 for Random Background or 5 for Random Writing. Short digit entry and DTMF remain unchanged.
++
++### Saving a random color preset
++
++Either shortcut shows the next free preset number. Hold OK and choose Yes, save to retain the exact background and writing colors, or Back/Cancel to continue previewing. The selected numbered preset returns after a normal restart. Display > Visual style selects saved presets; Display > Saved presets lists them (OK selects, hold OK asks to delete). Twenty slots are available; deleting frees a slot. Black Red remains available. The latest received DMR call in single-line Home shows a small country flag based on the ID's registration prefix, where supported; unrecognized IDs show a question mark. The flag does not represent confirmed physical location.
+ 
+ **Last heard on transmit:** When using Black Red, Random or a saved preset on a portrait color screen, hold PTT to see up to five most recently received stations, newest first. A repeat moves to the top and your own transmissions do not enter this list. Unresolved digital identities show their numeric ID. The list is shared across digital modes and channels, stays in memory until restart, and does not decode spoken FM callsigns. Release PTT to return to Home.
+--- a/hal/hal_input.h
++++ b/hal/hal_input.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // Input: the board reports which physical keys are down and how far the encoder moved; core/input turns that
+ // into logical actions with gestures through the board's key map (docs/ux/information-architecture.md section 2)
+ #ifndef HAL_INPUT_H
+@@ -39,6 +40,8 @@
+ 	ACT_BCAST_FM,		// broadcast receiver shortcut
+ 	ACT_RANDOM_COLORS,	// assignable hold: shuffle the Home display palette
+ 	ACT_HOME_RANDOM_COLORS,	// default Home-arrow hold: original navigation elsewhere
++	ACT_RANDOM_BACKGROUND,	// assignable Home hold: change the paper color
++	ACT_HOME_RANDOM_BACKGROUND,	// default left Home-arrow hold
+ 	ACT_COUNT
+ } input_action_t;
+ 
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -911,7 +911,7 @@
+ CLASSIC_DSTAR_FLAGS := $(if $(CLASSIC_DSTAR),-DCONFIG_DSTAR=1,)
+ uiFlowTestBubble uiFlowTestBubbleCompact: UIFLAGS += -DCONFIG_UI_BUBBLES=1 -DCONFIG_SPLASH_IMAGE=1 -DCONFIG_MDC1200=1
+ uiFlowTestBubbleCompact: UIFLAGS += -DCONFIG_UI_BUBBLE_FONT=0
+-uiFlowTestBubble uiFlowTestBubbleCompact: $(CORE)/ui/custom_ui.inc
++uiFlowTestBubble uiFlowTestBubbleCompact: $(CORE)/ui/custom_ui.inc $(CORE)/ui/caller_flags.inc
+ uiFlowTestClassic uiFlowTestBubble uiFlowTestBubbleCompact: uiFlowTest.c $(UIDEPS) $(CORE)/ui/factory_hub_art.inc
+ 	$(CC) $(UIFLAGS) -DCONFIG_UI_KAWAII=1 -DCONFIG_FONT_AA=1 -DCONFIG_FONT_BIG=1 -DCONFIG_RSSI_GRAPH=1 -DCONFIG_M17=1 -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 $(CLASSIC_DSTAR_FLAGS) -o $@ uiFlowTest.c $(UIAPP) $(CLASSIC_DSTAR) $(if $(CLASSIC_DSTAR),$(CORE)/aprs/aprs_fmt.c,) -lz -lm
+ # Use the real splash-enabled scratch configuration in the simulator, too.
+--- a/tests/host/keyassignTest.c
++++ b/tests/host/keyassignTest.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // Side key assignment (core/input/keyassign.c, docs/spec/ui.md 3.1): the quick-key slots with and without our marker,
+ // what each slot may hold, and the key map built from them, run through the gesture engine
+ #include <stdio.h>
+@@ -168,7 +169,7 @@
+ 	// Stored in the codeplug's slots: append only, so every value that shipped keeps its number
+ 	CHECK(KEYFN_DEFAULT == 0 && KEYFN_NONE == 1 && KEYFN_MONITOR == 2 && KEYFN_TALK_TARGET == 3 &&
+ 	      KEYFN_POWER == 4 && KEYFN_ZONE_UP == 5 && KEYFN_ZONE_DOWN == 6 && KEYFN_SCAN == 7 && KEYFN_EMERGENCY == 8);
+-	CHECK(KEYFN_HEAR_ALL == 9 && KEYFN_MONITOR_LATCH == 10 && KEYFN_DMR_REPLAY == 20 && KEYFN_RANDOM_COLORS == 27 && KEYFN_COUNT == 28);
++	CHECK(KEYFN_HEAR_ALL == 9 && KEYFN_MONITOR_LATCH == 10 && KEYFN_DMR_REPLAY == 20 && KEYFN_RANDOM_COLORS == 27 && KEYFN_RANDOM_BACKGROUND == 28 && KEYFN_COUNT == 29);
+ 	CHECK(KEYFN_SCAN_SKIP == 21 && KEYFN_MONITOR_TOGGLE == 22 && KEYFN_DGID_UP == 23 && KEYFN_DGID_DOWN == 24);
+ 	for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) {
+ 		uint16_t s[KEYASSIGN_SLOTS] = { 0 };
+@@ -397,6 +398,9 @@
+ 	CHECK(keyassign_home_allowed(KEYFN_SCAN_SKIP, false) && keyassign_home_allowed(KEYFN_SCAN_SKIP, true));
+ 	CHECK(keyassign_home_allowed(KEYFN_MONITOR_TOGGLE, false) && keyassign_home_allowed(KEYFN_MONITOR_TOGGLE, true));
+ 	CHECK(!keyassign_home_allowed(KEYFN_RANDOM_COLORS, false));
++	CHECK(!keyassign_home_allowed(KEYFN_RANDOM_BACKGROUND, false));
++	CHECK(keyassign_home_allowed(KEYFN_RANDOM_BACKGROUND, true) ==
++	      (CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR));
+ 	CHECK(keyassign_home_allowed(KEYFN_RANDOM_COLORS, true) ==
+ 	      (CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR));
+ 	CHECK(!keyassign_home_allowed(KEYFN_TONE_BURST, false) && !keyassign_home_allowed(KEYFN_EMERGENCY, true));
+@@ -441,6 +445,11 @@
+ 	CHECK(HE(ACT_HOME_KEY_2, GESTURE_REPEAT, true) == ACT_NONE);
+ 	CHECK(HE(ACT_HOME_KEY_2, GESTURE_PRESS, false) == ACT_NAV_RIGHT);
+ 	CHECK(HE(ACT_HOME_KEY_2, GESTURE_LONG, false) == ACT_USER_4);
++	keyassign_set(s, 1, true, KEYFN_RANDOM_BACKGROUND);
++	keyassign_build_home(hm, HN, home, 2, 1, s);
++	CHECK(HE(ACT_HOME_KEY_1, GESTURE_LONG, true) == ACT_RANDOM_BACKGROUND);
++	CHECK(HE(ACT_HOME_KEY_1, GESTURE_REPEAT, true) == ACT_NONE);
++	CHECK(HE(ACT_HOME_KEY_1, GESTURE_LONG, false) == ACT_USER_1);
+ #endif
+ #undef HE
+ }
+--- a/tests/host/settingsTest.c
++++ b/tests/host/settingsTest.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // core/storage (the sector journal) and core/settings (the record ring) on a simulated NOR flash, with power cuts
+ // at every point of a save and of a sector rewrite: after the next boot the old or the new content is there, whole,
+ // never a mix; wear goes round the ring; old and new record sizes load.
+@@ -1367,7 +1368,7 @@
+ 	settings_read(&s);
+ 	CHECK(s.squelch == 4);
+ 	for (unsigned n = 0; n < 20; n++)
+-		CHECK(s.visual_presets[n][0] == 0 && s.visual_presets[n][1] == 0 && s.visual_presets[n][2] == 0);
++		CHECK(s.visual_presets[n][0] == 0 && s.visual_presets[n][1] == 0 && s.visual_presets[n][2] == 0 && s.visual_preset_high[n] == 0);
+ 	settings_t *w = settings_begin();
+ 	w->squelch = 6;
+ 	w->classic_style = 19;
+@@ -1375,6 +1376,7 @@
+ 		w->visual_presets[n][0] = (uint8_t)(n + 1);
+ 		w->visual_presets[n][1] = 0x54;
+ 		w->visual_presets[n][2] = 0x76;
++		w->visual_preset_high[n] = (uint8_t)(0x80 + n);
+ 	}
+ 	settings_end(1);
+ 	CHECK(settings_flush());
+@@ -1382,9 +1384,10 @@
+ 	settings_read(&s);
+ 	CHECK(s.squelch == 6 && s.classic_style == 19);
+ 	for (unsigned n = 0; n < 20; n++)
+-		CHECK(s.visual_presets[n][0] == n + 1 && s.visual_presets[n][1] == 0x54 && s.visual_presets[n][2] == 0x76);
++		CHECK(s.visual_presets[n][0] == n + 1 && s.visual_presets[n][1] == 0x54 && s.visual_presets[n][2] == 0x76 && s.visual_preset_high[n] == 0x80 + n);
+ 	w = settings_begin();
+ 	memset(w->visual_presets[7], 0, 3);
++	w->visual_preset_high[7] = 0;
+ 	settings_end(2);
+ 	CHECK(settings_flush());
+ 	boot();
+@@ -1396,6 +1399,7 @@
+ 	w = settings_begin();
+ 	w->classic_style = 20;
+ 	w->visual_presets[7][0] = 0xab;
++		w->visual_preset_high[7] = 0x92;
+ 	settings_end(3);
+ 	CHECK(settings_flush());
+ 	uint32_t total = sim_flash_units() - start;
+@@ -1405,13 +1409,14 @@
+ 		w = settings_begin();
+ 		w->classic_style = 20;
+ 		w->visual_presets[7][0] = 0xab;
++		w->visual_preset_high[7] = 0x92;
+ 		settings_end(3);
+ 		sim_flash_cut_after(cut);
+ 		settings_flush();
+ 		boot();
+ 		settings_read(&s);
+-		CHECK((s.classic_style == 19 && !s.visual_presets[7][0]) ||
+-		      (s.classic_style == 20 && s.visual_presets[7][0] == 0xab));
++		CHECK((s.classic_style == 19 && !s.visual_presets[7][0] && !s.visual_preset_high[7]) ||
++		      (s.classic_style == 20 && s.visual_presets[7][0] == 0xab && s.visual_preset_high[7] == 0x92));
+ 	}
+ 	free(snapshot);
+ 	printf("Visual presets: %u power-cut positions\n", total);
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -2,6 +2,7 @@
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
+ // Copyright (c) 2026 Henri Lavikainen OH6HL (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // The UI host simulator (ui_sim.h). Everything core/ui needs from the firmware is simulated here: the board
+ // descriptor, hal_millis, the radio core (radio_get_view / radio_req_*), the codeplug, the host link and the
+ // services other packages own (ui_svc.h; the settings store is the weak one from ui_svc_stub.c).
+@@ -2150,6 +2151,9 @@
+ 	view.dmr.call.group = group;
+ 	view.dmr.call.to_us = !group;
+ 	strcpy(view.dmr.call.src_name, contact_name(src, false));
++	// Known fixture calls in the caller-flag flow; other received aliases retain normal handling.
++	if (src == 2340001u || src == 3100001u || src == 2620001u || src == 2080001u || src == 4400001u)
++		snprintf(view.dmr.call.src_name, sizeof view.dmr.call.src_name, "%s", alias ? alias : "");
+ 	// A full-length ID database entry for exercising the receive layout.
+ 	if (src == 9995599u) {
+ 		strcpy(view.dmr.call.src_name, "QD9XYZ Robert Lo");
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -3,6 +3,7 @@
+ // Copyright (c) 2026 lyra XE1POC (changes)
+ // Copyright (c) 2026 Henri Lavikainen OH6HL (changes)
+ // Copyright (c) 2026 Custom Black/Red palette contributors (changes)
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
+ // The automated UI checks of docs/ux/usability-tests.md 2, in the host simulator:
+ // - press budgets: each task flow of docs/ux/task-flows.md as a script on the reference key maps, at most its budget
+ //   (impossible on a key map that should have it = failure);
+@@ -3492,6 +3493,120 @@
+ 	if (memcmp(&latest, &ui_col, sizeof latest)) { puts("FAIL random hold recolored TX"); fails++; }
+ 	if (!sim_run("pttup wait:200", err, sizeof err)) { fails++; return; }
+ 	puts("P2 hold and assignable Random colors: Home activation, reshuffle, repeat, menu, lock and TX checks passed.");
++}
++
++static void writing_background_checks(void)
++{
++	char err[240] = "", path[512];
++	const char *dir = getenv("THEME_FLAG_SHOTS");
++	const input_event_t p1 = { ACT_HOME_RANDOM_BACKGROUND, GESTURE_LONG, 0, false };
++	const input_event_t p2 = { ACT_HOME_RANDOM_COLORS, GESTURE_LONG, 0, false };
++	const input_event_t assigned = { ACT_RANDOM_BACKGROUND, GESTURE_LONG, 0, false };
++	const input_event_t four = { ACT_DIGIT_4, GESTURE_LONG, 0, false };
++	const input_event_t five = { ACT_DIGIT_5, GESTURE_LONG, 0, false };
++	const input_event_t repeat = { ACT_HOME_RANDOM_BACKGROUND, GESTURE_REPEAT, 0, false };
++	uint32_t seen = 0, inks = 0;
++#define THEME_CHECK(c) do { if (!(c)) { printf("FAIL themes line %d: %s (%s)\n", __LINE__, #c, err); fails++; return; } } while (0)
++	sim_reset(sim_geom_find("240x320i10x5"), SIM_MAP_K);
++	ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++	ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++	ui_app_key(&five);
++	THEME_CHECK(ui_random_style_preview() && ui_col.bg == 0 && ui_st.preset_slot == 1);
++	uint32_t first = ui_random_style_code();
++	ui_app_key(&p2);
++	THEME_CHECK(ui_random_style_code() != first && ui_col.bg == 0);
++	ui_app_key(&p1);
++	THEME_CHECK(ui_col.bg != 0 && ui_st.preset_slot == 1);
++	uint32_t code = ui_random_style_code();
++	ui_app_key(&repeat);
++	THEME_CHECK(ui_random_style_code() == code);
++	ui_app_key(&assigned);
++	THEME_CHECK(ui_random_style_code() != code);
++	for (unsigned i = 0; i < 250; i++) {
++		color_t old = ui_col.bg;
++		ui_app_key(&four);
++		THEME_CHECK(ui_col.bg != old && ui_col.bg != 0);
++		code = ui_random_style_code();
++		THEME_CHECK((code & 0x80000000u) && (code & 0x7fffffffu) % 18u);
++		unsigned bg = (code & 0x7fffffffu) % 18u;
++		seen |= 1u << bg;
++		ui_app_key(&five);
++		THEME_CHECK((ui_random_style_code() & 0x7fffffffu) % 18u == bg);
++		uint32_t n = (ui_random_style_code() & 0x7fffffffu) / 18u;
++		for (unsigned j = 0; j < 6; j++, n /= 18u) inks |= 1u << (n % 18u);
++	}
++	THEME_CHECK(seen == 0x3fffeu && (inks & (1u << 17)));
++	// The same 20-slot save/confirmation stores the background and all 6 inks.
++	code = ui_random_style_code();
++	THEME_CHECK(sim_run("long:ok ok wait:200 expect:screen=home", err, sizeof err));
++	THEME_CHECK(ui_svc_preset_get(1) == code && ui_svc_setting_get(UI_SET_CLASSIC_STYLE) == UI_STYLE_PRESET_FIRST);
++	THEME_CHECK(sim_run("reboot wait:300 expect:screen=home", err, sizeof err));
++	THEME_CHECK(ui_random_style_code() == code);
++	// Short digit still opens Find; holds in menus never recolor; a locked radio ignores both.
++	THEME_CHECK(sim_run("4 wait:200 expect:screen=find", err, sizeof err));
++	ui_app_key(&four); THEME_CHECK(ui_random_style_code() == code);
++	THEME_CHECK(sim_run("back back wait:200 expect:screen=home long:quick wait:200 expect:locked=1", err, sizeof err));
++	ui_app_key(&five); THEME_CHECK(ui_random_style_code() == code);
++	THEME_CHECK(sim_run("long:quick wait:200 expect:locked=0 pttdown wait:200", err, sizeof err));
++	ui_app_key(&four); THEME_CHECK(ui_random_style_code() == code);
++	THEME_CHECK(sim_run("pttup wait:200", err, sizeof err));
++	// A legacy 24-bit palette remains loadable with its exact saved colors.
++	uint32_t legacy = 0xa86420u;
++	THEME_CHECK(ui_svc_preset_write(2, legacy));
++	ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_PRESET_FIRST + 1);
++	THEME_CHECK(ui_random_style_code() == legacy && ui_col.bg == 0);
++	for (uint8_t j = 1; j <= UI_PRESET_COUNT; j++) ui_svc_preset_write(j, 0);
++#if CONFIG_UI_CALLER_FLAG && CONFIG_DMR
++	// Exercise real DMR source IDs and render all five fixture countries in both shortcut modes.
++	const char *rx[] = {
++		"rx:2340001,91,g,M0ABC wait:250 rxend wait:500",
++		"rx:3100001,3100,g,K1ABC wait:250 rxend wait:500",
++		"rx:2620001,262,g,DL1ABC wait:250 rxend wait:500",
++		"rx:2080001,208,g,F4ABC wait:250 rxend wait:500",
++		"rx:4400001,440,g,JA1ABC wait:250 rxend wait:500"
++	};
++	// Use actual random shortcuts; collect white-writing examples and every background once.
++	for (unsigned i = 0; i < 33; i++) {
++		sim_reset(sim_geom_find("240x320i10x5"), SIM_MAP_K);
++		ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++		ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++		if (i < 16) {
++			unsigned attempts = 0;
++			do {
++				ui_app_key(&five);
++				uint32_t n = (ui_random_style_code() & 0x7fffffffu) / 18u;
++				unsigned primary = n % 18u, channel = n / (18u*18u*18u*18u) % 18u;
++				if (primary == 17u || channel == 17u) break;
++			} while (++attempts < 300u);
++			THEME_CHECK(attempts < 300u);
++		} else {
++			unsigned attempts = 0;
++			do { ui_app_key(&four); }
++			while ((ui_random_style_code() & 0x7fffffffu) % 18u != i-15u && ++attempts < 300u);
++			THEME_CHECK(attempts < 300u);
++		}
++		THEME_CHECK(sim_run(rx[(i+2)%5], err, sizeof err));
++		THEME_CHECK(sim_run(rx[(i+1)%5], err, sizeof err));
++		THEME_CHECK(sim_run(rx[i%5], err, sizeof err));
++		int rowh = ui_layout.small->h + 2;
++		int y = gfx_height()-30-3-4-4*rowh;
++		int ax = gfx_width()-6;
++		bool red = false, white = false;
++		for (int yy = y; yy < y+rowh; yy++) for (int xx = ax-36; xx < ax; xx++) {
++			color_t c = gfx_get_pixel(xx,yy);
++			red |= c == RGB565(225,0,36);
++			white |= c == RGB565(255,255,255);
++		}
++		THEME_CHECK(red && (i % 5 == 2 || white));
++		if (dir) {
++			snprintf(path, sizeof path, "%s/%s-%02u.png", dir, i < 16 ? "writing" : "background", i+1);
++			THEME_CHECK(sim_save_png(path, 1));
++		}
++	}
++	THEME_CHECK(sim_run("rx:9991234,91,g wait:250 rxend wait:500", err, sizeof err));
++#endif
++	puts("Random Writing/Background: all 17 backgrounds, white ink, P1/P2 and 4/5 holds, reassignable actions, save/reload, legacy preset, menu/TX/lock safety and real caller flag pixel tests passed.");
++#undef THEME_CHECK
+ }
+ 
+ static void numbered_preset_checks(void)
+@@ -3960,7 +4075,8 @@
+ #endif
+ #if CONFIG_UI_KAWAII && CONFIG_UI_COLOR && CONFIG_UI_BUBBLES
+     #if CONFIG_UI_RANDOM_STYLE && CONFIG_UI_BUBBLE_FONT
+-    if (argc > 1 && !strcmp(argv[1], "--random-style")) { random_shortcut_checks(); random_style_checks(); numbered_preset_checks(); return fails != 0; }
++    if (argc > 1 && !strcmp(argv[1], "--random-background")) { writing_background_checks(); return fails != 0; }
++    if (argc > 1 && !strcmp(argv[1], "--random-style")) { random_shortcut_checks(); random_style_checks(); numbered_preset_checks(); writing_background_checks(); return fails != 0; }
+ #endif
+ #if CONFIG_UI_TX_LAST_HEARD
+     if (argc > 1 && !strcmp(argv[1], "--tx-last-heard")) { tx_last_heard_checks(); return fails != 0; }
+--- /dev/null
++++ b/core/ui/caller_flags.inc
+@@ -0,0 +1,167 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 Digital Analogue Ham (custom changes)
++// Generated by tools/caller_flags.py. Original low-resolution flag art; complex emblems simplified.
++#define CALL_FLAG_W 24
++#define CALL_FLAG_H 14
++static const color_t call_flag_colors[] = { RGB565(0,0,0), RGB565(255,255,255), RGB565(225,0,36), RGB565(0,65,190), RGB565(0,24,94), RGB565(0,155,63), RGB565(255,216,0), RGB565(255,114,0), RGB565(80,168,255), RGB565(0,125,119) };
++static const uint8_t call_flag_runs[] = {
++  // United Kingdom
++  0x02, 0x01, 0x64, 0x11, 0x12, 0x11, 0x64, 0x01, 0x02, 0x11, 0x02, 0x01, 0x44, 0x11, 0x12, 0x11, 0x44, 0x01, 0x02, 0x11, 0x14, 0x01, 0x12, 0x01, 0x24, 0x11, 0x12, 0x11, 0x24, 0x01, 0x12, 0x01, 0x14, 0x34, 0x01, 0x02, 0x01, 0x14, 0x11, 0x12, 0x11, 0x14, 0x01, 0x02, 0x01, 0x34, 0x54, 0x01, 0x02, 0x21, 0x12, 0x21, 0x02, 0x01, 0x54, 0xa1, 0x12, 0xa1, 0xf2, 0x72, 0xf2, 0x72, 0xa1, 0x12, 0xa1, 0x54, 0x01, 0x12, 0x11, 0x12, 0x11, 0x12, 0x01, 0x54, 0x44, 0x01, 0x02, 0x01, 0x04, 0x11, 0x12, 0x11, 0x04, 0x01, 0x02, 0x01, 0x44, 0x24, 0x01, 0x02, 0x01, 0x24, 0x11, 0x12, 0x11, 0x24, 0x01, 0x02, 0x01, 0x24, 0x04, 0x01, 0x12, 0x01, 0x34, 0x11, 0x12, 0x11, 0x34, 0x01, 0x12, 0x01, 0x04, 0x01, 0x02, 0x01, 0x54, 0x11, 0x12, 0x11, 0x54, 0x01, 0x02, 0x01,
++  // United States
++  0x94, 0xd2, 0x04, 0x01, 0x04, 0x01, 0x04, 0x01, 0x04, 0x01, 0x04, 0xe1, 0x94, 0xd2, 0x04, 0x01, 0x04, 0x01, 0x04, 0x01, 0x04, 0x01, 0x04, 0xe1, 0x94, 0xd2, 0x04, 0x01, 0x04, 0x01, 0x04, 0x01, 0x04, 0x01, 0x04, 0xe1, 0x94, 0xd2, 0x04, 0x01, 0x04, 0x01, 0x04, 0x01, 0x04, 0x01, 0x04, 0xe1, 0xf2, 0x72, 0xf1, 0x71, 0xf2, 0x72, 0xf1, 0x71, 0xf2, 0x72, 0xf1, 0x71,
++  // Germany
++  0xf0, 0x70, 0xf0, 0x70, 0xf0, 0x70, 0xf0, 0x70, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf6, 0x76, 0xf6, 0x76, 0xf6, 0x76, 0xf6, 0x76, 0xf6, 0x76,
++  // France
++  0x73, 0x71, 0x72, 0x73, 0x71, 0x72, 0x73, 0x71, 0x72, 0x73, 0x71, 0x72, 0x73, 0x71, 0x72, 0x73, 0x71, 0x72, 0x73, 0x71, 0x72, 0x73, 0x71, 0x72, 0x73, 0x71, 0x72, 0x73, 0x71, 0x72, 0x73, 0x71, 0x72, 0x73, 0x71, 0x72, 0x73, 0x71, 0x72, 0x73, 0x71, 0x72,
++  // Japan
++  0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xb1, 0x02, 0xa1, 0x91, 0x42, 0x81, 0x81, 0x62, 0x71, 0x81, 0x62, 0x71, 0x71, 0x82, 0x61, 0x81, 0x62, 0x71, 0x81, 0x62, 0x71, 0x91, 0x42, 0x81, 0xb1, 0x02, 0xa1, 0xf1, 0x71, 0xf1, 0x71,
++  // Ireland
++  0x75, 0x71, 0x77, 0x75, 0x71, 0x77, 0x75, 0x71, 0x77, 0x75, 0x71, 0x77, 0x75, 0x71, 0x77, 0x75, 0x71, 0x77, 0x75, 0x71, 0x77, 0x75, 0x71, 0x77, 0x75, 0x71, 0x77, 0x75, 0x71, 0x77, 0x75, 0x71, 0x77, 0x75, 0x71, 0x77, 0x75, 0x71, 0x77, 0x75, 0x71, 0x77,
++  // Italy
++  0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72,
++  // Netherlands
++  0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf3, 0x73, 0xf3, 0x73, 0xf3, 0x73, 0xf3, 0x73, 0xf3, 0x73,
++  // Belgium
++  0x70, 0x76, 0x72, 0x70, 0x76, 0x72, 0x70, 0x76, 0x72, 0x70, 0x76, 0x72, 0x70, 0x76, 0x72, 0x70, 0x76, 0x72, 0x70, 0x76, 0x72, 0x70, 0x76, 0x72, 0x70, 0x76, 0x72, 0x70, 0x76, 0x72, 0x70, 0x76, 0x72, 0x70, 0x76, 0x72, 0x70, 0x76, 0x72, 0x70, 0x76, 0x72,
++  // Spain
++  0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf6, 0x76, 0x56, 0x12, 0xf6, 0x56, 0x12, 0xf6, 0x56, 0x12, 0xf6, 0x56, 0x12, 0xf6, 0xf6, 0x76, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72,
++  // Portugal
++  0x95, 0xd2, 0x95, 0xd2, 0x95, 0xd2, 0x95, 0xd2, 0x95, 0x06, 0xc2, 0x75, 0x06, 0x21, 0x06, 0xa2, 0x75, 0x06, 0x01, 0x03, 0x01, 0x06, 0xa2, 0x65, 0x16, 0x01, 0x03, 0x01, 0x16, 0x92, 0x75, 0x06, 0x21, 0x06, 0xa2, 0x75, 0x46, 0xa2, 0x95, 0x06, 0xc2, 0x95, 0xd2, 0x95, 0xd2, 0x95, 0xd2,
++  // Switzerland
++  0xf2, 0x72, 0xf2, 0x72, 0xa2, 0x21, 0x92, 0xa2, 0x21, 0x92, 0xa2, 0x21, 0x92, 0xa2, 0x21, 0x92, 0x62, 0x91, 0x62, 0x62, 0x91, 0x62, 0x62, 0x91, 0x62, 0xa2, 0x21, 0x92, 0xa2, 0x21, 0x92, 0xa2, 0x21, 0x92, 0xa2, 0x21, 0x92, 0xf2, 0x72,
++  // Austria
++  0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72,
++  // Denmark
++  0x72, 0x21, 0xc2, 0x72, 0x21, 0xc2, 0x72, 0x21, 0xc2, 0x72, 0x21, 0xc2, 0x72, 0x21, 0xc2, 0x72, 0x21, 0xc2, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0x72, 0x21, 0xc2, 0x72, 0x21, 0xc2, 0x72, 0x21, 0xc2, 0x72, 0x21, 0xc2, 0x72, 0x21, 0xc2,
++  // Norway
++  0x62, 0x01, 0x24, 0x01, 0xb2, 0x62, 0x01, 0x24, 0x01, 0xb2, 0x62, 0x01, 0x24, 0x01, 0xb2, 0x62, 0x01, 0x24, 0x01, 0xb2, 0x62, 0x01, 0x24, 0x01, 0xb2, 0x71, 0x24, 0xc1, 0xf4, 0x74, 0xf4, 0x74, 0xf4, 0x74, 0x71, 0x24, 0xc1, 0x62, 0x01, 0x24, 0x01, 0xb2, 0x62, 0x01, 0x24, 0x01, 0xb2, 0x62, 0x01, 0x24, 0x01, 0xb2, 0x62, 0x01, 0x24, 0x01, 0xb2,
++  // Sweden
++  0x73, 0x26, 0xc3, 0x73, 0x26, 0xc3, 0x73, 0x26, 0xc3, 0x73, 0x26, 0xc3, 0x73, 0x26, 0xc3, 0x73, 0x26, 0xc3, 0xf6, 0x76, 0xf6, 0x76, 0xf6, 0x76, 0x73, 0x26, 0xc3, 0x73, 0x26, 0xc3, 0x73, 0x26, 0xc3, 0x73, 0x26, 0xc3, 0x73, 0x26, 0xc3,
++  // Finland
++  0x71, 0x24, 0xc1, 0x71, 0x24, 0xc1, 0x71, 0x24, 0xc1, 0x71, 0x24, 0xc1, 0x71, 0x24, 0xc1, 0x71, 0x24, 0xc1, 0xf4, 0x74, 0xf4, 0x74, 0xf4, 0x74, 0x71, 0x24, 0xc1, 0x71, 0x24, 0xc1, 0x71, 0x24, 0xc1, 0x71, 0x24, 0xc1, 0x71, 0x24, 0xc1,
++  // Iceland
++  0x63, 0x01, 0x22, 0x01, 0xb3, 0x63, 0x01, 0x22, 0x01, 0xb3, 0x63, 0x01, 0x22, 0x01, 0xb3, 0x63, 0x01, 0x22, 0x01, 0xb3, 0x63, 0x01, 0x22, 0x01, 0xb3, 0x71, 0x22, 0xc1, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0x71, 0x22, 0xc1, 0x63, 0x01, 0x22, 0x01, 0xb3, 0x63, 0x01, 0x22, 0x01, 0xb3, 0x63, 0x01, 0x22, 0x01, 0xb3, 0x63, 0x01, 0x22, 0x01, 0xb3,
++  // Poland
++  0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72,
++  // Ukraine
++  0xf3, 0x73, 0xf3, 0x73, 0xf3, 0x73, 0xf3, 0x73, 0xf3, 0x73, 0xf3, 0x73, 0xf3, 0x73, 0xf6, 0x76, 0xf6, 0x76, 0xf6, 0x76, 0xf6, 0x76, 0xf6, 0x76, 0xf6, 0x76, 0xf6, 0x76,
++  // Romania
++  0x73, 0x76, 0x72, 0x73, 0x76, 0x72, 0x73, 0x76, 0x72, 0x73, 0x76, 0x72, 0x73, 0x76, 0x72, 0x73, 0x76, 0x72, 0x73, 0x76, 0x72, 0x73, 0x76, 0x72, 0x73, 0x76, 0x72, 0x73, 0x76, 0x72, 0x73, 0x76, 0x72, 0x73, 0x76, 0x72, 0x73, 0x76, 0x72, 0x73, 0x76, 0x72,
++  // Hungary
++  0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf5, 0x75, 0xf5, 0x75, 0xf5, 0x75, 0xf5, 0x75, 0xf5, 0x75,
++  // Bulgaria
++  0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf5, 0x75, 0xf5, 0x75, 0xf5, 0x75, 0xf5, 0x75, 0xf5, 0x75, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72,
++  // Russia
++  0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf3, 0x73, 0xf3, 0x73, 0xf3, 0x73, 0xf3, 0x73, 0xf3, 0x73, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72,
++  // Estonia
++  0xf8, 0x78, 0xf8, 0x78, 0xf8, 0x78, 0xf8, 0x78, 0xf0, 0x70, 0xf0, 0x70, 0xf0, 0x70, 0xf0, 0x70, 0xf0, 0x70, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71,
++  // Latvia
++  0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72,
++  // Lithuania
++  0xf6, 0x76, 0xf6, 0x76, 0xf6, 0x76, 0xf6, 0x76, 0xf5, 0x75, 0xf5, 0x75, 0xf5, 0x75, 0xf5, 0x75, 0xf5, 0x75, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72,
++  // Czech Republic
++  0x03, 0xf1, 0x61, 0x03, 0xf1, 0x61, 0x13, 0xf1, 0x51, 0x33, 0xf1, 0x31, 0x53, 0xf1, 0x11, 0x73, 0xf1, 0x93, 0xd1, 0xb3, 0xb2, 0x93, 0xd2, 0x73, 0xf2, 0x53, 0xf2, 0x12, 0x33, 0xf2, 0x32, 0x13, 0xf2, 0x52, 0x03, 0xf2, 0x62,
++  // Greece
++  0x33, 0x11, 0xf3, 0x13, 0x33, 0x11, 0xf3, 0x13, 0x33, 0x11, 0x33, 0xd1, 0xf1, 0x71, 0x91, 0xd3, 0x33, 0x11, 0x33, 0xd1, 0x33, 0x11, 0x33, 0xd1, 0x33, 0x11, 0xf3, 0x13, 0xf1, 0x71, 0xf1, 0x71, 0xf3, 0x73, 0xf1, 0x71, 0xf1, 0x71, 0xf3, 0x73,
++  // Canada
++  0x52, 0xb1, 0x52, 0x52, 0xb1, 0x52, 0x52, 0xb1, 0x52, 0x52, 0x51, 0x02, 0x41, 0x52, 0x52, 0x51, 0x02, 0x41, 0x52, 0x52, 0x31, 0x02, 0x01, 0x02, 0x01, 0x02, 0x21, 0x52, 0x52, 0x31, 0x42, 0x21, 0x52, 0x52, 0x21, 0x62, 0x11, 0x52, 0x52, 0x41, 0x22, 0x31, 0x52, 0x52, 0x51, 0x02, 0x41, 0x52, 0x52, 0x51, 0x02, 0x41, 0x52, 0x52, 0xb1, 0x52, 0x52, 0xb1, 0x52, 0x52, 0xb1, 0x52,
++  // Australia
++  0x02, 0x01, 0x04, 0x11, 0x12, 0x11, 0x04, 0x01, 0x02, 0xb4, 0x41, 0x12, 0x41, 0x64, 0x01, 0x34, 0xb2, 0x54, 0x21, 0x24, 0xb2, 0x34, 0x01, 0x14, 0x01, 0x34, 0x41, 0x12, 0x41, 0x24, 0x21, 0x54, 0x04, 0x01, 0x02, 0x11, 0x12, 0x11, 0x02, 0x01, 0x44, 0x01, 0x64, 0x01, 0x02, 0x21, 0x12, 0x21, 0x02, 0x01, 0x64, 0x01, 0x34, 0xf4, 0x14, 0x21, 0x24, 0xf4, 0x24, 0x01, 0x14, 0x01, 0x04, 0x54, 0x01, 0xd4, 0x21, 0x44, 0x21, 0x74, 0x01, 0x44, 0x01, 0x04, 0x54, 0x01, 0x74, 0x21, 0x54, 0xf4, 0x01, 0x64, 0xf4, 0x74,
++  // New Zealand
++  0x02, 0x01, 0x04, 0x11, 0x12, 0x11, 0x04, 0x01, 0x02, 0xb4, 0x41, 0x12, 0x41, 0xb4, 0xb2, 0x44, 0x01, 0x54, 0xb2, 0x34, 0x01, 0x02, 0x01, 0x44, 0x41, 0x12, 0x41, 0x44, 0x01, 0x54, 0x04, 0x01, 0x02, 0x11, 0x12, 0x11, 0x02, 0x01, 0x84, 0x01, 0x24, 0x01, 0x02, 0x21, 0x12, 0x21, 0x02, 0x01, 0x64, 0x01, 0x02, 0x01, 0x14, 0xf4, 0x01, 0x24, 0x01, 0x24, 0xe4, 0x01, 0x02, 0x01, 0x54, 0xf4, 0x01, 0x64, 0xf4, 0x24, 0x01, 0x34, 0xf4, 0x14, 0x01, 0x02, 0x01, 0x24, 0xf4, 0x24, 0x01, 0x34, 0xf4, 0x74,
++  // China
++  0xf2, 0x72, 0xf2, 0x72, 0x72, 0x06, 0xe2, 0x32, 0x06, 0xf2, 0x22, 0x22, 0x26, 0x32, 0x06, 0xc2, 0x32, 0x06, 0xf2, 0x22, 0x92, 0x06, 0xc2, 0xf2, 0x72, 0x72, 0x06, 0xe2, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72,
++  // India
++  0xf7, 0x77, 0xf7, 0x77, 0xf7, 0x77, 0xf7, 0x77, 0xf7, 0x77, 0xb1, 0x03, 0xa1, 0xa1, 0x23, 0x91, 0x91, 0x13, 0x01, 0x13, 0x81, 0xa1, 0x23, 0x91, 0xb1, 0x03, 0xa1, 0xf5, 0x75, 0xf5, 0x75, 0xf5, 0x75, 0xf5, 0x75,
++  // Brazil
++  0xf5, 0x75, 0xf5, 0x75, 0xf5, 0x75, 0x95, 0x16, 0x03, 0x06, 0x95, 0x75, 0x16, 0x43, 0x06, 0x75, 0x55, 0x26, 0x63, 0x16, 0x55, 0x35, 0x46, 0x61, 0x36, 0x35, 0x15, 0x56, 0x83, 0x46, 0x15, 0x35, 0x46, 0x63, 0x36, 0x35, 0x55, 0x26, 0x63, 0x16, 0x55, 0x75, 0x16, 0x43, 0x06, 0x75, 0x95, 0x16, 0x03, 0x06, 0x95, 0xf5, 0x75, 0xf5, 0x75,
++  // Argentina
++  0xf8, 0x78, 0xf8, 0x78, 0xf8, 0x78, 0xf8, 0x78, 0xf8, 0x78, 0xf1, 0x71, 0xb1, 0x06, 0xa1, 0xa1, 0x26, 0x91, 0xb1, 0x06, 0xa1, 0xf8, 0x78, 0xf8, 0x78, 0xf8, 0x78, 0xf8, 0x78, 0xf8, 0x78,
++  // Chile
++  0x73, 0xf1, 0x73, 0xf1, 0x33, 0x01, 0x23, 0xf1, 0x23, 0x21, 0x13, 0xf1, 0x33, 0x01, 0x23, 0xf1, 0x73, 0xf1, 0x73, 0xf1, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72,
++  // Mexico
++  0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x31, 0x17, 0x11, 0x72, 0x75, 0x21, 0x05, 0x17, 0x11, 0x72, 0x75, 0x21, 0x15, 0x21, 0x72, 0x75, 0x21, 0x15, 0x21, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72, 0x75, 0x71, 0x72,
++  // Turkey
++  0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0x82, 0x01, 0xd2, 0x62, 0x31, 0xc2, 0x52, 0x21, 0xe2, 0x52, 0x21, 0x62, 0x01, 0x62, 0x42, 0x21, 0x62, 0x21, 0x52, 0x52, 0x21, 0x62, 0x01, 0x62, 0x52, 0x21, 0xe2, 0x62, 0x31, 0xc2, 0x82, 0x01, 0xd2, 0xf2, 0x72, 0xf2, 0x72,
++  // South Africa
++  0x25, 0xf2, 0x42, 0x25, 0xf2, 0x42, 0x11, 0x25, 0xf2, 0x22, 0x00, 0x26, 0x25, 0xf2, 0x02, 0x20, 0x26, 0x25, 0xe2, 0x40, 0x26, 0x25, 0x02, 0xb5, 0x60, 0x26, 0xd5, 0x80, 0x26, 0xb5, 0x60, 0x26, 0xd5, 0x40, 0x26, 0x25, 0xc3, 0x20, 0x26, 0x25, 0xe3, 0x00, 0x26, 0x25, 0xf3, 0x03, 0x11, 0x25, 0xf3, 0x23, 0x25, 0xf3, 0x43,
++  // South Korea
++  0xf1, 0x71, 0xf1, 0x71, 0x11, 0x10, 0xe1, 0x10, 0x21, 0x21, 0x10, 0x61, 0x02, 0x61, 0x10, 0x11, 0x31, 0x10, 0x31, 0x42, 0x51, 0x10, 0x01, 0x81, 0x62, 0x71, 0x81, 0x62, 0x71, 0x71, 0x83, 0x61, 0x81, 0x63, 0x71, 0x81, 0x63, 0x71, 0x11, 0x10, 0x51, 0x43, 0x31, 0x10, 0x21, 0x21, 0x10, 0x61, 0x03, 0x61, 0x10, 0x11, 0x31, 0x10, 0xe1, 0x10, 0x01, 0xf1, 0x71,
++  // Singapore
++  0x42, 0x01, 0xf2, 0x12, 0x22, 0x21, 0x02, 0x11, 0xe2, 0x22, 0x11, 0x32, 0x01, 0xd2, 0x12, 0x11, 0x62, 0x01, 0xb2, 0x22, 0x11, 0xf2, 0x22, 0x22, 0x21, 0x02, 0x11, 0x02, 0x01, 0xc2, 0x42, 0x01, 0xf2, 0x12, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71,
++  // Indonesia
++  0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71, 0xf1, 0x71,
++  // Thailand
++  0xf2, 0x72, 0xf2, 0x72, 0xf1, 0x71, 0xf1, 0x71, 0xf3, 0x73, 0xf3, 0x73, 0xf3, 0x73, 0xf3, 0x73, 0xf3, 0x73, 0xf1, 0x71, 0xf1, 0x71, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72,
++  // Philippines
++  0x01, 0xf3, 0x63, 0x01, 0xf3, 0x63, 0x11, 0xf3, 0x53, 0x31, 0xf3, 0x33, 0x51, 0xf3, 0x13, 0x71, 0xf3, 0x31, 0x06, 0x41, 0xd3, 0x21, 0x26, 0x51, 0xb2, 0x31, 0x06, 0x41, 0xd2, 0x71, 0xf2, 0x51, 0xf2, 0x12, 0x31, 0xf2, 0x32, 0x11, 0xf2, 0x52, 0x01, 0xf2, 0x62,
++  // Pakistan
++  0x51, 0xf5, 0x15, 0x51, 0xf5, 0x15, 0x51, 0xf5, 0x15, 0x51, 0x75, 0x01, 0x35, 0x01, 0x35, 0x51, 0x55, 0x11, 0x35, 0x21, 0x25, 0x51, 0x45, 0x21, 0x45, 0x01, 0x35, 0x51, 0x45, 0x11, 0xa5, 0x51, 0x35, 0x31, 0x95, 0x51, 0x45, 0x21, 0x95, 0x51, 0x45, 0x41, 0x05, 0x01, 0x55, 0x51, 0x55, 0x41, 0x65, 0x51, 0x75, 0x01, 0x85, 0x51, 0xf5, 0x15, 0x51, 0xf5, 0x15,
++  // Israel
++  0xf1, 0x71, 0xf1, 0x71, 0xf3, 0x73, 0xf3, 0x73, 0xb1, 0x03, 0xa1, 0xf1, 0x71, 0xa1, 0x03, 0x01, 0x03, 0x91, 0x91, 0x03, 0x21, 0x03, 0x81, 0xa1, 0x03, 0x01, 0x03, 0x91, 0xf1, 0x71, 0xf3, 0x73, 0xf3, 0x73, 0xf1, 0x71, 0xf1, 0x71,
++  // Hong Kong
++  0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72, 0xb2, 0x01, 0xa2, 0xa2, 0x21, 0x92, 0x82, 0x01, 0x12, 0x01, 0x12, 0x01, 0x72, 0x72, 0x21, 0x22, 0x21, 0x62, 0x82, 0x01, 0x42, 0x01, 0x72, 0x92, 0x01, 0x22, 0x01, 0x82, 0x82, 0x21, 0x02, 0x21, 0x72, 0x92, 0x01, 0x22, 0x01, 0x82, 0xf2, 0x72, 0xf2, 0x72, 0xf2, 0x72,
++};
++static const uint16_t call_flag_offsets[] = { 0, 124, 184, 212, 254, 291, 333, 375, 403, 445, 477, 524, 563, 591, 630, 687, 726, 765, 822, 850, 878, 920, 948, 976, 1004, 1032, 1060, 1088, 1125, 1165, 1227, 1311, 1393, 1431, 1466, 1521, 1552, 1586, 1637, 1680, 1733, 1792, 1840, 1868, 1896, 1939, 1998, 2036 };
++static const struct { uint16_t mcc; uint8_t flag; } call_flag_mcc[] = {
++  { 202, 28 }, // Greece
++  { 204, 7 }, // Netherlands
++  { 206, 8 }, // Belgium
++  { 208, 3 }, // France
++  { 214, 9 }, // Spain
++  { 216, 21 }, // Hungary
++  { 222, 6 }, // Italy
++  { 226, 20 }, // Romania
++  { 228, 11 }, // Switzerland
++  { 230, 27 }, // Czech Republic
++  { 232, 12 }, // Austria
++  { 234, 0 }, // United Kingdom
++  { 235, 0 }, // United Kingdom
++  { 238, 13 }, // Denmark
++  { 240, 15 }, // Sweden
++  { 242, 14 }, // Norway
++  { 244, 16 }, // Finland
++  { 246, 26 }, // Lithuania
++  { 247, 25 }, // Latvia
++  { 248, 24 }, // Estonia
++  { 250, 23 }, // Russia
++  { 255, 19 }, // Ukraine
++  { 260, 18 }, // Poland
++  { 262, 2 }, // Germany
++  { 268, 10 }, // Portugal
++  { 272, 5 }, // Ireland
++  { 274, 17 }, // Iceland
++  { 284, 22 }, // Bulgaria
++  { 286, 38 }, // Turkey
++  { 302, 29 }, // Canada
++  { 310, 1 }, // United States
++  { 311, 1 }, // United States
++  { 312, 1 }, // United States
++  { 313, 1 }, // United States
++  { 314, 1 }, // United States
++  { 315, 1 }, // United States
++  { 316, 1 }, // United States
++  { 334, 37 }, // Mexico
++  { 404, 33 }, // India
++  { 405, 33 }, // India
++  { 406, 33 }, // India
++  { 410, 45 }, // Pakistan
++  { 425, 46 }, // Israel
++  { 440, 4 }, // Japan
++  { 441, 4 }, // Japan
++  { 450, 40 }, // South Korea
++  { 454, 47 }, // Hong Kong
++  { 460, 32 }, // China
++  { 461, 32 }, // China
++  { 505, 30 }, // Australia
++  { 510, 42 }, // Indonesia
++  { 515, 44 }, // Philippines
++  { 520, 43 }, // Thailand
++  { 525, 41 }, // Singapore
++  { 530, 31 }, // New Zealand
++  { 655, 39 }, // South Africa
++  { 722, 35 }, // Argentina
++  { 724, 34 }, // Brazil
++  { 730, 36 }, // Chile
++};
+--- /dev/null
++++ b/tools/caller_flags.py
+@@ -0,0 +1,139 @@
++# SPDX-License-Identifier: MIT
++# Copyright (c) 2026 The RadioFoundry Authors
++# Copyright (c) 2026 Digital Analogue Ham (custom changes)
++"""Generate small original pixel representations of selected national flags.
++DMR uses ITU-T E.212 MCC prefixes (BrandMeister, 2018):
++https://news.brandmeister.network/using-correctly-formatted-user-mcc-id-on-brandmeister/
++The pixels are drawn here from national flag patterns, not copied from other firmware.
++"""
++from pathlib import Path
++W,H=24,14
++K,WH,R,B,N,G,Y,O,L,C=range(10)
++palette=[(0,0,0),(255,255,255),(225,0,36),(0,65,190),(0,24,94),(0,155,63),(255,216,0),(255,114,0),(80,168,255),(0,125,119)]
++flags=[]
++def make(name, codes, bg):
++    a=[[bg]*W for _ in range(H)]
++    flags.append((name,codes,a))
++    return a
++def rect(a,x,y,w,h,c):
++    for yy in range(max(0,y),min(H,y+h)):
++        for xx in range(max(0,x),min(W,x+w)): a[yy][xx]=c
++def bars(a,colors,vertical=False):
++    size=W if vertical else H
++    for i,c in enumerate(colors):
++        lo=i*size//len(colors); hi=(i+1)*size//len(colors)
++        rect(a,lo,0,hi-lo,H,c) if vertical else rect(a,0,lo,W,hi-lo,c)
++def circle(a,x,y,r,c):
++    for yy in range(H):
++        for xx in range(W):
++            if (xx-x)**2+(yy-y)**2<=r*r: a[yy][xx]=c
++def star(a,x,y,c):
++    rect(a,x-1,y,3,1,c);rect(a,x,y-1,1,3,c)
++def union(a,x=0,y=0,w=W,h=H):
++    rect(a,x,y,w,h,N)
++    for yy in range(h):
++        for xx in range(w):
++            d=min(abs(xx*h-yy*w),abs((w-1-xx)*h-yy*w))
++            if d<=w: a[y+yy][x+xx]=WH
++            if d<=w//3: a[y+yy][x+xx]=R
++    rect(a,x,y+h//2-2,w,4,WH); rect(a,x+w//2-3,y,6,h,WH)
++    rect(a,x,y+h//2-1,w,2,R); rect(a,x+w//2-1,y,2,h,R)
++def nordic(name,codes,bg,c,border=None):
++    a=make(name,codes,bg)
++    if border is not None:
++        rect(a,7,0,5,H,border);rect(a,0,5,W,5,border)
++    rect(a,8,0,3,H,c);rect(a,0,6,W,3,c)
++def tri(name,codes,colors,vertical=False):
++    a=make(name,codes,colors[0]);bars(a,colors,vertical)
++# Original simplified pixel flags; detailed seals and stars are necessarily stylized at this resolution.
++a=make('United Kingdom',[234,235],N);union(a)
++a=make('United States',list(range(310,317)),WH)
++for yy in range(13): rect(a,0,yy,W,1,R if yy%2==0 else WH)
++rect(a,0,0,10,8,N)
++for yy in (1,3,5,7):
++    for xx in (1,3,5,7,9): rect(a,xx,yy,1,1,WH)
++tri('Germany',[262],[K,R,Y]);tri('France',[208],[B,WH,R],True)
++a=make('Japan',[440,441],WH);circle(a,12,7,4,R)
++tri('Ireland',[272],[G,WH,O],True);tri('Italy',[222],[G,WH,R],True)
++tri('Netherlands',[204],[R,WH,B]);tri('Belgium',[206],[K,Y,R],True)
++a=make('Spain',[214],R);rect(a,0,4,W,6,Y);rect(a,6,5,2,4,R)
++a=make('Portugal',[268],R);rect(a,0,0,10,H,G);circle(a,10,7,3,Y);rect(a,9,5,3,4,WH);rect(a,10,6,1,2,B)
++a=make('Switzerland',[228],R);rect(a,7,6,10,3,WH);rect(a,11,2,3,11,WH)
++tri('Austria',[232],[R,WH,R]);nordic('Denmark',[238],R,WH);nordic('Norway',[242],R,N,WH)
++nordic('Sweden',[240],B,Y);nordic('Finland',[244],WH,N);nordic('Iceland',[274],B,R,WH)
++tri('Poland',[260],[WH,R]);tri('Ukraine',[255],[B,Y]);tri('Romania',[226],[B,Y,R],True)
++tri('Hungary',[216],[R,WH,G]);tri('Bulgaria',[284],[WH,G,R]);tri('Russia',[250],[WH,B,R])
++tri('Estonia',[248],[L,K,WH]);tri('Latvia',[247],[R,WH,R]);tri('Lithuania',[246],[Y,G,R])
++a=make('Czech Republic',[230],WH);rect(a,0,7,W,7,R)
++for yy in range(H): rect(a,0,yy,max(1,12-abs(yy-7)*2),1,B)
++a=make('Greece',[202],B)
++for yy in range(H): rect(a,0,yy,W,1,WH if yy*9//H%2 else B)
++rect(a,0,0,10,8,B);rect(a,0,3,10,2,WH);rect(a,4,0,2,8,WH)
++a=make('Canada',[302],WH);rect(a,0,0,6,H,R);rect(a,18,0,6,H,R)
++for y,line in enumerate(['...#...','...#...','.#.#.#.','.#####.','#######','..###..','...#...','...#...'],3):
++    for x,ch in enumerate(line,9):
++        if ch=='#':rect(a,x,y,1,1,R)
++a=make('Australia',[505],N);union(a,0,0,12,7)
++for x,y in [(6,10),(16,4),(19,7),(16,11),(22,9),(19,2)]:star(a,x,y,WH)
++a=make('New Zealand',[530],N);union(a,0,0,12,7)
++for x,y in [(17,3),(20,6),(16,8),(19,11)]:star(a,x,y,WH);rect(a,x,y,1,1,R)
++a=make('China',[460,461],R);star(a,4,4,Y)
++for x,y in [(8,2),(10,4),(10,6),(8,8)]:rect(a,x,y,1,1,Y)
++a=make('India',[404,405,406],WH);rect(a,0,0,W,5,O);rect(a,0,10,W,4,G);circle(a,12,7,2,B);rect(a,12,7,1,1,WH)
++a=make('Brazil',[724],G)
++for yy in range(H):rect(a,abs(yy-7)*2+2,yy,max(0,20-abs(yy-7)*4),1,Y)
++circle(a,12,7,4,B);rect(a,9,6,7,1,WH)
++a=make('Argentina',[722],L);rect(a,0,5,W,4,WH);circle(a,12,7,1,Y)
++a=make('Chile',[730],WH);rect(a,0,7,W,7,R);rect(a,0,0,8,7,B);star(a,4,3,WH)
++a=make('Mexico',[334],WH);rect(a,0,0,8,H,G);rect(a,16,0,8,H,R);rect(a,11,6,2,3,G);rect(a,12,5,2,2,O)
++a=make('Turkey',[286],R);circle(a,9,7,4,WH);circle(a,11,7,3,R);star(a,16,7,WH)
++a=make('South Africa',[655],R);rect(a,0,7,W,7,B)
++for yy in range(H):
++    edge=max(0,12-abs(yy-7)*2)
++    rect(a,0,yy,edge,1,Y if edge>2 else WH)
++    rect(a,0,yy,max(0,edge-3),1,K)
++    rect(a,edge,yy,max(0,3),1,G)
++rect(a,12,5,12,4,G)
++a=make('South Korea',[450],WH);circle(a,12,7,4,B)
++for yy in range(3,7):
++    for xx in range(W):
++        if (xx-12)**2+(yy-7)**2<=16:a[yy][xx]=R
++for x,y in [(2,2),(19,2),(2,10),(19,10)]:
++    for i in range(3):rect(a,x+i,y+i,2,1,K)
++a=make('Singapore',[525],WH);rect(a,0,0,W,7,R);circle(a,5,3,3,WH);circle(a,6,3,2,R)
++for x,y in [(9,2),(11,3),(10,5),(8,5),(8,1)]:rect(a,x,y,1,1,WH)
++tri('Indonesia',[510],[R,WH]);tri('Thailand',[520],[R,WH,B,B,WH,R])
++a=make('Philippines',[515],B);rect(a,0,7,W,7,R)
++for yy in range(H):rect(a,0,yy,max(1,12-abs(yy-7)*2),1,WH)
++star(a,4,7,Y)
++a=make('Pakistan',[410],G);rect(a,0,0,6,H,WH);circle(a,14,7,4,WH);circle(a,16,6,3,G);star(a,19,4,WH)
++a=make('Israel',[425],WH);rect(a,0,2,W,2,B);rect(a,0,10,W,2,B)
++for x,y in [(12,4),(10,7),(14,7),(12,10),(11,6),(13,6),(11,8),(13,8)]:rect(a,x,y,1,1,B)
++a=make('Hong Kong',[454],R)
++for x,y in [(12,4),(15,6),(14,9),(10,9),(9,6)]:circle(a,x,y,1,WH)
++# Match 7-digit source ID only, not destination TG or repeater IDs.
++out=['// SPDX-License-Identifier: MIT','// Copyright (c) 2026 The RadioFoundry Authors','// Copyright (c) 2026 Digital Analogue Ham (custom changes)',
++     '// Generated by tools/caller_flags.py. Original low-resolution flag art; complex emblems simplified.',
++     '#define CALL_FLAG_W 24','#define CALL_FLAG_H 14',
++     'static const color_t call_flag_colors[] = { '+', '.join('RGB565(%d,%d,%d)'%p for p in palette)+' };',
++     'static const uint8_t call_flag_runs[] = {']
++offset=0; offsets=[]; mapping=[]
++for name,codes,a in flags:
++    offsets.append(offset)
++    for c in codes:mapping.append((c,len(offsets)-1,name))
++    data=[]
++    for row in a:
++        i=0
++        while i<W:
++            n=1
++            while i+n<W and n<16 and row[i+n]==row[i]:n+=1
++            data.append((n-1)*16+row[i]);i+=n
++    out.append('  // '+name)
++    out.append('  '+', '.join('0x%02x'%v for v in data)+',')
++    offset+=len(data)
++out.extend(['};','static const uint16_t call_flag_offsets[] = { '+', '.join(str(x) for x in offsets)+' };',
++            'static const struct { uint16_t mcc; uint8_t flag; } call_flag_mcc[] = {'])
++for c,i,name in sorted(mapping):out.append('  { %d, %d }, // %s'%(c,i,name))
++out.extend(['};',''])
++Path('core/ui/caller_flags.inc').write_text('\n'.join(out))
++print(len(flags),'flags,',len(mapping),'MCC entries,',offset,'RLE bytes')

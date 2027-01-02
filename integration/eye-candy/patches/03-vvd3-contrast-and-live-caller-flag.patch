@@ -1,0 +1,573 @@
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -113,6 +113,8 @@
+ static color_t random_ink[ROLE_COUNT], random_paper;
+ static uint32_t random_code;
+ static uint32_t palette_rng = 0xa31e5c79u;
++// Draw without replacement so every vivid background (including black) is visited.
++static uint32_t background_remaining;
+ static const color_t vivid[PALETTE_RADIX] = {
+ 	RGB565(0,0,0),
+ 	RGB565(255,0,0),
+@@ -222,9 +224,20 @@
+ 	if (!palette_rng) palette_rng = 0xa31e5c79u;
+ 	uint8_t paper = palette_index(random_paper), roles[ROLE_COUNT];
+ 	if (background) {
+-		uint8_t next = 1u + palette_next() % 17u;
+-		if (next == paper) next = next % 17u + 1u;
+-		paper = next;
++		uint32_t eligible = background_remaining & ~(1u << paper);
++		if (!eligible) {
++			background_remaining = (1u << PALETTE_RADIX) - 1u;
++			eligible = background_remaining & ~(1u << paper);
++		}
++		uint8_t count = 0;
++		for (unsigned i = 0; i < PALETTE_RADIX; i++)
++			if (eligible & (1u << i)) count++;
++		unsigned pick = palette_next() % count;
++		for (uint8_t i = 0; i < PALETTE_RADIX; i++) {
++			if (!(eligible & (1u << i))) continue;
++			if (pick-- == 0) { paper = i; break; }
++		}
++		background_remaining &= ~(1u << paper);
+ 	}
+ 	uint32_t used = 0;
+ 	for (unsigned i = 0; i < ROLE_COUNT; i++) {
+@@ -1149,6 +1162,10 @@
+ 		break;
+ 	case RS_TX_DENIED: word = TR(TOP_STATE_NO_TX, "NO TX"); pbg = ui_col.warn; pfg = colored_pill_fg(); break;
+ 	default: break;
++	}
++	if (random_style() && st == RS_IDLE) {
++		pbg = ui_col.fg;
++		pfg = ui_col.bg;
+ 	}
+ 	if (gfx_bpp() == 1)
+ 		pfg = ui_col.pill_fg;
+@@ -6399,10 +6416,6 @@
+ 			vfg = fg;
+ 		}
+ 		int x = 1, inset = kawaii() ? 8 : 0;
+-		if (random_style() && focus && !(it.flags & UI_ITEM_EDIT)) {
+-			gfx_fill(1, ry + 1, 2, row_h - 2, STYLE_TEXT);
+-			x = 5;
+-		}
+ #if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && !CONFIG_UI_BUBBLE_FONT
+ 		if (compact) {
+ 			kawaii_card(2, ry + 1, w - 4, row_h - 2, focus ?
+@@ -6412,6 +6425,10 @@
+ 			x = inset = 4;
+ 		}
+ #endif
++		if (random_style() && focus && !(it.flags & UI_ITEM_EDIT)) {
++			gfx_fill(3, ry + 3, 3, row_h - 6, STYLE_TEXT);
++			x = 8;
++		}
+ #if CONFIG_UI_KAWAII
+ 		if (kawaii()) {
+ 			kawaii_card(2, ry + 2, w - 4, row_h - 4,
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -169,6 +169,7 @@
+ #endif
+ 			cu_p.sel_line = STYLE_TEXT;
+ 			cu_p.ink = cu_p.dim = STYLE_TEXT;
++			cu_p.rxink = CU_BG; // guaranteed contrast with the randomized signal fill
+ 			cu_p.line = RGB565(160, 160, 160);
+ 		}
+ 		break;
+@@ -221,9 +222,13 @@
+ }
+ 
+ // A bubble: the selected one gets a border in styles that have one
+-static void cu_bubble_sel(int x, int y, int w, int h, int r, color_t bg)
+-{
+-	if (bg == CU_SEL && cu_p.sel_line != 0)
++static void cu_bubble_sel(int x, int y, int w, int h, int r, color_t bg, bool focus)
++{
++	// Random backgrounds deliberately share a canvas color. Focus is an explicit
++	// state, and black is a valid, high-contrast border rather than an absent one.
++	if (focus && random_style())
++		cu_bubble_outline(x, y, w, h, r, 3, CU_TAN, bg);
++	else if (focus && bg == CU_SEL && cu_p.sel_line != 0)
+ 		cu_bubble_outline(x, y, w, h, r, 2, cu_p.sel_line, bg);
+ 	else
+ 		cu_bubble(x, y, w, h, r, bg);
+@@ -559,7 +564,11 @@
+ 	if (pw < 46)
+ 		pw = 46;
+ 	int px = CU_STRIP_X_PAD + 5;
+-	if (idle) {
++	if (idle && random_style()) {
++		// Inverse text and fill guarantee that the word is readable, including black ink.
++		cu_bubble(px, CU_STRIP_Y + 4, pw, 24, 5, CU_TAN);
++		cu_text(f, px + pw / 2, cy, word, CU_BG, CU_CENTER, pw);
++	} else if (idle) {
+ 		cu_bubble_outline(px, CU_STRIP_Y + 4, pw, 24, 5, 2, CU_TAN, CU_BOX);
+ 		cu_text(f, px + pw / 2, cy, word, CU_TAN, CU_CENTER, pw);
+ 	} else {
+@@ -795,13 +804,61 @@
+ 
+ // The first three digits of a registered seven-digit amateur DMR source ID are the MCC.
+ // The issuing country is not necessarily the caller's current physical location.
+-static int cu_country_flag(uint32_t src)
+-{
+-	if (src < 1000000u || src > 9999999u) return -1;
+-	uint16_t mcc = (uint16_t)(src / 10000u);
++static int cu_flag_mcc(uint16_t mcc)
++{
+ 	for (unsigned i = 0; i < sizeof call_flag_mcc / sizeof call_flag_mcc[0]; i++)
+ 		if (call_flag_mcc[i].mcc == mcc) return call_flag_mcc[i].flag;
+ 	return -1;
++}
++
++// Some DMR registrations use extra international ID blocks rather than their
++// national MCC. Use only recognizable amateur callsign prefixes as a fallback;
++// arbitrary labels and portable slash calls are not reliable country evidence.
++// Prefix assignments: ITU Radio Regulations Appendix 42.
++static int cu_country_flag(uint32_t src, const char *name)
++{
++	int flag = src >= 1000000u && src <= 9999999u ?
++		cu_flag_mcc((uint16_t)(src / 10000u)) : -1;
++	if (flag >= 0) return flag;
++	const char *p = name;
++	while (*p == ' ' || *p == '\t') p++;
++	char a = p[0], b = a ? p[1] : 0;
++	if (a >= 'a' && a <= 'z') a -= 'a' - 'A';
++	if (b >= 'a' && b <= 'z') b -= 'a' - 'A';
++	bool digit = false, suffix = false;
++	for (; *p && *p != ' ' && *p != '\t'; p++) {
++		char c = *p;
++		if (c >= '0' && c <= '9') { digit = true; suffix = false; }
++		else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) suffix = digit;
++		else return -1;
++	}
++	if (!digit || !suffix) return -1;
++	// These are unambiguous national allocations among conventional amateur prefixes.
++	uint16_t mcc = 0;
++	if (a == 'K' || a == 'N' || a == 'W' || (a == 'A' && b >= 'A' && b <= 'L')) mcc = 310;
++	else if (a == 'I') mcc = 222;
++	else if ((a == 'V' || a == 'A') && b >= 'T' && b <= 'W') mcc = 404;
++	else if (a == 'G' || a == 'M' || (a == '2' && (b == 'E' || b == 'M' || b == 'W' || b == 'I' || b == 'D' || b == 'J' || b == 'U' || b == 'G'))) mcc = 234;
++	else if (a == 'F') mcc = 208;
++	else if (a == 'D' && b >= 'A' && b <= 'R') mcc = 262;
++	else if (a == 'V' && b >= 'A' && b <= 'G') mcc = 302;
++	else if (a == 'V' && b >= 'H' && b <= 'N') mcc = 505;
++	else if (a == 'Z' && b >= 'K' && b <= 'M') mcc = 530;
++	else if (a == 'J' && b >= 'A' && b <= 'S') mcc = 440;
++	else if (a == 'P' && b >= 'A' && b <= 'I') mcc = 204;
++	else if (a == 'O' && b == 'N') mcc = 206;
++	else if (a == 'E' && b >= 'A' && b <= 'H') mcc = 214;
++	else if (a == 'C' && (b == 'T' || b == 'U')) mcc = 268;
++	else if (a == 'S' && b >= 'N' && b <= 'R') mcc = 260;
++	else if (a == 'H' && b == 'B') mcc = 228;
++	else if (a == 'O' && b == 'E') mcc = 232;
++	else if (a == 'S' && b >= 'A' && b <= 'M') mcc = 240;
++	else if (a == 'L' && b >= 'A' && b <= 'N') mcc = 242;
++	else if (a == 'O' && b == 'H') mcc = 244;
++	else if (a == 'E' && b == 'I') mcc = 272;
++	else if (a == 'Z' && b == 'S') mcc = 655;
++	else if (a == 'T' && b == 'A') mcc = 286;
++	return mcc ? cu_flag_mcc(mcc) : -1;
+ }
+ static void cu_flag_reserve(int flag)
+ {
+@@ -819,15 +876,12 @@
+ 	}
+ }
+ #define CU_FLAG_W 36
+-static void cu_flag_draw(int x, int cy, int rowh, int flag)
+-{
+-	int h = rowh > 19 ? 18 : rowh - 2;
++#define CU_FLAG_GAP 8
++static void cu_flag_draw(int x, int cy, int flag)
++{
++	int h = 21;
+ 	int y = cy - h / 2;
+-	if (flag < 0) {
+-		gfx_rect(x, y, CU_FLAG_W, h, CU_HEARD);
+-		cu_text(ui_layout.small, x + CU_FLAG_W / 2, cy, "?", CU_HEARD, CU_CENTER, CU_FLAG_W);
+-		return;
+-	}
++	if (flag < 0) return; // leave the flag space blank, not a question mark
+ 	const uint8_t *p = call_flag_runs + call_flag_offsets[flag];
+ 	for (int py = 0; py < CALL_FLAG_H; py++) {
+ 		for (int px = 0; px < CALL_FLAG_W;) {
+@@ -841,20 +895,7 @@
+ 	}
+ 	gfx_rect(x-1, y-1, CU_FLAG_W+2, h+2, CU_HEARD);
+ }
+-static void cu_flag_reserve_latest(const radio_view_t *v, int rows)
+-{
+-	if (v->ch.mode != RADIO_MODE_DMR) return;
+-	int n = 0;
+-	for (uint8_t i = 0; i < ui_recent_count() && n < rows; i++) {
+-		const ui_recent_t *r = ui_recent_get(i);
+-		if (!r || r->mode != RADIO_MODE_DMR || r->channel != ui_recent_channel(v)) continue;
+-		n++;
+-		if (!r->out) {
+-			cu_flag_reserve(cu_country_flag(r->src));
+-			return;
+-		}
+-	}
+-}
++
+ #endif
+ 
+ // The rows under the main bubble: the last calls heard, newest first. Where the radio keeps no list (an air mode) the
+@@ -864,9 +905,6 @@
+ 	const font_t *f = ui_layout.small;
+ 	color_t hc = CU_HEARD;	// the list sits on the canvas between bubbles
+ 	int w = gfx_width(), rowh = f->h + 2, n = 0;
+-#if CONFIG_UI_CALLER_FLAG && CONFIG_DMR
+-	bool flagged = false;
+-#endif
+ 	cu_heard_buf_t *frame = &cu_buf.page.heard;
+ 	sbuf_t b;
+ 	if (v->ch.mode == RADIO_MODE_DMR) {
+@@ -895,17 +933,8 @@
+ 			cu_age(frame->aged, sizeof frame->aged, s->now_ms - r->ms, true);
+ 			// the age gives up its "AGO" before it runs into the talkgroup
+ 			const char *shown = col2 + cu_tw(f, frame->mid) + 8 + cu_tw(f, frame->aged) <= ax ? frame->aged : frame->age;
+-#if CONFIG_UI_CALLER_FLAG && CONFIG_DMR
+-			if (!r->out && !flagged) {
+-				cu_flag_draw(ax - CU_FLAG_W, cy, rowh, cu_country_flag(r->src));
+-				cu_text(f, col2, cy, frame->mid, semantic_style() ? STYLE_TG : hc, CU_LEFT, ax-col2-CU_FLAG_W-4);
+-				flagged = true;
+-			} else
+-#endif
+-			{
+-				cu_text(f, ax, cy, shown, hc, CU_RIGHT, w / 3);
+-				cu_text(f, col2, cy, frame->mid, semantic_style() ? STYLE_TG : hc, CU_LEFT, ax - col2 - cu_tw(f, shown) - 6);
+-			}
++			cu_text(f, ax, cy, shown, hc, CU_RIGHT, w / 3);
++			cu_text(f, col2, cy, frame->mid, semantic_style() ? STYLE_TG : hc, CU_LEFT, ax - col2 - cu_tw(f, shown) - 6);
+ 			cu_text(f, 6, cy, frame->up, r->out ? hc : caller_ink(hc), CU_LEFT, col2 - 10);
+ 			n++;
+ 		}
+@@ -1100,7 +1129,8 @@
+ 		sb_u32(&b, rx ? v->dmr.rx_cc : v->dmr.cc, 1);
+ 		if (rx) {
+ 			// src_name is cut at 16 characters, which loses the city: ask for the ID database's whole text
+-			cu_split_caller(ui_svc_dmr_caller_text(v->dmr.call.src, frame->buf, sizeof frame->buf) ? frame->buf : v->dmr.call.src_name,
++			cu_split_caller(ui_svc_dmr_caller_text(v->dmr.call.src, frame->buf, sizeof frame->buf) ? frame->buf :
++					v->dmr.call.src_name[0] ? v->dmr.call.src_name : v->dmr.alias,
+ 					v->dmr.call.src, frame->call, sizeof frame->call, frame->rest, sizeof frame->rest);
+ 			// "NAME CITY STATE COUNTRY": the first word is the name, the rest is where they are
+ 			char *sp = strchr(frame->rest, ' ');
+@@ -1141,12 +1171,18 @@
+ 
+ 	gfx_clear(CU_BG);
+ #if CONFIG_UI_CALLER_FLAG && CONFIG_DMR
+-	// Reserve flag colors and semantic writing before antialiasing fills the 16-color palette.
+-	cu_flag_reserve_latest(v, 4);
++	// The live callsign and its flag share one centered row. Reserve the flag
++	// colors before antialiasing fills the hardware's 16-color palette.
++	int caller_flag = v->ch.mode == RADIO_MODE_DMR && rx ?
++		cu_country_flag(v->dmr.call.src, frame->call) : -1;
++	cu_flag_reserve(caller_flag);
+ #endif
+ #if CONFIG_UI_RANDOM_STYLE && CONFIG_UI_COLOR
+-	if (random_style())
++	if (random_style()) {
+ 		for (unsigned i = 0; i < ROLE_COUNT; i++) gfx_reserve_color(random_ink[i]);
++		gfx_reserve_color(0);
++		gfx_reserve_color(CU_RED);
++	}
+ #endif
+ 	cu_strip(v, s, v->state, NULL);
+ 	int heard_rows = 4, heard_h = heard_rows * (L->small->h + 2);
+@@ -1185,7 +1221,18 @@
+ 	}
+ 	if (rx && frame->call[0]) {
+ 		// A call: the caller large, then who, then the talkgroup
+-		cu_text_px(40, cx, my + 50, frame->call, caller_ink(CU_RXC), CU_CENTER, inner);
++#if CONFIG_UI_CALLER_FLAG && CONFIG_DMR
++		if (caller_flag >= 0) {
++			// Fit the text first, reserving space for the flag. The text center
++			// moves left by exactly half the spacing + flag width, so both
++			// elements form one horizontally centered group at any font size.
++			int text_center = cx - (CU_FLAG_GAP + CU_FLAG_W) / 2;
++			int tw = cu_text_px(40, text_center, my + 50, frame->call, caller_ink(CU_RXC), CU_CENTER,
++				inner - CU_FLAG_GAP - CU_FLAG_W);
++			cu_flag_draw(text_center - tw / 2 + tw + CU_FLAG_GAP, my + 50, caller_flag);
++		} else
++#endif
++			cu_text_px(40, cx, my + 50, frame->call, caller_ink(CU_RXC), CU_CENTER, inner);
+ 		sbuf_t wb;
+ 		sb_init(&wb, frame->up, sizeof frame->up);
+ #if CONFIG_DMR
+@@ -1299,7 +1346,7 @@
+ 			fg = STYLE_TEXT;
+ 			vfg = STYLE_TEXT;
+ 		} else
+-			cu_bubble_sel(CU_STRIP_X_PAD, y, w - 2 * CU_STRIP_X_PAD, rowh, 11, bg);
++			cu_bubble_sel(CU_STRIP_X_PAD, y, w - 2 * CU_STRIP_X_PAD, rowh, 11, bg, focus);
+ 		// Contact values may use a numeric-only alternate; retain their group colour.
+ 		if (semantic_style() && !(random_style() && focus && (it->flags & UI_ITEM_EDIT)) && strstr(it->value, TEXT_ALT_OPEN "TG "))
+ 			vfg=STYLE_TG;
+@@ -1369,7 +1416,7 @@
+ 		bool edit = focus && s->quick_edit;
+ 		color_t bg = focus ? (edit ? CU_AMBER : CU_SEL) : CU_BOX;
+ 		color_t fg = focus ? (edit ? CU_ONCOL : CU_INK) : ok ? CU_TAN : CU_LINE;
+-		cu_bubble_sel(x, y, tw, th, 10, bg);
++		cu_bubble_sel(x, y, tw, th, 10, bg, focus);
+ 		sbuf_t b;
+ 		sb_init(&b, name, sizeof name);
+ 		sb_chr(&b, label[0]);
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -3518,24 +3518,30 @@
+ 	ui_app_key(&p1);
+ 	THEME_CHECK(ui_col.bg != 0 && ui_st.preset_slot == 1);
+ 	uint32_t code = ui_random_style_code();
++	uint32_t round = 1u << ((code & 0x7fffffffu) % 18u);
+ 	ui_app_key(&repeat);
+ 	THEME_CHECK(ui_random_style_code() == code);
+ 	ui_app_key(&assigned);
+ 	THEME_CHECK(ui_random_style_code() != code);
++	round |= 1u << ((ui_random_style_code() & 0x7fffffffu) % 18u);
+ 	for (unsigned i = 0; i < 250; i++) {
+ 		color_t old = ui_col.bg;
+ 		ui_app_key(&four);
+-		THEME_CHECK(ui_col.bg != old && ui_col.bg != 0);
++		THEME_CHECK(ui_col.bg != old);
+ 		code = ui_random_style_code();
+-		THEME_CHECK((code & 0x80000000u) && (code & 0x7fffffffu) % 18u);
++		THEME_CHECK(code & 0x80000000u);
+ 		unsigned bg = (code & 0x7fffffffu) % 18u;
++		if ((i + 2) % 18u == 0) round = 0;
++		THEME_CHECK(!(round & (1u << bg)));
++		round |= 1u << bg;
++		if ((i + 3) % 18u == 0) THEME_CHECK(round == 0x3ffffu);
+ 		seen |= 1u << bg;
+ 		ui_app_key(&five);
+ 		THEME_CHECK((ui_random_style_code() & 0x7fffffffu) % 18u == bg);
+ 		uint32_t n = (ui_random_style_code() & 0x7fffffffu) / 18u;
+ 		for (unsigned j = 0; j < 6; j++, n /= 18u) inks |= 1u << (n % 18u);
+ 	}
+-	THEME_CHECK(seen == 0x3fffeu && (inks & (1u << 17)));
++	THEME_CHECK(seen == 0x3ffffu && (inks & (1u << 17)));
+ 	// The same 20-slot save/confirmation stores the background and all 6 inks.
+ 	code = ui_random_style_code();
+ 	THEME_CHECK(sim_run("long:ok ok wait:200 expect:screen=home", err, sizeof err));
+@@ -3566,7 +3572,7 @@
+ 		"rx:4400001,440,g,JA1ABC wait:250 rxend wait:500"
+ 	};
+ 	// Use actual random shortcuts; collect white-writing examples and every background once.
+-	for (unsigned i = 0; i < 33; i++) {
++	for (unsigned i = 0; i < 34; i++) {
+ 		sim_reset(sim_geom_find("240x320i10x5"), SIM_MAP_K);
+ 		ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
+ 		ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
+@@ -3582,17 +3588,19 @@
+ 		} else {
+ 			unsigned attempts = 0;
+ 			do { ui_app_key(&four); }
+-			while ((ui_random_style_code() & 0x7fffffffu) % 18u != i-15u && ++attempts < 300u);
++			while ((ui_random_style_code() & 0x7fffffffu) % 18u != i-16u && ++attempts < 300u);
+ 			THEME_CHECK(attempts < 300u);
+ 		}
+ 		THEME_CHECK(sim_run(rx[(i+2)%5], err, sizeof err));
+ 		THEME_CHECK(sim_run(rx[(i+1)%5], err, sizeof err));
+ 		THEME_CHECK(sim_run(rx[i%5], err, sizeof err));
+-		int rowh = ui_layout.small->h + 2;
+-		int y = gfx_height()-30-3-4-4*rowh;
+-		int ax = gfx_width()-6;
++		// Start another call and check the live caller row (y = 39 + 50).
++		char live[80];
++		size_t len = (size_t)(strstr(rx[i%5], " rxend") - rx[i%5]);
++		memcpy(live, rx[i%5], len); live[len] = 0;
++		THEME_CHECK(sim_run(live, err, sizeof err));
+ 		bool red = false, white = false;
+-		for (int yy = y; yy < y+rowh; yy++) for (int xx = ax-36; xx < ax; xx++) {
++		for (int yy = 79; yy < 100; yy++) for (int xx = 0; xx < gfx_width(); xx++) {
+ 			color_t c = gfx_get_pixel(xx,yy);
+ 			red |= c == RGB565(225,0,36);
+ 			white |= c == RGB565(255,255,255);
+@@ -3605,8 +3613,104 @@
+ 	}
+ 	THEME_CHECK(sim_run("rx:9991234,91,g wait:250 rxend wait:500", err, sizeof err));
+ #endif
+-	puts("Random Writing/Background: all 17 backgrounds, white ink, P1/P2 and 4/5 holds, reassignable actions, save/reload, legacy preset, menu/TX/lock safety and real caller flag pixel tests passed.");
++	puts("Random Writing/Background: all 18 backgrounds, white ink, P1/P2 and 4/5 holds, reassignable actions, save/reload, legacy preset, menu/TX/lock safety and real caller flag pixel tests passed.");
+ #undef THEME_CHECK
++}
++
++static void vivid_fix_checks(void)
++{
++	char err[240] = "";
++	const input_event_t four = { ACT_DIGIT_4, GESTURE_LONG, 0, false };
++#define FIX(c) do { if (!(c)) { printf("FAIL vivid fixes line %d: %s (%s)\n", __LINE__, #c, err); fails++; return; } } while (0)
++	sim_reset(sim_geom_find("240x320i10x5"), SIM_MAP_K);
++	ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++	ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++	uint32_t seen = 0;
++	for (unsigned i = 0; i < 18; i++) {
++		ui_app_key(&four);
++		unsigned bg = (ui_random_style_code() & 0x7fffffffu) % 18u;
++		FIX(!(seen & (1u << bg)));
++		seen |= 1u << bg;
++		color_t paper = ui_col.bg, ink = ui_col.fg, signal = ui_col.rx;
++		FIX(sim_run("wait:200 expect:screen=home", err, sizeof err));
++		// IDLE text is paper-colored on the inverse chip; both colors must
++		// occur inside its central rectangle, excluding the rounded edge.
++		unsigned bgpx = 0, fgpx = 0;
++		for (int y = 11; y < 27; y++) for (int x = 13; x < 49; x++) {
++			color_t c = gfx_get_pixel(x,y);
++			bgpx += c == paper; fgpx += c == ink;
++		}
++		FIX(bgpx > 6 && fgpx > 20);
++		FIX(sim_run("rx:3100001,91,g,W4QLC wait:250", err, sizeof err));
++		bgpx = fgpx = 0;
++		for (int y = 11; y < 27; y++) for (int x = 13; x < 45; x++) {
++			color_t c = gfx_get_pixel(x,y);
++			bgpx += c == paper; fgpx += c == signal;
++		}
++		FIX(bgpx > 6 && fgpx > 20);
++		FIX(sim_run("rxend wait:500 ok wait:200 expect:screen=hub expect:focus=Contacts", err, sizeof err));
++		// At the center of the top edge, the selected bubble alone gets a border.
++		FIX(gfx_get_pixel(20,56)==ink && gfx_get_pixel(20,105)==paper);
++		FIX(sim_run("down wait:200 expect:screen=hub", err, sizeof err));
++		FIX(gfx_get_pixel(20,56)==paper && gfx_get_pixel(20,105)==ink);
++		FIX(sim_run("back wait:200 expect:screen=home", err, sizeof err));
++	}
++	FIX(seen==0x3ffffu);
++#if CONFIG_UI_CALLER_FLAG && CONFIG_DMR
++	// A source without a national MCC uses the legitimate callsign prefix.
++	// Compare every pixel against the same flag identified by an ordinary MCC.
++	sim_reset(sim_geom_find("240x320i10x5"), SIM_MAP_K);
++	ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++	ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_BUBBLE_BLACK_RED);
++	const char *national[] = {
++		"rx:3100001,91,g,W4QLC wait:250",
++		"rx:4040001,91,g,VU2ABC wait:250",
++		"rx:2220001,91,g,IZ8WHT wait:250",
++		"rx:3100002,91,g,KW4LAM wait:250"
++	};
++	const char *alternate[] = {
++		"rx:1190001,91,g,W4QLC wait:250",
++		"rx:1190002,91,g,VU2ABC wait:250",
++		"rx:1190003,91,g,IZ8WHT wait:250",
++		"rx:1190004,91,g,KW4LAM wait:250"
++	};
++	for (unsigned i=0; i<4; i++) {
++		uint32_t hash=2166136261u, alt=2166136261u;
++		FIX(sim_run(national[i],err,sizeof err));
++		int left = gfx_width(), right = 0;
++		bool red = false, white = false;
++		color_t paper = gfx_get_pixel(0,89);
++		for(int yy=76; yy<102; yy++) for(int xx=6;xx<gfx_width()-6;xx++) {
++			color_t c = gfx_get_pixel(xx,yy);
++			hash = (hash ^ c) * 16777619u;
++			if (c != paper && c != RGB565(8,0,0)) {
++				if (xx < left) left = xx;
++				if (xx > right) right = xx;
++			}
++			red |= c == RGB565(225,0,36);
++			white |= c == RGB565(255,255,255);
++		}
++		FIX(white && (i == 1 || red));
++		// The visible ink's bounding box (including the flag) is centered
++		// within glyph side-bearing tolerance, not shifted to the right.
++		FIX(abs(left + right - (gfx_width()-1)) <= 9);
++		FIX(sim_run("rxend wait:500",err,sizeof err));
++		FIX(sim_run(alternate[i],err,sizeof err));
++		for(int yy=76; yy<102; yy++) for(int xx=6;xx<gfx_width()-6;xx++)
++			alt = (alt ^ gfx_get_pixel(xx,yy)) * 16777619u;
++		FIX(hash == alt);
++		FIX(sim_run("rxend wait:500",err,sizeof err));
++	}
++	FIX(sim_run("rx:9991234,91,g wait:250",err,sizeof err));
++	// No matched flag: no red or white flag pixels in the large caller line.
++	for(int yy=76; yy<102; yy++) for(int xx=6;xx<gfx_width()-6;xx++) {
++		color_t c = gfx_get_pixel(xx,yy);
++		FIX(c != RGB565(225,0,36) && c != RGB565(255,255,255));
++	}
++	FIX(sim_run("rxend wait:500",err,sizeof err));
++#endif
++	puts("Vivid fixes: 18/18 unique backgrounds, two readable status pills and moving menu focus on every color; USA, India, Italy alternate-ID live flag pixels, centered group and no unmatched flag passed.");
++#undef FIX
+ }
+ 
+ static void numbered_preset_checks(void)
+@@ -3845,7 +3949,8 @@
+ 				}
+ 				if (i == 0) {
+ 					color_t fill = gfx_get_pixel(16, 44), ink = gfx_get_pixel(0, 38);
+-					if (ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != (int32_t)style || fill == ink ||
++					if (ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != (int32_t)style ||
++					    (style == UI_STYLE_BUBBLE_RANDOM ? (fill != ui_col.bg || ink != ui_col.bg) : fill == ink) ||
+ 					    (style == UI_STYLE_BUBBLE_PINK && fill != RGB565(78, 27, 55)) ||
+ 					    (style == UI_STYLE_BUBBLE_LIGHT_PINK && fill != RGB565(250, 213, 232)) ||
+ 					    (style == UI_STYLE_BUBBLE_BLACK_RED && fill != RGB565(8, 0, 0))) {
+@@ -3909,8 +4014,10 @@
+ 				memcpy(&colors, &ui_col, sizeof colors);
+ 				err[0] = 0;
+ 				if (!sim_run(cmd, err, sizeof err) || memcmp(&layout, &ui_layout, sizeof layout) ||
+-				    memcmp(&colors, &ui_col, sizeof colors) || gfx_get_pixel(16, 44) != seen[index] ||
+-				    gfx_get_pixel(0, 38) == seen[index] || sim_layout_issues(issues, 1)) {
++				    memcmp(&colors, &ui_col, sizeof colors) ||
++				    (style == UI_STYLE_BUBBLE_RANDOM ?
++				        (gfx_get_pixel(16, 44) != colors.bg || gfx_get_pixel(0, 38) != colors.bg) :
++				        (gfx_get_pixel(16, 44) != seen[index] || gfx_get_pixel(0, 38) == seen[index])) || sim_layout_issues(issues, 1)) {
+ 					printf("FAIL Bubble %s [%s] style %u: %s %s\n", name, sizes[g], style, err,
+ 						sim_layout_issues(issues, 1) ? issues[0] : "check card colors");
+ 					fails++;
+@@ -4075,6 +4182,7 @@
+ #endif
+ #if CONFIG_UI_KAWAII && CONFIG_UI_COLOR && CONFIG_UI_BUBBLES
+     #if CONFIG_UI_RANDOM_STYLE && CONFIG_UI_BUBBLE_FONT
++    if (argc > 1 && !strcmp(argv[1], "--vivid-fixes")) { vivid_fix_checks(); return fails != 0; }
+     if (argc > 1 && !strcmp(argv[1], "--random-background")) { writing_background_checks(); return fails != 0; }
+     if (argc > 1 && !strcmp(argv[1], "--random-style")) { random_shortcut_checks(); random_style_checks(); numbered_preset_checks(); writing_background_checks(); return fails != 0; }
+ #endif
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -2152,7 +2152,8 @@
+ 	view.dmr.call.to_us = !group;
+ 	strcpy(view.dmr.call.src_name, contact_name(src, false));
+ 	// Known fixture calls in the caller-flag flow; other received aliases retain normal handling.
+-	if (src == 2340001u || src == 3100001u || src == 2620001u || src == 2080001u || src == 4400001u)
++	if (src == 2340001u || src == 3100001u || src == 2620001u || src == 2080001u || src == 4400001u ||
++	    src == 4040001u || src == 2220001u || src == 3100002u || (src >= 1190001u && src <= 1190004u))
+ 		snprintf(view.dmr.call.src_name, sizeof view.dmr.call.src_name, "%s", alias ? alias : "");
+ 	// A full-length ID database entry for exercising the receive layout.
+ 	if (src == 9995599u) {
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -27,17 +27,13 @@
+ The Random Bubble style keeps its existing persisted ID. CONFIG_UI_RANDOM_STYLE enables two Home-only
+ hold actions, Random Writing and Random Background. Writing randomizes six contrast-checked ink roles
+ (text, signal, caller, talkgroup, channel name/location, slot/color code) against the existing canvas.
+-Background selects a different one of the 16 vivid colors or white, retaining readable inks and
+-replacing conflicting ones. Black is permitted as a contrast fallback and as the initial canvas.
++Background draws without replacement from all 18 colors (16 vivid colors, pure white, and pure black), retaining readable inks and replacing conflicting ones. Black is also a contrast fallback. The active status pill uses contrasting inverse ink, and the focused menu row alone has a visible border.
+ The palette remains stable between holds. Numeric 4/5 holds on the channel Home screen select
+ Background/Writing; short digit entry, menu input, VFO frequency entry, TX/DTMF and lock behavior are
+ unchanged. The two Home-arrow defaults are board keymap actions; both can be overridden in Keys.
+ Hold OK asks to save the exact seven-component palette into one of twenty numbered slots.
+ Legacy preset codes are still decoded. The outer display perimeter remains border-free.
+-CONFIG_UI_CALLER_FLAG enables a small flag in the newest received DMR row, to the right of the
+-talkgroup. The 7-digit source ID prefix selects the registered country (ITU E.212 MCC logic);
+-this is not live location. Unsupported IDs display a question mark. Older rows retain elapsed
+-time, outgoing rows cannot replace the newest caller flag, and the footer is reserved for hints.
++CONFIG_UI_CALLER_FLAG enables a small flag beside the large live received DMR callsign on single-channel Bubble Home. The callsign and flag are centered as one group. The 7-digit source ID prefix selects the registered country (ITU E.212 MCC logic), with a conventional callsign prefix as a fallback (ITU Radio Regulations Appendix 42) for unmapped IDs. Neither indicates live location. Unmatched callers show no flag. The history rows retain elapsed time and the footer is reserved for hints.
+ 
+ | File | What |
+ |---|---|
+--- a/docs/user/17-settings.md
++++ b/docs/user/17-settings.md
+@@ -310,10 +310,10 @@
+ 
+ **Black Red visual style:** choose this under Settings > Display > Visual style with the Dark or default theme. Black cards, red text, green meters, blue callsigns, yellow talkgroups, light green operator names and locations, purple time slot/color code, and subtle gray separators are fixed, with no perimeter border.
+ 
+-**Random visual style:** on builds with Random available, hold the Writing shortcut to shuffle six vivid text and meter colors, including white when readable, while keeping the background. Hold Background to choose a different vivid background including pure white; unreadable text is replaced with a contrasting ink, including black if necessary. The palette stays steady while navigating or receiving. Both actions are available as long-press choices under Settings > Keys. On the channel Home screen, hold 4 for Random Background or 5 for Random Writing. Short digit entry and DTMF remain unchanged.
++**Random visual style:** on builds with Random available, hold the Writing shortcut to shuffle six vivid text and meter colors, including white when readable, while keeping the background. Hold Background to cycle through all 18 backgrounds in random order, including pure white and pure black; unreadable text is replaced with a contrasting ink, including black if necessary. The palette stays steady while navigating or receiving. Both actions are available as long-press choices under Settings > Keys. On the channel Home screen, hold 4 for Random Background or 5 for Random Writing. Short digit entry and DTMF remain unchanged. The menu highlight and IDLE/RX badges contrast with the selected background. During DMR reception the large callsign and its country flag are centered together; an unknown country has no flag.
+ 
+ ### Saving a random color preset
+ 
+-Either shortcut shows the next free preset number. Hold OK and choose Yes, save to retain the exact background and writing colors, or Back/Cancel to continue previewing. The selected numbered preset returns after a normal restart. Display > Visual style selects saved presets; Display > Saved presets lists them (OK selects, hold OK asks to delete). Twenty slots are available; deleting frees a slot. Black Red remains available. The latest received DMR call in single-line Home shows a small country flag based on the ID's registration prefix, where supported; unrecognized IDs show a question mark. The flag does not represent confirmed physical location.
++Either shortcut shows the next free preset number. Hold OK and choose Yes, save to retain the exact background and writing colors, or Back/Cancel to continue previewing. The selected numbered preset returns after a normal restart. Display > Visual style selects saved presets; Display > Saved presets lists them (OK selects, hold OK asks to delete). Twenty slots are available; deleting frees a slot. Black Red remains available. On single-channel Home, the live DMR callsign and its flag are centered as one group; the flag uses the ID registration prefix or, if unavailable, a known callsign prefix. Unknown countries have no flag. The history rows show elapsed time. Flags do not indicate confirmed physical location.
+ 
+ **Last heard on transmit:** When using Black Red, Random or a saved preset on a portrait color screen, hold PTT to see up to five most recently received stations, newest first. A repeat moves to the top and your own transmissions do not enter this list. Unresolved digital identities show their numeric ID. The list is shared across digital modes and channels, stays in memory until restart, and does not decode spoken FM callsigns. Release PTT to return to Home.
