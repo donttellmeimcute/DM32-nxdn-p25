@@ -1,0 +1,362 @@
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 7d215ff..321947d 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -763,11 +763,22 @@ static void handle_event(const ui_event_t *ev)
+ 				TR(BANNER_OFF_OR_OUT_OF_RANGE, "Off or out of range: try later"));
+ 		}
+ 		break;
+-	case UI_EV_POSITION_RESULT:
++	case UI_EV_POSITION_RESULT: {
++		char pos[32];	// the longest: 42 21'36.3"N 171 03'32.0"W
++		sbuf_t p;
++		sb_init(&p, pos, sizeof pos);
++#if CONFIG_GPS_SKY
++		ui_sb_position(&p, ev->pos.lat_e7, ev->pos.lon_e7);
++#else
++		sb_coord(&p, ev->pos.lat_e7, 'N', 'S');
++		sb_chr(&p, ' ');
++		sb_coord(&p, ev->pos.lon_e7, 'E', 'W');
++#endif
+ 		station(&b, ev);
+-		banner(UI_BANNER_RESULT, !ev->ok, ev->id, title, ev->ok ? ev->text : ev->index == 1 ?
++		banner(UI_BANNER_RESULT, !ev->ok, ev->id, title, ev->ok ? pos : ev->index == 1 ?
+ 			TR(POS_QUERY_NO_FIX, "No usable fix") : TR(POS_QUERY_NO_REPORT, "No position received"));
+ 		break;
++	}
+ 	case UI_EV_EMERGENCY:
+ 		emerg_id = ev->id;
+ 		strcpy(emerg_name, ev->name);
+diff --git a/core/ui/ui_gps.c b/core/ui/ui_gps.c
+index 42f1887..69a34f2 100644
+--- a/core/ui/ui_gps.c
++++ b/core/ui/ui_gps.c
+@@ -237,68 +237,63 @@ static const gps_utm_t *utm_of(const ui_position_t *p)
+ 	return valid ? &u : NULL;
+ }
+ 
+-static bool draw_utm(const ui_position_t *p, int *y)
+-{
+-	const gps_utm_t *u = utm_of(p);
+-	if (!u)
+-		return row(y, "UTM", "-", ui_col.dim);
+-
+-	char buf[24];
+-	sbuf_t b;
+-	sb_init(&b, buf, sizeof buf);
+-	sb_u32(&b, u->zone, 1);
+-	sb_chr(&b, p->lat_e7 < 0 ? 'S' : 'N');
+-	sb_chr(&b, ' ');
+-	sb_u32(&b, u->east, 1);
+-	sb_chr(&b, 'E');
+-	if (!row(y, "UTM", buf, ui_col.fg))
+-		return false;
+-	sb_init(&b, buf, sizeof buf);
+-	sb_u32(&b, u->north, 1);
+-	sb_chr(&b, 'N');
+-	return row(y, "", buf, ui_col.fg);
+-}
+-
++// UTM ("19N 330448E 4691812N") or MGRS ("19T CG 30448 91812") on one line; false, with nothing written, outside UTM
++// (south of 80 S, north of 84 N).
+ // MGRS on WGS 84 (NGA.STND.0037): the UTM zone and its 8 degree latitude band, the 100 km square's column and row
+-// letters, then easting and northing to the meter within that square: "19T CG" over "30448 91812". The letters skip
+-// I and O. Columns run in three sets of eight, the set by zone % 3; rows cycle through 20 letters, even zones starting
+-// five letters on. Band X spans 72 to 84 N
+-static bool draw_mgrs(const ui_position_t *p, int *y)
++// letters, then easting and northing to the meter within that square. The letters skip I and O. Columns run in three
++// sets of eight, the set by zone % 3; rows cycle through 20 letters, even zones starting five letters on. Band X spans
++// 72 to 84 N
++static bool sb_grid_ref(sbuf_t *b, const ui_position_t *p, int32_t format)
+ {
+ 	static const char bands[] = "CDEFGHJKLMNPQRSTUVWX";
+ 	static const char cols[] = "STUVWXYZ" "ABCDEFGH" "JKLMNPQR";
+ 	static const char rows[] = "ABCDEFGHJKLMNPQRSTUV";
+ 	const gps_utm_t *u = utm_of(p);
+ 	uint32_t col = u ? u->mgrs_east / 100000u : 0;
+-	if (!u || col < 1 || col > 8)
+-		return row(y, "MGRS", "-", ui_col.dim);
++	if (!u || (format == UI_POS_MGRS && (col < 1 || col > 8)))
++		return false;
++	sb_u32(b, u->zone, 1);
++	if (format == UI_POS_UTM) {
++		sb_chr(b, p->lat_e7 < 0 ? 'S' : 'N');
++		sb_chr(b, ' ');
++		sb_u32(b, u->east, 1);
++		sb_str(b, "E ");
++		sb_u32(b, u->north, 1);
++		sb_chr(b, 'N');
++		return true;
++	}
+ 	uint32_t band = (uint32_t)(p->lat_e7 + 800000000) / 80000000u;
++	sb_chr(b, bands[band < 19u ? band : 19u]);
++	sb_chr(b, ' ');
++	sb_chr(b, cols[(u->zone % 3u) * 8u + col - 1u]);
++	sb_chr(b, rows[(u->mgrs_north / 100000u + (u->zone % 2u ? 0u : 5u)) % 20u]);
++	sb_chr(b, ' ');
++	sb_u32(b, u->mgrs_east % 100000u, 5);
++	sb_chr(b, ' ');
++	sb_u32(b, u->mgrs_north % 100000u, 5);
++	return true;
++}
+ 
++// The same over two rows, broken at the second space: "19N 330448E" over "4691812N", "19T CG" over "30448 91812"
++static bool draw_grid_ref(const ui_position_t *p, int *y, int32_t format)
++{
++	const char *label = format == UI_POS_UTM ? "UTM" : "MGRS";
+ 	char buf[24];
+ 	sbuf_t b;
+ 	sb_init(&b, buf, sizeof buf);
+-	sb_u32(&b, u->zone, 1);
+-	sb_chr(&b, bands[band < 19u ? band : 19u]);
+-	sb_chr(&b, ' ');
+-	sb_chr(&b, cols[(u->zone % 3u) * 8u + col - 1u]);
+-	sb_chr(&b, rows[(u->mgrs_north / 100000u + (u->zone % 2u ? 0u : 5u)) % 20u]);
+-	if (!row(y, "MGRS", buf, ui_col.fg))
+-		return false;
+-	sb_init(&b, buf, sizeof buf);
+-	sb_u32(&b, u->mgrs_east % 100000u, 5);
+-	sb_chr(&b, ' ');
+-	sb_u32(&b, u->mgrs_north % 100000u, 5);
+-	return row(y, "", buf, ui_col.fg);
++	if (!sb_grid_ref(&b, p, format))
++		return row(y, label, "-", ui_col.dim);
++	char *second = strchr(strchr(buf, ' ') + 1, ' ');
++	*second++ = '\0';
++	return row(y, label, buf, ui_col.fg) && row(y, "", second, ui_col.fg);
+ }
+ #endif
+ 
+ static bool draw_coordinates(const ui_position_t *p, int *y, int32_t format, bool grid_in_heading)
+ {
+ #if CONFIG_GPS_UTM
+-	if (format == UI_POS_UTM)
+-		return draw_utm(p, y);
+-	if (format == UI_POS_MGRS)
+-		return draw_mgrs(p, y);
++	if (format == UI_POS_UTM || format == UI_POS_MGRS)
++		return draw_grid_ref(p, y, format);
+ #endif
+ 	if (format == UI_POS_GRID) {
+ 		if (grid_in_heading)
+@@ -319,6 +314,26 @@ static bool draw_coordinates(const ui_position_t *p, int *y, int32_t format, boo
+ 	return row(y, TR(GPS_LABEL_LON, "Lon"), buf, ui_col.fg);
+ }
+ 
++void ui_sb_position(sbuf_t *b, int32_t lat_e7, int32_t lon_e7)
++{
++	int32_t format = ui_svc_setting_get(UI_SET_POS_FORMAT);
++#if CONFIG_GPS_UTM
++	ui_position_t p = { .lat_e7 = lat_e7, .lon_e7 = lon_e7 };
++	if ((format == UI_POS_UTM || format == UI_POS_MGRS) && sb_grid_ref(b, &p, format))
++		return;
++#endif
++	if (format == UI_POS_GRID) {
++		char loc[7];
++		locator(loc, lat_e7, lon_e7);
++		sb_str(b, loc);
++		return;
++	}
++	void (*coord)(sbuf_t *, int32_t, char, char) = format == UI_POS_DMS ? sb_dms : sb_coord;
++	coord(b, lat_e7, 'N', 'S');
++	sb_chr(b, ' ');
++	coord(b, lon_e7, 'E', 'W');
++}
++
+ static void draw_status(const ui_position_t *p, int y)
+ {
+ 	char buf[32];
+diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
+index bcf8cfb..d2431fc 100644
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -373,5 +373,10 @@ const char *ui_power_name(uint8_t level, uint32_t tx_hz);
+ // A call from a dialing gateway on the trunked system in use (CONFIG_DMR_TRUNK_GW): the caller's number it gave
+ // (dmr-trunking.md 7.6), else "Phone line"; false (nothing written) for any other source
+ bool ui_sb_gw_caller(sbuf_t *b, uint32_t src);
++// A position another radio sent (the answer to a DMR position request) on one line, in Settings > Location > Position
++// format: "42.360100 N 71.058900 W", "42 21'36.3"N 71 03'32.0"W", "FN42li", "19N 330448E 4691812N" or
++// "19T CG 30448 91812"; degrees where UTM and MGRS don't reach (south of 80 S, north of 84 N). ui_gps.c,
++// CONFIG_GPS_SKY
++void ui_sb_position(sbuf_t *b, int32_t lat_e7, int32_t lon_e7);
+ 
+ #endif
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 8a845e9..a29aa72 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -565,7 +565,7 @@ typedef enum {
+ 				// failed after retries
+ 	UI_EV_CALL_ALERT,	// call alert received from id
+ 	UI_EV_RADIO_CHECK,	// answer to our radio check: ok, ms
+-	UI_EV_POSITION_RESULT,	// ok: coordinates in text; index 1: answer without a fix; else no report
++	UI_EV_POSITION_RESULT,	// ok: coordinates in pos; index 1: answer without a fix; else no report
+ 	UI_EV_PRIVATE_CALL,	// a private call to us from id started
+ 	UI_EV_EMERGENCY,	// emergency received from id
+ 	UI_EV_HOTSPOT_STARTED,	// the host started hotspot mode
+@@ -592,6 +592,7 @@ typedef struct {
+ 	union {
+ 		char text[40];
+ 		tr_id_t why;	// UI_EV_SAVE_FAILED, UI_EV_ZONE_IMPORTED: what failed, a key (TR_NONE: none)
++		struct { int32_t lat_e7, lon_e7; } pos;	// UI_EV_POSITION_RESULT: degrees x 1e7, shown in the Position format
+ 	};
+ } ui_event_t;
+ // The owner's two boot screen lines from the codeplug (storage-cps); empty strings when there are none
+diff --git a/core/ui/ui_svc_data.c b/core/ui/ui_svc_data.c
+index eb05ff5..f2ac341 100644
+--- a/core/ui/ui_svc_data.c
++++ b/core/ui/ui_svc_data.c
+@@ -11,7 +11,6 @@
+ #include "dmr/dmr_data_api.h"
+ #include "codeplug/codeplug.h"
+ #include "hal_time.h"
+-#include "fmt.h"
+ 
+ uint32_t ui_svc_feat_data(void)
+ {
+@@ -151,13 +150,8 @@ void ui_svc_poll(void)
+ 		ev.kind = UI_EV_POSITION_RESULT;
+ 		ev.ok = d.kind == DMR_DATA_EV_POSITION;
+ 		ev.index = d.kind == DMR_DATA_EV_POSITION_NO_FIX ? 1 : 0;
+-		if (ev.ok) {
+-			sbuf_t b;
+-			sb_init(&b, ev.text, sizeof ev.text);
+-			sb_coord(&b, d.lat_e7, 'N', 'S');
+-			sb_chr(&b, ' ');
+-			sb_coord(&b, d.lon_e7, 'E', 'W');
+-		}
++		ev.pos.lat_e7 = d.lat_e7;
++		ev.pos.lon_e7 = d.lon_e7;
+ 		break;
+ #endif
+ 	case DMR_DATA_EV_RADIO_CHECK_OK:
+diff --git a/docs/spec/dmr-data.md b/docs/spec/dmr-data.md
+index 0fee726..75f0610 100644
+--- a/docs/spec/dmr-data.md
++++ b/docs/spec/dmr-data.md
+@@ -368,7 +368,8 @@ that form, and it confirms delivery. Motorola TMS ("Motorola") is the format for
+ - A local user may ask an individual unit for one position from the contact actions. The request uses LRRP UDP 4001,
+   a four-byte transaction ID, and waits 12 seconds after transmit. An immediate report must match that ID, the station
+   ID and the channel key. A retune, unavailable TX, no fix and a missing reply are handled without keeping the remote
+-  coordinates in the codeplug. Incoming reply settings are independent of the outgoing request.
++  coordinates in the codeplug. Incoming reply settings are independent of the outgoing request. The answer is shown
++  on one line in the Position format (`ui_sb_position`), in degrees where UTM and MGRS don't reach.
+ - Immediate location requests to us are answered; triggered requests (periodic, distance) start a trigger (2 at
+   most, reports at most every 5 s) with a start response, then reports.
+ - The position is the position service's ([position.md](position.md)), through the `ownPosition` hook the radio
+diff --git a/docs/spec/ui.md b/docs/spec/ui.md
+index 316ef1c..ec4b0cd 100644
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -690,6 +690,7 @@ draw the anti-aliased fonts (`CONFIG_FONT_AA`), and `240x320i10x5` the larger te
+ | `msg:<src>,<text>`, `alert:<src>`, `emergency:<src>`, `privcall:<src>`, `hotspot:on\|off`, `battery:<pct>` | events |
+ | `shot:<name>` | save the screen |
+ | `offfailed` | the auto power off didn't cut the power (`UI_EV_POWER_OFF_FAILED`) |
++| `lrrp` | unit 1234567 answers a DMR position request from 42.3601 N, 71.0589 W (`UI_EV_POSITION_RESULT`) |
+ | `worst` | worst-case codeplug content from here on (`sim_worst`: 16-character names, 8-digit talkgroups, 7-digit IDs, channels 985-1024, 80-channel zones) |
+ | `power:<n>` | the radio's power level index |
+ | `expect:<key>=<value>` | check: `screen focus depth count zone pos vfo freq mode tx txid txpriv talk locked query banner toast power sq ts cc temporary writes checks sent text scanning privacy hearall monitor hotspot beeps radio_tot radio_backlight beep pttblock poweroff wake usbnet set<id>` (`wake` 1 when a banner or the emergency screen asked for the backlight since the last check, `beep` the last beep kind, `set<id>` a setting's stored value; `_` = space, `*` = anything) |
+diff --git a/docs/user/10-messages-and-signaling.md b/docs/user/10-messages-and-signaling.md
+index 63e79de..7072f66 100644
+--- a/docs/user/10-messages-and-signaling.md
++++ b/docs/user/10-messages-and-signaling.md
+@@ -145,7 +145,8 @@ LRRP answers location requests from a dispatcher. A radio without GPS ([Radio re
+ fix". **Settings > Location > Answer GPS requests** turns the answers off.
+ 
+ To ask a cooperating radio for one position, open a private contact's actions and choose **Position** on a
+-conventional DMR channel that allows transmit. The result shows the coordinates reported by that radio, a response
++conventional DMR channel that allows transmit. The result shows the coordinates reported by that radio, in
++**Settings > Location > Position format** (UTM and MGRS fall back to degrees past 80°S and 84°N), a response
+ without a fix, or a timeout. Changing frequency, slot, or color code ends the request. Both radios need interoperable
+ LRRP on UDP 4001. Replies are unauthenticated; use the action only with stations that agreed to share their location.
+ 
+diff --git a/docs/user/17-settings.md b/docs/user/17-settings.md
+index e22956d..3b34432 100644
+--- a/docs/user/17-settings.md
++++ b/docs/user/17-settings.md
+@@ -109,7 +109,7 @@ Some settings are on the menu before the feature behind them exists, or don't ap
+ | Setting | Values | Default | What it does | Status |
+ |---|---|---|---|---|
+ | GPS | On, Off | On | The GPS receiver, on radios that have one ([Radio reference](23-radios.md)). Off powers the module down and the radio has no fix (APRS and DMR use the computer's or the fixed position); the change takes effect at once. Without GPS the row is dimmed and says "No GPS on this radio" | Dimmed without GPS |
+-| Position format | Degrees, Deg min sec, Grid, UTM, MGRS | Degrees | Coordinate format on Tools > Position > Status. UTM shows WGS 84 zone, hemisphere, easting and northing in meters; MGRS shows the military grid reference, such as `16S EE` over `11826 75648`, to 1 m. Both when included in the build | Dimmed without GPS |
++| Position format | Degrees, Deg min sec, Grid, UTM, MGRS | Degrees | Coordinate format on Tools > Position > Status and in the answer to a DMR position request. UTM shows WGS 84 zone, hemisphere, easting and northing in meters; MGRS shows the military grid reference, such as `16S EE` over `11826 75648`, to 1 m. Both when included in the build | Dimmed without GPS |
+ | Send position | Off, 1 min, 5 min, 15 min | Off | Send your position at this interval | Dimmed without GPS |
+ | Answer GPS requests | On, Off | On | Answer LRRP location requests (Find also finds it as "position"). With no position the answer is "no fix" | Works |
+ | Position source | Auto, GPS, Computer, Fixed | Auto | Where your position comes from, for DMR calls, location requests and APRS. See Position below | Works |
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 16e99b9..3b9d41d 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -54,6 +54,7 @@
+ //   pttlocked:on|off    turns Settings > Key lock > PTT when locked on or off
+ //   autolock:<s>        Settings > Keys > Auto lock: s seconds, 0 off
+ //   battery:<pct>       the battery reads pct; offfailed: auto power off couldn't switch off
++//   lrrp                unit 1234567 answers a DMR position request from Boston (42.3601 N, 71.0589 W)
+ //   foreign             the codeplug is another firmware's: a channel write asks first (codeplug-foreign)
+ //   nobattery           the board has no battery (CAP_NO_BATTERY), until the next reset
+ //   supply:<mv>         no battery, and the board measures its DC input, which reads mv (hal_power_t.supply_mv)
+@@ -4409,6 +4410,18 @@ static bool run_token(char *t, char *err, size_t len)
+ 		advance(200);
+ 		return true;
+ 	}
++	if (strcmp(t, "lrrp") == 0) {	// a position request's answer, shown in the Position format
++		ui_event_t ev;
++		memset(&ev, 0, sizeof ev);
++		ev.kind = UI_EV_POSITION_RESULT;
++		ev.ok = true;
++		ev.id = 1234567;
++		ev.pos.lat_e7 = 423601000;
++		ev.pos.lon_e7 = -710589000;
++		ui_notify(&ev);
++		advance(200);
++		return true;
++	}
+ 	if (strcmp(t, "foreign") == 0) {	// the codeplug is another firmware's: the first edit asks
+ 		sim_foreign = true;
+ 		return true;
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 67f2343..ff03b33 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -2446,6 +2446,31 @@ static void gps_format_checks(void)
+ }
+ #endif
+ 
++#if CONFIG_GPS_SKY
++// The answer to a DMR position request from the same point, on one line in each Position format (DM-32 screen)
++static void position_answer_checks(void)
++{
++	static const struct { uint8_t format; const char *expect; } cases[] = {
++		{ UI_POS_DEGREES, "expect:shows=42.360100_N_71.058900_W" },
++		{ UI_POS_DMS, "expect:shows=42_21'36.3\"N_71_03'32.0\"W" },
++		{ UI_POS_GRID, "expect:shows=FN42li expect:hides=42.360100_N" },
++#if CONFIG_GPS_UTM
++		{ UI_POS_UTM, "expect:shows=19N_330448E_4691812N" },
++		{ UI_POS_MGRS, "expect:shows=19T_CG_30448_91812" },
++#endif
++	};
++	char err[300];
++	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
++		sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
++		ui_svc_setting_set(UI_SET_POS_FORMAT, cases[i].format);
++		if (!sim_run("lrrp expect:banner=1234567", err, sizeof err) || !sim_run(cases[i].expect, err, sizeof err)) {
++			printf("FAIL position answer format %u: %s\n", cases[i].format, err);
++			fails++;
++		}
++	}
++}
++#endif
++
+ static void tools_shortcut_checks(void)
+ {
+ 	static const char *const setups[] = { "ok 6", "nobattery ok 6", "extended-bands tone-search ok 6" };
+@@ -3707,6 +3732,9 @@ int main(int argc, char **argv)
+ #if CONFIG_GPS_SKY
+ 	gps_format_checks();
+ #endif
++#if CONFIG_GPS_SKY
++	position_answer_checks();
++#endif
+ #if CONFIG_VOLUME_BAR
+ 	volume_bar_checks();
+ #endif
