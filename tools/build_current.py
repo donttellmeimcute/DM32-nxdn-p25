@@ -813,6 +813,7 @@ def main():
 		if args.tetra:
 			run('git', 'apply', '--binary', PATCH_DIR / 'tetra-lora-aprs.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'talkaround-direct.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'mixed-trunk-zone-scan.patch', cwd=tree)
 		run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)
