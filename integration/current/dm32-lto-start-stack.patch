@@ -1,0 +1,24 @@
+diff --git a/boards/dm32/freertos_board.h b/boards/dm32/freertos_board.h
+index 1805681..10239d3 100644
+--- a/boards/dm32/freertos_board.h
++++ b/boards/dm32/freertos_board.h
+@@ -24,9 +24,18 @@
+ #else
+ #define configTOTAL_HEAP_SIZE   (32 * 1024 + 512 + 1280)
+ #endif
+-#define START_TASK_STACK	704
++#define START_TASK_STACK	736	// 704 left the DMR and FM preset with --lto 44 bytes short (see below)
+ #define RADIO_TASK_STACK	832
+ #define UI_TASK_STACK_WORDS	688
+ #endif
+ 
++// Linked with LTO (the full image's default, --lto on the other presets) the radio core's set-up inlines deeper into
++// the start task (radio_sm_init down to the flash driver): make stack-check left the every-mode images 0 bytes past
++// its margin and the DMR and FM preset 44 bytes short. 16 more words where nothing above sets the start task (every
++// mode; the Phase 2 build sets its own), 32 on the smaller mode sets. The heap keeps its size: its spare, about 4 KB
++// (above), takes the 64 or 128 bytes
++#ifndef START_TASK_STACK
++#define START_TASK_STACK	656
++#endif
++
+ #endif
