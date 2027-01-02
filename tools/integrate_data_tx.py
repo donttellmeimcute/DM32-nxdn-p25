@@ -1057,14 +1057,7 @@ void ui_home_wf_draw(void)
     gfx_hline(0, base, w, RGB565(64,88,120));
     int span_x = w > 1 ? w - 1 : 1;
     int lut_w = w <= 320 ? w : 320;
-    if (wf_lut_w != lut_w) {
-        for (int px = 0; px < lut_w; ++px) {
-            unsigned pos = (unsigned)px * (bins - 1u) * 256u / (unsigned)span_x;
-            wf_lut_b0[px] = (uint8_t)(pos >> 8);
-            wf_lut_f[px] = (uint8_t)(pos & 255u);
-        }
-        wf_lut_w = lut_w;
-    }
+    unsigned wf_mul = (bins - 1u) * 256u, wf_step = wf_mul / (unsigned)span_x, wf_rem0 = wf_mul % (unsigned)span_x;
     if (audio_count && v->cw.samples_live) {
         const uint8_t *row = audio_hist[(audio_next + AUDIO_HIST_ROWS - 1u) % AUDIO_HIST_ROWS];
         for (unsigned b = 0; b < bins; ++b) {
@@ -1072,8 +1065,11 @@ void ui_home_wf_draw(void)
             spec_smooth[b] = (uint8_t)(q >= spec_smooth[b] ? q : (q + spec_smooth[b]) / 2u);
         }
         int th = trace - 2;
+        unsigned pos = 0, rem_q8 = 0;
         for (int px = 0; px < lut_w; ++px) {
-            unsigned b0 = wf_lut_b0[px], f0 = wf_lut_f[px];
+            unsigned b0 = pos >> 8, f0 = pos & 255u;
+            pos += wf_step; rem_q8 += wf_rem0;
+            if (rem_q8 >= (unsigned)span_x) { rem_q8 -= (unsigned)span_x; ++pos; }
             unsigned b1 = b0 + 1u < bins ? b0 + 1u : b0;
             unsigned s0 = spec_smooth[b0], s1 = spec_smooth[b1];
             unsigned sv = (s0 * (256u - f0) + s1 * f0) >> 8;
@@ -1089,8 +1085,11 @@ void ui_home_wf_draw(void)
     for (unsigned r = 0; r < show; ++r) {
         int y = water + (int)r;
         const uint8_t *row = audio_hist[(audio_next + AUDIO_HIST_ROWS - 1u - r) % AUDIO_HIST_ROWS];
+        unsigned pos = 0, rem_q8 = 0;
         for (int px = 0; px < lut_w; ++px) {
-            unsigned b0 = wf_lut_b0[px], f0 = wf_lut_f[px];
+            unsigned b0 = pos >> 8, f0 = pos & 255u;
+            pos += wf_step; rem_q8 += wf_rem0;
+            if (rem_q8 >= (unsigned)span_x) { rem_q8 -= (unsigned)span_x; ++pos; }
             unsigned b1 = b0 + 1u < bins ? b0 + 1u : b0;
             unsigned q0 = (row[b0 / 2u] >> ((b0 & 1u) * 4u)) & 15u;
             unsigned q1 = (row[b1 / 2u] >> ((b1 & 1u) * 4u)) & 15u;
