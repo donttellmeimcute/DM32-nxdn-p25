@@ -1,0 +1,459 @@
+diff --git a/core/codeplug/codeplug_kv.c b/core/codeplug/codeplug_kv.c
+index a3ea468..33afb62 100644
+--- a/core/codeplug/codeplug_kv.c
++++ b/core/codeplug/codeplug_kv.c
+@@ -1,8 +1,8 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
+ // Copyright (c) 2026 lyra XE1POC (changes)
+-// The codeplug settings area (docs/spec/codeplug-settings.md). Reads walk the flash a few bytes at a time (no sector
+-// in RAM, and nothing of the area kept between calls); a write applies a batch of sets and removes to the sector in
++// The codeplug settings area (docs/spec/codeplug-settings.md). A read uses temporary storage under the storage
++// lock. A write applies a batch of sets and removes to the sector in
+ // the storage's shared buffer and rewrites it through the journal in one step, so a power cut leaves the old area or
+ // the new one
+ #include <string.h>
+@@ -68,7 +68,17 @@ static bool walk_ok(const uint8_t *data, uint16_t len, uint16_t *count)
+ 
+ // The area in flash, checked (magic, version, bounds, CRC, every entry inside the data). On CODEPLUG_KV_VALID: where
+ // the data starts, its length and its CRC. Under storage_lock
+-static codeplug_kv_state_t check_page(uint16_t tail, uint16_t *next, uint32_t *data, uint16_t *len, uint16_t *count, uint32_t *crc)
++// The root and the continuation must not evict one another on every channel lookup.
++// Only ordinary walks can reuse a validated snapshot. Status and commit always read
++// through to flash. Access is serialized by storage_lock.
++typedef struct {
++	uint32_t addr, crc, generation;
++	uint16_t len, count;
++	uint8_t bytes[STORAGE_SECTOR];
++} kv_page_t;
++static kv_page_t pages[2];
++
++static codeplug_kv_state_t check_page(bool reuse, uint16_t tail, uint16_t *next, uint32_t *data, uint16_t *len, uint16_t *count, uint32_t *crc)
+ {
+ 	uint8_t b[CODEPLUG_KV_HDR];	// small chunks: no RAM of its own, little stack (the debug link's view runs deep)
+ 	uint32_t a;
+@@ -92,35 +102,44 @@ static codeplug_kv_state_t check_page(uint16_t tail, uint16_t *next, uint32_t *d
+ 	if (next)
+ 		*next = codeplug_kv_tail(link) ? (uint16_t)link : 0;
+ 	*data = a + hdr;
+-	uint32_t c = 0, at = 0, entry = 0;
+-	while (at < *len) {
+-		uint32_t n = *len - at < sizeof(b) ? *len - at : sizeof(b);
+-		if (!board.flash->read(*data + at, b, n)) {
++	kv_page_t *page = &pages[tail != 0];
++	uint32_t gen = board.flash->generation ? board.flash->generation() : 0;
++	if (reuse && board.flash->generation && page->addr == *data && page->crc == *crc &&
++	    page->len == *len && page->generation == gen) {
++		*count = page->count;
++		return CODEPLUG_KV_VALID;
++	}
++	uint8_t *read_page = page->bytes;
++	page->addr = 0;
++	// Batch adjacent reads. A page of small channel records otherwise takes
++	// hundreds of individual SPI transactions on every channel change.
++	for (uint32_t i = 0; i < *len; i += 256u) {
++		uint32_t size = *len - i;
++		if (!board.flash->read(*data + i, read_page + i, size < 256u ? size : 256u))
+ 			return CODEPLUG_KV_BAD;
+-		}
+-		c = storage_crc32(c, b, n);
+-		at += n;
+ 	}
+-	if (c != *crc) {
++	if (storage_crc32(0, read_page, *len) != *crc || !walk_ok(read_page, *len, count))
+ 		return CODEPLUG_KV_BAD;
+-	}
+-	while (entry < *len) {	// the entries' framing, a header at a time
+-		if (*len - entry < ENTRY_HDR || !board.flash->read(*data + entry, b, ENTRY_HDR) ||
+-		    get16(&b[2]) > *len - entry - ENTRY_HDR) {
+-			return CODEPLUG_KV_BAD;
++	if (tail) {
++		for (uint32_t at = 0; at < *len; at += ENTRY_HDR + get16(read_page + at + 2)) {
++			uint16_t k = get16(read_page + at);
++			if (k < CODEPLUG_KEY_CH_TAG || k >= 0x0800u)
++				return CODEPLUG_KV_BAD;
+ 		}
+-		// Only channel tags may live outside the protected settings sector.
+-		if (tail && (get16(b) < CODEPLUG_KEY_CH_TAG || get16(b) >= 0x0800u))
+-			return CODEPLUG_KV_BAD;
+-		entry += ENTRY_HDR + get16(&b[2]);
+-		(*count)++;
+ 	}
++	if (board.flash->generation && board.flash->generation() != gen)
++		return CODEPLUG_KV_BAD;
++	page->crc = *crc;
++	page->len = *len;
++	page->count = *count;
++	page->generation = gen;
++	page->addr = *data;
+ 	return CODEPLUG_KV_VALID;
+ }
+ 
+ static codeplug_kv_state_t check_flash(uint32_t *data, uint16_t *len, uint16_t *count, uint32_t *crc)
+ {
+-	return check_page(0, NULL, data, len, count, crc);
++	return check_page(false, 0, NULL, data, len, count, crc);
+ }
+ 
+ codeplug_kv_state_t codeplug_kv_check(const uint8_t *sector)
+@@ -152,7 +171,7 @@ static bool walk_data(codeplug_kv_cursor_t *c, uint32_t *data)
+ 	uint32_t a, crc;
+ 	uint16_t len, count, hdr;
+ 	if (c->hdr == 0) {
+-		if (check_page(c->tail, c->tail ? NULL : &c->next, data, &len, &count, &crc) != CODEPLUG_KV_VALID ||
++		if (check_page(true, c->tail, c->tail ? NULL : &c->next, data, &len, &count, &crc) != CODEPLUG_KV_VALID ||
+ 		    !area_addr(&a)) {
+ 			return false;
+ 		}
+@@ -182,40 +201,49 @@ static bool walk_data(codeplug_kv_cursor_t *c, uint32_t *data)
+ 	return true;
+ }
+ 
+-// Whether an entry from offset from up to the one at end has key k (a walk's duplicate check, in flash)
+-static bool seen_flash(uint32_t data, uint32_t from, uint32_t end, uint16_t k)
+-{
+-	uint8_t e[ENTRY_HDR];
+-	for (uint32_t at = from; at < end; at += ENTRY_HDR + get16(&e[2])) {
+-		if (!board.flash->read(data + at, e, ENTRY_HDR) || get16(e) == k) {
+-			return true;	// a read that fails: skip the entry rather than give a value that may not count
+-		}
+-	}
+-	return false;
+-}
++static bool seen(const uint8_t *d, uint32_t end, uint16_t k);
+ 
+ int codeplug_kv_next(codeplug_kv_cursor_t *c, uint16_t *key, void *buf, uint16_t max)
+ {
+ 	uint32_t data;
+ 	int found = -1;
+ 	storage_lock();
+-	while (!c->done && walk_data(c, &data)) {
+-		uint8_t e[ENTRY_HDR];
+-		while (found < 0 && c->at < c->len && board.flash->read(data + c->at, e, ENTRY_HDR)) {
++	while (!c->done) {
++		if (!walk_data(c, &data))
++			break;
++		const kv_page_t *page = &pages[c->tail != 0];
++		const uint8_t *read_page = page->bytes;
++		if (page->addr != data || page->len != c->len || page->crc != c->crc ||
++		    (board.flash->generation && page->generation != board.flash->generation())) {
++			uint16_t len, count;
++			uint32_t crc, base;
++			if (check_page(true, c->tail, NULL, &base, &len, &count, &crc) != CODEPLUG_KV_VALID ||
++			    base != data || len != c->len || crc != c->crc)
++				break;
++		}
++		while (found < 0 && c->at < c->len) {
++			const uint8_t *e = read_page + c->at;
+ 			uint16_t k = get16(e), n = get16(&e[2]);
+ 			uint32_t at = c->at;
+ 			c->at = (uint16_t)(at + ENTRY_HDR + n);
+ 			if (k < c->lo || k > c->hi) {
+ 				continue;
+ 			}
+-			if (c->first == CODEPLUG_KV_NONE) {
++			// System loading walks this range once per selected entry. Re-reading all
++			// earlier headers for each key can starve the idle task for seconds.
++			if (c->system_seen && k >= CODEPLUG_KEY_SYS_CHAN && k < CODEPLUG_KEY_SYS_CHAN + 256u) {
++				unsigned index = k - CODEPLUG_KEY_SYS_CHAN;
++				uint8_t mask = (uint8_t)(1u << (index % 8u));
++				if (c->system_seen[index / 8u] & mask)
++					continue;
++				c->system_seen[index / 8u] |= mask;
++			} else if (c->first == CODEPLUG_KV_NONE) {
+ 				c->first = (uint16_t)at;
+-			} else if (seen_flash(data, c->first, at, k)) {
++			} else if (seen(read_page + c->first, at - c->first, k)) {
+ 				continue;	// a later entry of a key: no reader takes it (docs/spec/codeplug-settings.md 4)
+ 			}
+-			if (max != 0 && !board.flash->read(data + at + ENTRY_HDR, buf, n < max ? n : max)) {
+-				break;
+-			}
++			if (max)
++				memcpy(buf, e + ENTRY_HDR, n < max ? n : max);
+ 			*key = k;
+ 			found = n;
+ 		}
+@@ -258,10 +286,10 @@ codeplug_kv_state_t codeplug_kv_info(uint16_t *length, uint16_t *entries)
+ 	uint16_t len = 0, count = 0;
+ 	storage_lock();
+ 	uint16_t next = 0;
+-	codeplug_kv_state_t s = check_page(0, &next, &data, &len, &count, &crc);
++	codeplug_kv_state_t s = check_page(false, 0, &next, &data, &len, &count, &crc);
+ 	if (s == CODEPLUG_KV_VALID && next) {
+ 		uint16_t more, n;
+-		s = check_page(next, NULL, &data, &more, &n, &crc);
++		s = check_page(false, next, NULL, &data, &more, &n, &crc);
+ 		if (s == CODEPLUG_KV_VALID) {
+ 			len += more;
+ 			count += n;
+@@ -372,7 +400,7 @@ static bool chain_ok(uint32_t root, uint32_t addr, const uint8_t *sector)
+ 	uint32_t data, crc;
+ 	uint16_t len, count;
+ 	if (codeplug_kv_check(sector) != CODEPLUG_KV_VALID ||
+-	    check_page((uint16_t)link, NULL, &data, &len, &count, &crc) != CODEPLUG_KV_VALID)
++	    check_page(false, (uint16_t)link, NULL, &data, &len, &count, &crc) != CODEPLUG_KV_VALID)
+ 		return false;
+ 	// Overflow contains the highest-numbered channel tags, in order.
+ 	// One pass avoids a flash scan for every channel in a large codeplug.
+diff --git a/core/codeplug/codeplug_kv.h b/core/codeplug/codeplug_kv.h
+index 9bf8247..b8b312b 100644
+--- a/core/codeplug/codeplug_kv.h
++++ b/core/codeplug/codeplug_kv.h
+@@ -150,6 +150,7 @@ typedef struct {
+ 	uint16_t tail;		// active continuation offset, zero while reading the root
+ 	uint16_t next;		// root's continuation when the walk started
+ 	uint32_t root_crc;
++	uint8_t *system_seen;	// optional 32-byte bitmap for the 256 system entries, zeroed by caller
+ } codeplug_kv_cursor_t;
+ #define CODEPLUG_KV_NONE	0xFFFFu
+ void codeplug_kv_begin(codeplug_kv_cursor_t *c, uint16_t lo, uint16_t hi);
+diff --git a/core/codeplug/codeplug_records.c b/core/codeplug/codeplug_records.c
+index 837a9de..5cc26f6 100644
+--- a/core/codeplug/codeplug_records.c
++++ b/core/codeplug/codeplug_records.c
+@@ -115,6 +115,8 @@ int codeplug_sys_entry_next(int *at, uint8_t system, uint8_t cls, codeplug_sys_e
+ 	// The area holds entries in no order: the lowest matching number after *at. Entries are few and read when a
+ 	// system starts
+ 	codeplug_kv_begin(&c, (uint16_t)(CODEPLUG_KEY_SYS_CHAN + *at + 1), (uint16_t)(CODEPLUG_KEY_SYS_CHAN + 0xFFu));
++	uint8_t seen[32] = { 0 };
++	c.system_seen = seen;
+ 	while ((len = codeplug_kv_next(&c, &k, v, sizeof v)) >= 0) {
+ 		int n = k - CODEPLUG_KEY_SYS_CHAN;
+ 		if (len < (int)CODEPLUG_SYS_ENTRY_HDR || v[0] != system || v[1] != cls || (best >= 0 && n > best)) {
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index d84d3c0..79176da 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -1871,17 +1871,27 @@ static bool channel_locked(const channel_t *ch)
+ #endif
+ }
+ 
+-static void channel_step(radio_sm_t *sm, int dir, uint32_t now_ms)
++static void channel_step(radio_sm_t *sm, int dir, int steps, uint32_t now_ms)
+ {
+ 	uint16_t pos;
+ 	channel_t ch;
+ 	int start = sm->view.zone_pos + dir;
++	int first = -1, visited = 0;
+ 	for (int i = 0;; i++) {
+ 		if (i >= sm->zone.count || !find_channel(&sm->zone, start, dir, &pos, &ch)) {
+ 			return;		// nothing else in the zone the radio can use
+ 		}
+ 		if (!channel_locked(&ch)) {
+-			break;
++			// A rotary burst needs only the final modem setup. After one full
++			// circuit, reduce any remaining complete circuits to avoid long loops.
++			if (first == pos)
++				steps = (steps - 1) % visited + 1;
++			else if (first < 0)
++				first = pos;
++			visited++;
++			if (--steps == 0)
++				break;
++			i = -1;
+ 		}
+ 		start = pos + dir;
+ 	}
+@@ -12358,12 +12368,11 @@ void radio_sm_request(radio_sm_t *sm, const radio_req_t *req, uint32_t now_ms)
+ 		if (busy || steps == 0) {
+ 			break;
+ 		}
+-		for (int i = 0; i < steps; i++) {
+-			if (sm->view.vfo) {
++		if (sm->view.vfo) {
++			for (int i = 0; i < steps; i++)
+ 				vfo_step(sm, dir, now_ms);
+-			} else {
+-				channel_step(sm, dir, now_ms);
+-			}
++		} else {
++			channel_step(sm, dir, steps, now_ms);
+ 		}
+ 		break;
+ 	case RREQ_VFO_STEP:
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+index c334f15..55ac84c 100644
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -422,6 +422,13 @@ static void radio_task(void *arg)
+ 				else {
+ 					radio_sm_request(&sm, &req, hal_millis());
+ 				}
++				// Consecutive codeplug loads can starve idle. Publish each selection
++				// and service the modem before taking another queued navigation key.
++				if (req.type == RREQ_CH_STEP || req.type == RREQ_ZONE || req.type == RREQ_ZONE_POS ||
++				    req.type == RREQ_SCAN || req.type == RREQ_SCAN_VFO) {
++					vTaskDelay(2);
++					break;
++				}
+ 			} while (xQueueReceive(requests, &req, 0) == pdTRUE);
+ 		}
+ 		TickType_t now = xTaskGetTickCount();
+diff --git a/hal/hal_flash.h b/hal/hal_flash.h
+index d6b5181..c50b193 100644
+--- a/hal/hal_flash.h
++++ b/hal/hal_flash.h
+@@ -77,6 +77,9 @@ typedef struct {
+ 	// journaled erase and program
+ 	bool (*replace)(uint32_t addr, const void *data);
+ 	const hal_flash_map_t *map;	// NULL: no areas for the core (nothing is stored)
++	// Optional monotonic counter for cached readers. Advance before each program or erase,
++	// including failed attempts. NULL requires fresh validation on every new walk.
++	uint32_t (*generation)(void);
+ } hal_flash_t;
+ 
+ #endif
+diff --git a/platform/hrc7000/flash_spi0.c b/platform/hrc7000/flash_spi0.c
+index fec3624..ea7de46 100644
+--- a/platform/hrc7000/flash_spi0.c
++++ b/platform/hrc7000/flash_spi0.c
+@@ -16,6 +16,8 @@ static const hrc_flash_cfg_t *cfg;
+ static SemaphoreHandle_t lock;
+ static bool ready;
+ static uint32_t jedec;
++static volatile uint32_t flash_generation;
++static uint32_t generation(void) { return flash_generation; }
+ static TaskHandle_t holder;		// who has the lock, for the diagnostics page
+ static uint32_t held_since;
+ 
+@@ -62,6 +64,7 @@ static bool init(void)
+ 	hrc_ssi_init(SPI0_BASE, 4u);	// APB / 4 = 21 MHz (42 MHz is within the chip's rating; slower is safer)
+ 	hal_delay_us(200);		// 160 us from power-up to the first command
+ 	take();
++	flash_generation++;
+ 	bool ok = spi_nor_probe(&nor) && nor.size != 0;
+ 	uint8_t id[SPI_NOR_UID_LEN];
+ 	if (ok && spi_nor_read_uid(&nor, id)) {
+@@ -101,6 +104,7 @@ static bool wr(uint32_t addr, const void *buf, uint32_t len)
+ 		return false;
+ 	}
+ 	take();
++	flash_generation++;
+ 	bool ok = spi_nor_program(&nor, addr, buf, len);
+ 	give();
+ 	return ok;
+@@ -112,6 +116,7 @@ static bool er(uint32_t addr)
+ 		return false;
+ 	}
+ 	take();
++	flash_generation++;
+ 	bool ok = spi_nor_erase_sector(&nor, addr);
+ 	give();
+ 	return ok;
+@@ -124,6 +129,7 @@ hal_flash_t hrc_flash_spi0 = {
+ 	.read = rd,
+ 	.write = wr,
+ 	.erase = er,
++	.generation = generation,
+ };
+ 
+ void hrc_flash_spi0_configure(const hrc_flash_cfg_t *c)
+diff --git a/tests/host/codeplugKvTest.c b/tests/host/codeplugKvTest.c
+index 7596e09..d56e8a0 100644
+--- a/tests/host/codeplugKvTest.c
++++ b/tests/host/codeplugKvTest.c
+@@ -645,8 +645,50 @@ static void test_channel_tail(void)
+ 	CHECK(codeplug_kv_get(tag, &v, 1) == 1 && v == 'A');
+ }
+ 
++static uint32_t generation;
++static uint32_t test_generation(void) { return generation; }
++
++static void test_scan_burst(void)
++{
++	fresh();
++	static uint8_t data[4000];
++	uint8_t *root = sim_flash_data + AREA, *tail = sim_flash_data + EE + 0xF000;
++	uint16_t len = 0;
++	for (unsigned i = 0; i < 128; i++)
++		len += entry(data + len, CODEPLUG_KEY_CH_TAG + i, "0123456789", 10);
++	raw_area(data, len, 1, 16, false);
++	memcpy(tail, root, STORAGE_SECTOR);
++	len = 0;
++	for (unsigned i = 0; i < 200; i++)
++		len += entry(data + len, CODEPLUG_KEY_SYS_CHAN + i, "0123456789abcdef", 16);
++	raw_area(data, len, 1, 16, false);
++	put32(root + 12, 0xF000);
++	uint32_t reads[2];
++	uint8_t v;
++	for (unsigned pass = 0; pass < 2; pass++) {
++		if (pass)
++			sim_flash.generation = test_generation;
++		uint32_t start = sim_flash_reads();
++		for (unsigned i = 0; i < 80; i++) {
++			CHECK(codeplug_kv_get(CODEPLUG_KEY_CH_TAG + i, &v, 1) == 10 && v == '0');
++			CHECK(codeplug_kv_get(CODEPLUG_KEY_CH_TAG + 300 + i, &v, 1) < 0);
++		}
++		reads[pass] = sim_flash_reads() - start;
++	}
++	printf("80 scan pairs: %u uncached reads, %u cached reads\n", (unsigned)reads[0], (unsigned)reads[1]);
++	CHECK(reads[1] <= 350 && reads[1] * 8 < reads[0]);
++	generation++;
++	tail[20] ^= 1;
++	CHECK(codeplug_kv_get(CODEPLUG_KEY_CH_TAG, &v, 1) < 0);
++	tail[20] ^= 1;
++	generation++;
++	CHECK(codeplug_kv_get(CODEPLUG_KEY_CH_TAG, &v, 1) == 10 && v == '0');
++	sim_flash.generation = NULL;
++}
++
+ int main(void)
+ {
++	test_scan_burst();
+ 	test_channel_tail();
+ 	test_blank();
+ 	test_edits();
+diff --git a/tests/host/p25CodeplugTest.c b/tests/host/p25CodeplugTest.c
+index 018ec4c..4eb7fce 100644
+--- a/tests/host/p25CodeplugTest.c
++++ b/tests/host/p25CodeplugTest.c
+@@ -337,6 +337,40 @@ static void put_ctl(uint8_t n, uint8_t site, uint32_t rx)
+ 	put((uint16_t)(CODEPLUG_KEY_SYS_CHAN + n), hd, 4, b, 10);
+ }
+ 
++// A large mixed system list with the current system stored last.
++static void test_large_system_list(void)
++{
++	fresh();
++	uint8_t hd[CODEPLUG_SYS_HDR] = { CODEPLUG_SYSTYPE_P25_TRUNK };
++	uint8_t block[P25_CP_TSYS_LEN] = { 0 };
++	put(CODEPLUG_KEY_SYSTEM + 2, hd, sizeof hd, block, sizeof block);
++	uint8_t other[4] = { 1, CODEPLUG_ENTRY_CHANNEL, 0, CODEPLUG_ENTRY_CONTROL };
++	uint8_t body[10] = { 0 };
++	for (unsigned i = 14; i < 139; i++)
++		put((uint16_t)(CODEPLUG_KEY_SYS_CHAN + i), other, 4, body, 10);
++	for (unsigned i = 0; i < 14; i++) {
++		if (i == 0 || i == 4 || i == 8 || i == 11) {
++			uint8_t site[4] = { 2, CODEPLUG_ENTRY_SITE, 0, 0 };
++			put((uint16_t)(CODEPLUG_KEY_SYS_CHAN + i), site, 4, body, 2);
++		} else {
++			put_ctl(i, 0, 851000000 + i * 12500);
++		}
++	}
++	channel_t c = make("Large", 851012500, 851012500);
++	CHECK(codeplug_set_channel(21, &c));
++	codeplug_tag_t tag = { .kind = CODEPLUG_KIND_P25_TRUNK, .system = 2 };
++	uint8_t flags = 0;
++	CHECK(codeplug_tag_write(21, "Large", &tag, &flags, 1));
++	CHECK(codeplug_channel(21, &c));
++	static p25_trunk_cfg_t cfg;
++	uint32_t start = sim_flash_reads();
++	CHECK(p25_trunk_load(21, &c, &cfg));
++	uint32_t reads = sim_flash_reads() - start;
++	printf("Large P25 system load: %u flash reads\n", (unsigned)reads);
++	CHECK(reads < 20000);
++	CHECK(cfg.ctl_count == 10 && cfg.ctl[0].rx_hz == 851012500 && cfg.ctl[9].rx_hz == 851162500);
++}
++
+ static void test_trunk_load(void)
+ {
+ 	fresh();
+@@ -434,6 +468,7 @@ int main(void)
+ 	test_conv_load();
+ 	test_conv_save();
+ #if CONFIG_P25_TRUNK
++	test_large_system_list();
+ 	test_trunk_load();
+ #endif
+ 	sim_flash_free();

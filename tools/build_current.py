@@ -884,6 +884,8 @@ def main():
 		               LANG_ES='y', LANG_DEFAULT_ES='y')
 		if args.tetra_board == 'dm1801pro':
 			options.update(UI_KAWAII='n', MONITOR_SCAN='n', CW='n')
+	if args.tetra_board == 'dm32':
+		run('git', 'apply', '--binary', PATCH_DIR / 'dm32-trunk-watchdog.patch', cwd=tree)
 	make_args = ('BOARD=' + args.tetra_board, 'CROSS=' + args.cross, 'GITVERSION=' + version, 'GITDIRTY=',
 	             'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset,
 	             *variant, *bench_options, *extended_options, *lto_options,
