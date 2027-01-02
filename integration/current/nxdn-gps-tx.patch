@@ -1,0 +1,945 @@
+diff --git a/core/nxdn/nxdn.h b/core/nxdn/nxdn.h
+index 9b0998b..af43645 100644
+--- a/core/nxdn/nxdn.h
++++ b/core/nxdn/nxdn.h
+@@ -78,6 +78,13 @@
+ #define NXDN_MSG_TX_REL_EX	0x07
+ #define NXDN_MSG_TX_REL		0x08
+ #define NXDN_MSG_IDLE		0x10
++#define NXDN_MSG_DCALL_HDR	0x09		// a data call's header (RDCH, UDCH)
++#define NXDN_MSG_DCALL		0x0B		// its data: frame and block number, then a 20-octet block
++// A data call after a voice call (nxdn_call_tx_data): unconfirmed, at most this many 20-octet blocks. Icom radios
++// send an NMEA sentence this way, its first octet NXDN_DATA_GPS (what MMDVM gateways and their APRS gates read)
++#define NXDN_DCALL_BLOCK_BYTES	20
++#define NXDN_DCALL_MAX_BLOCKS	5
++#define NXDN_DATA_GPS		0x06
+ // Call type (6.5.x)
+ #define NXDN_CALL_BROADCAST	0
+ #define NXDN_CALL_GROUP		1		// conference group call
+@@ -154,6 +161,13 @@ int nxdn_cac_get(const uint8_t *hard, const int8_t *soft, nxdn_fec_work_t *w, ui
+ #define NXDN_LCAC_SYMS		(NXDN_SACCH_SYM + 126)
+ void nxdn_lcac_put(uint8_t *frame, const uint8_t in[NXDN_LCAC_BYTES]);
+ int nxdn_lcac_get(const uint8_t *hard, const int8_t *soft, nxdn_fec_work_t *w, uint8_t out[NXDN_LCAC_BYTES]);
++// UDCH (4.5, user data channel): behind the LICH in place of SACCH and voice. SR (8) and a 176-bit message (22 octets)
++// in 184 bits, CRC-15, punctured like the CAC (G2 of inputs 1 and 5 of 7) to 348 bits, 29 x 12. in: NXDN_UDCH_BYTES,
++// MSB first (SR in byte 0, the message from byte 1)
++#define NXDN_UDCH_BITS		184
++#define NXDN_UDCH_BYTES		23
++#define NXDN_UDCH_MSG_BYTES	22
++void nxdn_udch_put(uint8_t *frame, const uint8_t in[NXDN_UDCH_BYTES]);
+ // n = 0..3. The 72 bits as on air, descrambled: their FEC is the voice path's (docs/spec/nxdn.md 5)
+ void nxdn_vch_put(uint8_t *frame, uint8_t n, const uint8_t in[NXDN_EHR_BYTES]);
+ void nxdn_vch_get(const uint8_t *hard, uint8_t n, uint8_t out[NXDN_EHR_BYTES]);
+@@ -283,6 +297,9 @@ typedef struct {
+ 	uint8_t msg[NXDN_LCAC_BYTES];	// VCALL, as FACCH1 and SACCH carry it; a burst's SR and long CAC message
+ 	uint8_t rel[NXDN_FACCH1_BYTES];	// TX_REL
+ 	uint8_t frame[NXDN_FRAME_BYTES];
++	// A data call sent after the release (nxdn_call_tx_data): its blocks, how many, the next one to send
++	uint8_t data[NXDN_DCALL_MAX_BLOCKS * NXDN_DCALL_BLOCK_BYTES];
++	uint8_t data_blocks, data_next;
+ #if CONFIG_NXDN_SCRAMBLER
+ 	uint16_t scramble_key;	// the seed of this transmission; 0 means clear or AES
+ #endif
+@@ -314,5 +331,9 @@ bool nxdn_call_tx_voice(nxdn_call_tx_t *t, const uint8_t ehr[NXDN_EHR_BYTES]);
+ // release frame
+ void nxdn_call_tx_end(nxdn_call_tx_t *t, const uint8_t silence[NXDN_EHR_BYTES]);
+ bool nxdn_call_tx_done(const nxdn_call_tx_t *t);
++// After the voice call's release, send len octets (at most NXDN_DCALL_MAX_BLOCKS blocks; the last one filled with
++// zeros) as one unconfirmed data call from the same unit to the same destination: DCALL_HDR, the blocks numbered down
++// to 0, TX_REL, each in a UDCH frame. Between begin and nxdn_call_tx_end; not for bursts. False: too long, or too late
++bool nxdn_call_tx_data(nxdn_call_tx_t *t, const uint8_t *data, uint8_t len);
+ 
+ #endif
+diff --git a/core/nxdn/nxdn_call.c b/core/nxdn/nxdn_call.c
+index 99a497a..756b097 100644
+--- a/core/nxdn/nxdn_call.c
++++ b/core/nxdn/nxdn_call.c
+@@ -398,7 +398,48 @@ void nxdn_call_rx_init(nxdn_call_rx_t *c, uint8_t ran, const nxdn_call_sink_t *s
+ }
+ 
+ // ── Transmit (TS 1-B 4.1.3, figure 4.1-7) ──
+-enum { TX_PRE, TX_HEAD, TX_SF, TX_END, TX_DONE, TX_BURST };
++enum { TX_PRE, TX_HEAD, TX_SF, TX_END, TX_DONE, TX_BURST, TX_DHDR, TX_DATA, TX_DREL };
++
++// A UDCH frame of the data call after the release: SR with the RAN alone (a single message), then the message
++static void udch_frame(nxdn_call_tx_t *t, const uint8_t msg[NXDN_UDCH_MSG_BYTES])
++{
++	uint8_t in[NXDN_UDCH_BYTES];
++
++	in[0] = NXDN_SR(3, t->ran);
++	memcpy(&in[1], msg, NXDN_UDCH_MSG_BYTES);
++	nxdn_frame_begin(t->frame, NXDN_LICH(t->rf, NXDN_USC_UDCH, 0, t->dir));
++	nxdn_udch_put(t->frame, in);
++	t->nsyms = t->ready = NXDN_FRAME_SYMS;
++}
++
++// The data call's messages, with the voice call's unit, destination and call type (t->rel: a TX_REL)
++static void data_msg(const nxdn_call_tx_t *t, uint8_t state, uint8_t msg[NXDN_UDCH_MSG_BYTES])
++{
++	memset(msg, 0, NXDN_UDCH_MSG_BYTES);
++	switch (state) {
++	case TX_DHDR:
++		// DCALL_HDR: CC option, call type (the data call option 0: half duplex, 4800 bit/s), source, destination,
++		// clear; packet information: unconfirmed, the blocks less one, no pad octets, the first fragment
++		memcpy(msg, t->rel, 7);
++		msg[0] = NXDN_MSG_DCALL_HDR;
++		msg[2] &= 0xE0;
++		msg[8] = (uint8_t)(t->data_blocks - 1);
++		msg[9] = 0x08;
++		break;
++	case TX_DATA: {
++		uint8_t left = (uint8_t)(t->data_blocks - 1 - t->data_next);
++
++		// Frame number 0, block number counting down: 0 is the last
++		msg[0] = NXDN_MSG_DCALL;
++		msg[1] = left & 0x0F;
++		memcpy(&msg[2], &t->data[t->data_next * NXDN_DCALL_BLOCK_BYTES], NXDN_DCALL_BLOCK_BYTES);
++		break;
++	}
++	default:
++		memcpy(msg, t->rel, NXDN_FACCH1_BYTES);
++		break;
++	}
++}
+ 
+ // A FACCH1 frame of a superframe at 9600 bit/s: the second and fourth (TS 1-B 4.1.2.1)
+ static bool facch_frame(const nxdn_call_tx_t *t)
+@@ -470,6 +511,15 @@ static void tx_frame(nxdn_call_tx_t *t, uint8_t state)
+ 			t->ready = 0;
+ 		}
+ 		break;
++	case TX_DHDR:
++	case TX_DATA:
++	case TX_DREL: {
++		uint8_t msg[NXDN_UDCH_MSG_BYTES];
++
++		data_msg(t, state, msg);
++		udch_frame(t, msg);
++		break;
++	}
+ 	case TX_BURST:
+ 		nxdn_frame_begin(t->frame, NXDN_LICH(NXDN_RF_RCCH, NXDN_USC_LCAC, 0, NXDN_DIR_INBOUND));
+ 		nxdn_lcac_put(t->frame, t->msg);
+@@ -565,12 +615,37 @@ void nxdn_call_tx_sent(nxdn_call_tx_t *t, uint16_t n)
+ #endif
+ 		tx_frame(t, t->ending ? TX_END : TX_SF);
+ 		break;
++	case TX_END:
++		// The voice call is over: its data call, if one was given
++		t->data_next = 0;
++		tx_frame(t, t->data_blocks ? TX_DHDR : TX_DONE);
++		break;
++	case TX_DHDR:
++		tx_frame(t, TX_DATA);
++		break;
++	case TX_DATA:
++		if (++t->data_next < t->data_blocks)
++			tx_frame(t, TX_DATA);
++		else
++			tx_frame(t, TX_DREL);
++		break;
+ 	default:
+ 		tx_frame(t, TX_DONE);
+ 		break;
+ 	}
+ }
+ 
++bool nxdn_call_tx_data(nxdn_call_tx_t *t, const uint8_t *data, uint8_t len)
++{
++	if (t->burst || t->ending || t->state >= TX_DONE || len == 0 ||
++	    len > NXDN_DCALL_MAX_BLOCKS * NXDN_DCALL_BLOCK_BYTES)
++		return false;
++	memset(t->data, 0, sizeof t->data);
++	memcpy(t->data, data, len);
++	t->data_blocks = (uint8_t)((len + NXDN_DCALL_BLOCK_BYTES - 1) / NXDN_DCALL_BLOCK_BYTES);
++	return true;
++}
++
+ bool nxdn_call_tx_wants_voice(const nxdn_call_tx_t *t)
+ {
+ 	return t->state == TX_SF && !facch_frame(t) && t->nvoice < NXDN_VOICE_FRAMES;
+diff --git a/core/nxdn/nxdn_engine.c b/core/nxdn/nxdn_engine.c
+index 07403d5..7f5dd27 100644
+--- a/core/nxdn/nxdn_engine.c
++++ b/core/nxdn/nxdn_engine.c
+@@ -351,6 +351,10 @@ bool nxdn_engine_tx_prepare(nxdn_engine_t *e)
+ 			.cipher = NXDN_CIPHER_NONE,
+ 		};
+ 
++		// Taken now whatever this call turns out to be: never left for a later one
++		uint8_t data_len = e->tx_data_len;
++
++		e->tx_data_len = 0;
+ 		e->tx_stop = e->tx_ended = false;
+ #if CONFIG_NXDN_SCRAMBLER
+ 		if (e->cfg.scramble_tx) {
+@@ -383,14 +387,28 @@ bool nxdn_engine_tx_prepare(nxdn_engine_t *e)
+ 			nxdn_call_tx_begin_enc(&e->tx, &v, e->cfg.tx_ran, NXDN_DIR_INBOUND, e->cfg.rate9600, e->cfg.aes_key, iv);
+ 		} else
+ #endif
++		{
+ 		// A subscriber unit sends inbound, direct or through a repeater (table 5.2-2)
+ 		nxdn_call_tx_begin(&e->tx, &v, e->cfg.tx_ran, NXDN_DIR_INBOUND, e->cfg.rate9600);
+ 		if (e->cfg.trunk)
+ 			e->tx.rf = NXDN_RF_RTCH;
++		else if (data_len && !e->cfg.rate9600)
++			// The data call goes in the clear, only after a clear call, and at 4800 bit/s (what hotspots pass on)
++			(void)nxdn_call_tx_data(&e->tx, e->tx_data, data_len);
++		}
+ 	}
+ 	return air_session_tx_prime(&e->session);
+ }
+ 
++bool nxdn_engine_tx_data(nxdn_engine_t *e, const uint8_t *data, uint8_t len)
++{
++	if (len > sizeof e->tx_data || air_session_tx_state(&e->session) != AIR_TX_IDLE)
++		return false;
++	memcpy(e->tx_data, data, len);
++	e->tx_data_len = len;
++	return true;
++}
++
+ bool nxdn_engine_tx_burst(nxdn_engine_t *e, const uint8_t *msg)
+ {
+ 	if (e->cfg.dpmr_rx || !air_session_is_open(&e->session) || !(e->session.fit & AIR_FIT_TX) ||
+diff --git a/core/nxdn/nxdn_engine.h b/core/nxdn/nxdn_engine.h
+index 4e3d70a..e0ddc5b 100644
+--- a/core/nxdn/nxdn_engine.h
++++ b/core/nxdn/nxdn_engine.h
+@@ -84,6 +84,9 @@ typedef struct {
+ 	uint8_t aes_key[32];		// room for the channel's key, which the radio core loads (cfg.aes_key points here)
+ #endif
+ 	void *ctx;
++	// A data call to send after the next transmission's voice (nxdn_engine_tx_data), taken by prepare
++	uint8_t tx_data[NXDN_DCALL_MAX_BLOCKS * NXDN_DCALL_BLOCK_BYTES];
++	uint8_t tx_data_len;
+ 	volatile bool tx_stop;		// the radio core let go: end at the next frame boundary
+ 	bool tx_ended;			// ... and the call layer knows
+ 	uint8_t dpmr_next_fn;	// odd numbered CCH expected after the last FS2
+@@ -115,6 +118,10 @@ void nxdn_engine_set(nxdn_engine_t *e, const nxdn_engine_cfg_t *cfg);
+ // go. stop: the operator let go: the frame on air is finished and a release frame sent. state: AIR_TX_DONE = switch
+ // the transmitter off (hal_radio_t.tx_off), then clear
+ bool nxdn_engine_tx_prepare(nxdn_engine_t *e);
++// Before prepare (the same task): the next transmission ends with these octets as a data call (nxdn_call_tx_data).
++// Only a clear call on a conventional channel takes it: never an encrypted or scrambled one, nor a trunked one. Used
++// once, by the next prepare. False: too long, or a transmission is under way
++bool nxdn_engine_tx_data(nxdn_engine_t *e, const uint8_t *data, uint8_t len);
+ bool nxdn_engine_tx_go(nxdn_engine_t *e);
+ // Trunking: one inbound control channel burst with msg (NXDN_LCAC_MSG_BYTES) on the TX RAN, primed as prepare does;
+ // then hal_radio_t.tx() on the control channel's inbound frequency and go. False: not idle, no transmit fit
+diff --git a/core/nxdn/nxdn_frame.c b/core/nxdn/nxdn_frame.c
+index 058b08c..0c0428d 100644
+--- a/core/nxdn/nxdn_frame.c
++++ b/core/nxdn/nxdn_frame.c
+@@ -120,6 +120,10 @@ static const chan_t cac = { NXDN_CAC_BITS, 16, CRC16_POLY, 7, 0x5D, 12, NXDN_SAC
+ // Long CAC (inbound RCCH): 136 + 16 + 4 = 156 -> 312 -> of each 26 coded bits the 2nd, 8th, 10th, 12th and 20th erased
+ // (G2 of inputs 0, 3, 4, 5 and 9 of 13) -> 252, 21 x 12
+ static const chan_t lcac = { NXDN_LCAC_BITS, 16, CRC16_POLY, 13, 0x0C77, 12, NXDN_SACCH_SYM, 252 };
++// UDCH: 184 + 15 + 4 = 203 -> 406 -> punctured as the CAC -> 348, 29 x 12. Behind the LICH (transmit only: its
++// decoder would need a larger nxdn_fec_work_t)
++#define CRC15_POLY	0x4CC5	// x15 + x14 + x11 + x10 + x7 + x6 + x2 + 1
++static const chan_t udch = { NXDN_UDCH_BITS, 15, CRC15_POLY, 7, 0x5D, 12, NXDN_SACCH_SYM, 348 };
+ 
+ static bool g2_kept(const chan_t *c, uint16_t i)
+ {
+@@ -137,7 +141,7 @@ static uint16_t ileave(const chan_t *c, uint16_t y)
+ 
+ static void chan_put(const chan_t *c, uint8_t *frame, uint16_t sym0, const uint8_t *data)
+ {
+-	uint8_t in[24] = { 0 }, enc[48];
++	uint8_t in[26] = { 0 }, enc[51];
+ 	uint16_t n = (uint16_t)(c->data_bits + c->crc_width + 4), crc, y = 0;
+ 
+ 	for (uint16_t i = 0; i < c->data_bits; i++)
+@@ -212,6 +216,11 @@ int nxdn_lcac_get(const uint8_t *hard, const int8_t *soft, nxdn_fec_work_t *w, u
+ 	return chan_get(&lcac, hard, soft, lcac.sym0, w, out);
+ }
+ 
++void nxdn_udch_put(uint8_t *frame, const uint8_t in[NXDN_UDCH_BYTES])
++{
++	chan_put(&udch, frame, udch.sym0, in);
++}
++
+ // A FACCH1 takes VCH 1-2 or VCH 3-4 (72 symbols)
+ void nxdn_facch1_put(uint8_t *frame, uint8_t half, const uint8_t in[NXDN_FACCH1_BYTES])
+ {
+diff --git a/core/nxdn/nxdn_gps.c b/core/nxdn/nxdn_gps.c
+new file mode 100644
+index 0000000..6c62375
+--- /dev/null
++++ b/core/nxdn/nxdn_gps.c
+@@ -0,0 +1,104 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Our position in an NXDN data call, as Icom radios send it (nxdn_gps.h)
++#include "nxdn_gps.h"
++
++#include "nxdn.h"
++
++typedef struct {
++	char s[96];
++	uint8_t n;
++} text_t;
++
++static void put_c(text_t *t, char c)
++{
++	if (t->n < sizeof t->s)
++		t->s[t->n++] = c;
++}
++
++static void put_s(text_t *t, const char *s)
++{
++	while (*s)
++		put_c(t, *s++);
++}
++
++// v in exactly `digits` decimal digits (0 pads)
++static void put_u(text_t *t, uint32_t v, uint8_t digits)
++{
++	char d[10];
++
++	for (uint8_t i = 0; i < digits; i++) {
++		d[digits - 1 - i] = (char)('0' + v % 10);
++		v /= 10;
++	}
++	for (uint8_t i = 0; i < digits; i++)
++		put_c(t, d[i]);
++}
++
++// A whole number without leading zeros
++static void put_n(text_t *t, uint32_t v)
++{
++	uint8_t digits = 1;
++
++	for (uint32_t x = v; x >= 10; x /= 10)
++		digits++;
++	put_u(t, v, digits);
++}
++
++// Degrees (1e-7) as NMEA's ddmm.mmmm or dddmm.mmmm with its hemisphere letter
++static void put_angle(text_t *t, int32_t e7, uint8_t deg_digits, char pos, char neg)
++{
++	uint32_t a = e7 < 0 ? (uint32_t)(-(int64_t)e7) : (uint32_t)e7;
++	uint32_t deg = a / 10000000u;
++	// Ten-thousandths of a minute, rounded: frac * 60 * 1e4 / 1e7
++	uint32_t m4 = (uint32_t)(((uint64_t)(a % 10000000u) * 6u + 50u) / 100u);
++
++	if (m4 >= 600000u) {
++		m4 -= 600000u;
++		deg++;
++	}
++	put_u(t, deg, deg_digits);
++	put_u(t, m4 / 10000u, 2);
++	put_c(t, '.');
++	put_u(t, m4 % 10000u, 4);
++	put_c(t, ',');
++	put_c(t, e7 < 0 ? neg : pos);
++}
++
++static const char hex[] = "0123456789ABCDEF";
++
++uint8_t nxdn_gps_icom(const nxdn_gps_fix_t *f, uint8_t *out, uint8_t size)
++{
++	text_t t = { .n = 0 };
++	uint8_t x = 0;
++
++	put_s(&t, "$GPRMC,");
++	put_u(&t, f->utc_hms == 0xFFFFFFFFu || f->utc_hms > 235959u ? 0 : f->utc_hms, 6);
++	put_s(&t, ",A,");
++	put_angle(&t, f->lat, 2, 'N', 'S');
++	put_c(&t, ',');
++	put_angle(&t, f->lon, 3, 'E', 'W');
++	put_c(&t, ',');
++	// Knots with one decimal: km/h * 10 / 1.852
++	uint32_t kn10 = f->speed_kmh == 0xFFFFu ? 0 : ((uint32_t)f->speed_kmh * 10000u + 926u) / 1852u;
++	put_n(&t, kn10 / 10);
++	put_c(&t, '.');
++	put_u(&t, kn10 % 10, 1);
++	put_c(&t, ',');
++	put_n(&t, f->course > 359 ? 0 : f->course);
++	put_s(&t, ".0,");
++	put_u(&t, f->date > 311299u ? 0 : f->date, 6);
++	put_s(&t, ",,");
++	for (uint8_t i = 1; i < t.n; i++)
++		x ^= (uint8_t)t.s[i];
++	put_c(&t, '*');
++	put_c(&t, hex[x >> 4]);
++	put_c(&t, hex[x & 15]);
++	put_s(&t, "\r\n");
++	if (t.n >= sizeof t.s || 1u + t.n > size)
++		return 0;
++	out[0] = NXDN_DATA_GPS;
++	for (uint8_t i = 0; i < t.n; i++)
++		out[1 + i] = (uint8_t)t.s[i];
++	return (uint8_t)(1 + t.n);
++}
+diff --git a/core/nxdn/nxdn_gps.h b/core/nxdn/nxdn_gps.h
+new file mode 100644
+index 0000000..a491ef7
+--- /dev/null
++++ b/core/nxdn/nxdn_gps.h
+@@ -0,0 +1,23 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Our position as Icom radios send it after an NXDN voice call: the user data of a data call (nxdn_call_tx_data), the
++// octet NXDN_DATA_GPS and an NMEA RMC sentence. MMDVM hotspots pass it on; NXDN gateways and their APRS gates read it.
++// Integer arithmetic only, no board call: the host tests run it.
++#ifndef RFOUNDRY_NXDN_GPS_H
++#define RFOUNDRY_NXDN_GPS_H
++
++#include <stdint.h>
++
++typedef struct {
++	int32_t lat, lon;	// 1e-7 degree
++	uint16_t speed_kmh;	// 0xFFFF unknown
++	uint16_t course;	// 0..359, 0xFFFF unknown
++	uint32_t utc_hms;	// hhmmss, 0xFFFFFFFF unknown
++	uint32_t date;		// ddmmyy, 0 unknown
++} nxdn_gps_fix_t;
++
++// The data call's octets into out (at most size), or 0 when they don't fit. Unknown fields are sent as zeros, never
++// left empty: some readers split the sentence with strtok, which merges empty fields
++uint8_t nxdn_gps_icom(const nxdn_gps_fix_t *f, uint8_t *out, uint8_t size);
++
++#endif
+diff --git a/core/position/position.c b/core/position/position.c
+index 877d19b..b4d57c2 100644
+--- a/core/position/position.c
++++ b/core/position/position.c
+@@ -93,6 +93,8 @@ void position_init(void)
+ static void cfg_from_settings(const settings_t *s, position_cfg_t *c)
+ {
+ 	cfg_default(c);
++	// A byte of its own (settings.h): 0 in every record written before it existed
++	c->nxdn_gps = s->nxdn_gps == 1;
+ 	if ((s->aprs_misc & SETTINGS_APRS_MISC_POSITION) == 0 && s->aprs_stored != 1) {
+ 		return;
+ 	}
+@@ -116,6 +118,7 @@ static void cfg_to_settings(const position_cfg_t *c, settings_t *s)
+ 	s->aprs_flags2 = (uint8_t)((s->aprs_flags2 & ~(SETTINGS_APRS2_DMR_GPS | SETTINGS_APRS2_YSF_GPS)) |
+ 				   (c->dmr_gps ? SETTINGS_APRS2_DMR_GPS : 0) |
+ 				   (c->ysf_gps ? SETTINGS_APRS2_YSF_GPS : 0));
++	s->nxdn_gps = c->nxdn_gps ? 1u : 0u;
+ }
+ 
+ void position_load(const settings_t *s)
+diff --git a/core/position/position.h b/core/position/position.h
+index d5f0f23..bee9668 100644
+--- a/core/position/position.h
++++ b/core/position/position.h
+@@ -36,6 +36,7 @@ typedef struct {
+ 	uint8_t ambiguity;		// 0-4: the blur DMR reports get (APRS101 ch. 8; APRS encodes its own)
+ 	bool ysf_gps;			// send position on YSF V/D PTT
+ 	bool dmr_gps;			// our position in DMR voice calls (ETSI GPS Info LC, CONFIG_DMR_GPS)
++	bool nxdn_gps;			// our position after NXDN voice calls (an Icom-style data call, CONFIG_NXDN)
+ } position_cfg_t;
+ 
+ typedef struct {
+diff --git a/core/radio/radio_nxdn.c b/core/radio/radio_nxdn.c
+index a781d77..b80a22f 100644
+--- a/core/radio/radio_nxdn.c
++++ b/core/radio/radio_nxdn.c
+@@ -22,6 +22,10 @@
+ #include "codeplug/codeplug_records.h"
+ #include "crypto/air_nonce.h"
+ #include "nxdn/nxdn_aes.h"
++#include "nxdn/nxdn_gps.h"
++#if CONFIG_POSITION
++#include "position/position.h"
++#endif
+ #include "hal_time.h"
+ #endif
+ #if CONFIG_P25 && !defined(HAL_VOCODER_LEND_BYTES)
+@@ -908,10 +912,35 @@ void radio_nxdn_trunk_burst_drop(void)
+ 	burst_done = burst_want;
+ }
+ 
++// Our position after the voice, when Settings > Location > Send in NXDN calls is on and there is a fix (with the
++// ambiguity setting, as DMR reports have it); otherwise nothing. Every PTT sets it afresh
++static void tx_position(void)
++{
++	uint8_t data[NXDN_DCALL_MAX_BLOCKS * NXDN_DCALL_BLOCK_BYTES];
++	uint8_t len = 0;
++#if CONFIG_POSITION
++	position_cfg_t pc;
++	position_fix_t fix;
++	uint32_t err_m;
++
++	position_get_cfg(&pc);
++	if (pc.nxdn_gps && position_report(&fix, &err_m, hal_millis()) != POSITION_SRC_NONE) {
++		nxdn_gps_fix_t g = {
++			.lat = fix.lat, .lon = fix.lon, .speed_kmh = fix.speed_kmh, .course = fix.course,
++			.utc_hms = fix.utc_hms, .date = fix.date,
++		};
++
++		len = nxdn_gps_icom(&g, data, sizeof data);
++	}
++#endif
++	(void)nxdn_engine_tx_data(eng, data, len);
++}
++
+ static bool nxdn_tx_prepare(void)
+ {
+ 	if (eng == NULL)
+ 		return false;
++	tx_position();
+ 	air_session_tx_preamble(&eng->session, 0x5F, 200);
+ 	if (!nxdn_engine_tx_prepare(eng))
+ 		return false;
+diff --git a/core/settings/settings.h b/core/settings/settings.h
+index d74a2aa..7ba3e09 100644
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -279,7 +279,8 @@ typedef struct {
+ 	int8_t digital_bass_db, digital_treble_db; // previously zero-filled padding
+ 	uint8_t rs_airband_step;	// radio_settings_t.airband_step + 1, 0 = the default (25 kHz); appended
+ 	uint8_t rs_scan_start;	// 0 low, 1 current, 2 last, formerly zero padding
+-	uint8_t reserved_airband[2];	// keeps the record free of padding (settings-store.md 3)
++	uint8_t nxdn_gps;	// opt-in position after NXDN PTT, 1 = on (was reserved_airband[0]: off in older records)
++	uint8_t reserved_airband[1];	// keeps the record free of padding (settings-store.md 3)
+ } settings_t;
+ 
+ // Pages: settings_t is stored as records of SETTINGS_PAGE_BYTES each (settings-store.md 2.1). Only the pages its size
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 4f6b383..93eff33 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -5332,6 +5332,11 @@ msgctxt "SET_LABEL_SEND_IN_YSF_CALLS"
+ msgid "Send in YSF calls"
+ msgstr "Enviar en llamadas YSF"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_SEND_IN_NXDN_CALLS"
++msgid "Send in NXDN calls"
++msgstr "Enviar en llamadas NXDN"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SAVE_GPS_POSITION"
+ msgid "Save GPS position"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index 845b2f0..3ec8a82 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -5332,6 +5332,11 @@ msgctxt "SET_LABEL_SEND_IN_YSF_CALLS"
+ msgid "Send in YSF calls"
+ msgstr "Envoyer en appels YSF"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_SEND_IN_NXDN_CALLS"
++msgid "Send in NXDN calls"
++msgstr "Envoyer en appels NXDN"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SAVE_GPS_POSITION"
+ msgid "Save GPS position"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index e80fc22..fbdb8dd 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -5332,6 +5332,11 @@ msgctxt "SET_LABEL_SEND_IN_YSF_CALLS"
+ msgid "Send in YSF calls"
+ msgstr "Invia in chiamata YSF"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_SEND_IN_NXDN_CALLS"
++msgid "Send in NXDN calls"
++msgstr "Invia in chiamata NXDN"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SAVE_GPS_POSITION"
+ msgid "Save GPS position"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index d79572a..95de3dc 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -5334,6 +5334,11 @@ msgctxt "SET_LABEL_SEND_IN_YSF_CALLS"
+ msgid "Send in YSF calls"
+ msgstr "在 YSF 呼叫中发送"
+ 
++#: core/ui/ui_menus.c
++msgctxt "SET_LABEL_SEND_IN_NXDN_CALLS"
++msgid "Send in NXDN calls"
++msgstr "在 NXDN 呼叫中发送"
++
+ #: core/ui/ui_menus.c
+ msgctxt "SAVE_GPS_POSITION"
+ msgid "Save GPS position"
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 75e51a6..e06f9fc 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9802,6 +9802,10 @@ static const set_item_t s_location[] = {
+ #if CONFIG_YSF
+ 	TOGGLE(TRN(SET_LABEL_SEND_IN_YSF_CALLS, "Send in YSF calls"), "Fusion DN GPS position", UI_SET_POS_YSF_CALLS),
+ #endif
++#if CONFIG_NXDN
++	TOGGLE(TRN(SET_LABEL_SEND_IN_NXDN_CALLS, "Send in NXDN calls"), "NXDN GPS position data after PTT",
++		UI_SET_NXDN_GPS),
++#endif
+ #if CONFIG_GPS && CONFIG_SATELLITE_TLE
+ 	ACTION(TRN(SAVE_GPS_POSITION, "Save GPS position"), "save current GPS fix as fixed fallback", SA_SAVE_GPS_POS),
+ #endif
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 94fa8bd..ac949d6 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -513,7 +513,7 @@ typedef enum {
+ 	UI_SET_DMR_ROGER,	// local Motorola-style PTT release tone
+ 	UI_SET_FM_ROGER_MDC_ID,
+ 	UI_SET_SCAN_CHANNEL_NUMBER,
+-	UI_SET_FM_MDC_WHEN, UI_SET_DSTAR_DPRS,
++	UI_SET_FM_MDC_WHEN, UI_SET_DSTAR_DPRS, UI_SET_NXDN_GPS,
+ 	UI_SET_VOX_LEVEL, UI_SET_VOX_TAIL_MS,
+ 	UI_SET_P25_TX_OFFSET,
+ 	UI_SET_DIGITAL_BASS, UI_SET_DIGITAL_TREBLE,
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index 38ae409..2c74987 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -509,11 +509,13 @@ int32_t ui_svc_setting_get(uint8_t id)
+ 	case UI_SET_POS_FIXED_LAT:
+ 	case UI_SET_POS_FIXED_LON:
+ 	case UI_SET_POS_YSF_CALLS:
+-	case UI_SET_POS_DMR_CALLS: {
++	case UI_SET_POS_DMR_CALLS:
++	case UI_SET_NXDN_GPS: {
+ 		position_cfg_t pc;
+ 		position_get_cfg(&pc);
+ 		return id == UI_SET_POS_SOURCE ? pc.pref : id == UI_SET_POS_FIXED_LAT ? pc.fix_lat :
+-		       id == UI_SET_POS_FIXED_LON ? pc.fix_lon : id == UI_SET_POS_YSF_CALLS ? pc.ysf_gps : pc.dmr_gps;
++		       id == UI_SET_POS_FIXED_LON ? pc.fix_lon : id == UI_SET_POS_YSF_CALLS ? pc.ysf_gps :
++		       id == UI_SET_NXDN_GPS ? pc.nxdn_gps : pc.dmr_gps;
+ 	}
+ #endif
+ 	default:
+@@ -933,7 +935,8 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ 	case UI_SET_POS_FIXED_LAT:
+ 	case UI_SET_POS_FIXED_LON:
+ 	case UI_SET_POS_YSF_CALLS:
+-	case UI_SET_POS_DMR_CALLS: {
++	case UI_SET_POS_DMR_CALLS:
++	case UI_SET_NXDN_GPS: {
+ 		position_cfg_t pc;
+ 		position_get_cfg(&pc);
+ 		if (id == UI_SET_POS_SOURCE) {
+@@ -950,6 +953,8 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ 			pc.fix_lon = value;
+ 		} else if (id == UI_SET_POS_YSF_CALLS) {
+ 			pc.ysf_gps = value != 0;
++		} else if (id == UI_SET_NXDN_GPS) {
++			pc.nxdn_gps = value != 0;
+ 		} else {
+ 			pc.dmr_gps = value != 0;
+ 		}
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 31ed66d..87980ff 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -129,7 +129,7 @@ p25EngineTestDes: p25EngineTest.c $(CORE)/p25/p25_engine.c $(CORE)/p25/p25_engin
+ 	$(CC) $(CFLAGS) -I$(ROOT)/hal -Wshadow -DCONFIG_P25=1 -DCONFIG_AIR_AES=1 -DCONFIG_P25_DES=1 -o $@ $(filter %.c,$^)
+ 
+ # NXDN frames, their FEC and calls through the framer (core/nxdn); the engine on two made-up providers
+-NXDN    := $(CORE)/nxdn/nxdn_frame.c $(CORE)/nxdn/nxdn_rx.c $(CORE)/nxdn/nxdn_call.c $(CORE)/nxdn/nxdn_aes.c $(CORE)/crypto/aes256.c \
++NXDN    := $(CORE)/nxdn/nxdn_frame.c $(CORE)/nxdn/nxdn_gps.c $(CORE)/nxdn/nxdn_rx.c $(CORE)/nxdn/nxdn_call.c $(CORE)/nxdn/nxdn_aes.c $(CORE)/crypto/aes256.c \
+            $(CORE)/nxdn/nxdn_trunk.c
+ TESTS   += nxdnTest nxdnEngineTest nxdnTrunkTest
+ # NXDN Type-C trunking: the follower of the control channel's assignments (docs/spec/nxdn-trunking.md)
+diff --git a/tests/host/aprsRadioTest.c b/tests/host/aprsRadioTest.c
+index 353c25f..1f29dc7 100644
+--- a/tests/host/aprsRadioTest.c
++++ b/tests/host/aprsRadioTest.c
+@@ -1448,7 +1448,9 @@ static void test_dmr_position(void)
+ 	      !send);
+ 	position_cfg_t pc;
+ 	position_get_cfg(&pc);
++	CHECK(!pc.nxdn_gps);	// position after NXDN calls: off by default
+ 	pc.dmr_gps = true;
++	pc.nxdn_gps = true;
+ 	pc.ambiguity = 2;	// whole minutes: the middle of the minute, about 1.9 km
+ 	position_set_cfg(&pc, now);
+ 	CHECK(position_now(&lat, &lon, &err, &send, now) && send && err == 1852);
+@@ -1466,7 +1468,7 @@ static void test_dmr_position(void)
+ 	run(200);
+ 	position_get_cfg(&pc);
+ 	aprs_get_cfg(&c);
+-	CHECK(pc.dmr_gps && pc.ambiguity == 2 && pc.fix_lat == 490583333 && c.via == APRS_VIA_BOTH);
++	CHECK(pc.dmr_gps && pc.nxdn_gps && pc.ambiguity == 2 && pc.fix_lat == 490583333 && c.via == APRS_VIA_BOTH);
+ #if CONFIG_APRS_RX
+ 	uint8_t n0 = aprs_station_count();
+ 	aprs_dmr_heard(9997040, "qd9xyz Bob", 337490000, -843880000, now);
+diff --git a/tests/host/nxdnEngineTest.c b/tests/host/nxdnEngineTest.c
+index d50a142..a21ece1 100644
+--- a/tests/host/nxdnEngineTest.c
++++ b/tests/host/nxdnEngineTest.c
+@@ -1094,6 +1094,59 @@ static void testDpmrReceive(void)
+ 	nxdn_engine_end(&r[0].e);
+ }
+ 
++// A position after the voice (nxdn_engine_tx_data): taken by the next prepare, once, and only by a clear 4800 bit/s
++// call on a conventional channel; never after an encrypted, scrambled, trunked or 9600 bit/s one
++static void testTxData(void)
++{
++	static const uint8_t data[30] = { 0x06, '$', 'G' };
++	nxdn_engine_cfg_t cfg = base_cfg(false);
++
++	begin(0, &cfg, &hooks);
++	CHECK(nxdn_engine_tx_data(&r[0].e, data, sizeof data) && nxdn_engine_tx_prepare(&r[0].e) &&
++	      r[0].e.tx.data_blocks == 2 && r[0].e.tx_data_len == 0, "clear call: the data call follows, %u blocks",
++	      r[0].e.tx.data_blocks);
++	CHECK(!nxdn_engine_tx_data(&r[0].e, data, sizeof data), "not while a transmission is under way");
++	nxdn_engine_end(&r[0].e);
++	begin(0, &cfg, &hooks);
++	CHECK(nxdn_engine_tx_prepare(&r[0].e) && r[0].e.tx.data_blocks == 0, "none given: none sent");
++	nxdn_engine_end(&r[0].e);
++	cfg = base_cfg(true);
++	begin(0, &cfg, &hooks);
++	CHECK(nxdn_engine_tx_data(&r[0].e, data, sizeof data) && nxdn_engine_tx_prepare(&r[0].e) &&
++	      r[0].e.tx.data_blocks == 0 && r[0].e.tx_data_len == 0, "9600 bit/s: none");
++	nxdn_engine_end(&r[0].e);
++	cfg = base_cfg(false);
++	cfg.trunk = true;
++	begin(0, &cfg, &hooks);
++	CHECK(nxdn_engine_tx_data(&r[0].e, data, sizeof data) && nxdn_engine_tx_prepare(&r[0].e) &&
++	      r[0].e.tx.data_blocks == 0, "trunked: none");
++	nxdn_engine_end(&r[0].e);
++#if CONFIG_AIR_AES
++	cfg = base_cfg(false);
++	for (uint8_t i = 0; i < 32; i++)
++		keyA[i] = (uint8_t)(i * 5 + 9);
++	cfg.aes_key = keyA;
++	cfg.aes_kid = 6;
++	cfg.aes_tx = true;
++	begin(0, &cfg, &hooks_aes);
++	CHECK(nxdn_engine_tx_data(&r[0].e, data, sizeof data) && nxdn_engine_tx_prepare(&r[0].e) &&
++	      r[0].e.tx.data_blocks == 0, "encrypted: none, never in the clear after it");
++	nxdn_engine_end(&r[0].e);
++#endif
++#if CONFIG_NXDN_SCRAMBLER
++	nxdn_engine_hooks_t has_key = hooks;
++
++	has_key.scramble_key = h_scramble_key;
++	cfg = base_cfg(false);
++	cfg.scramble_tx = true;
++	cfg.scramble_kid = 6;
++	begin(0, &cfg, &has_key);
++	CHECK(nxdn_engine_tx_data(&r[0].e, data, sizeof data) && nxdn_engine_tx_prepare(&r[0].e) &&
++	      r[0].e.tx.data_blocks == 0, "scrambled: none");
++	nxdn_engine_end(&r[0].e);
++#endif
++}
++
+ int main(int argc, char **argv)
+ {
+ 	if (argc == 2) {
+@@ -1119,6 +1172,7 @@ int main(int argc, char **argv)
+ 	testSquelch();
+ 	testAllCall();
+ 	testSoftModem();
++	testTxData();
+ #if CONFIG_NXDN_SCRAMBLER
+ 	testTrunkScramble(false);
+ 	testTrunkScramble(true);
+diff --git a/tests/host/nxdnTest.c b/tests/host/nxdnTest.c
+index bca23bc..2a6bee5 100644
+--- a/tests/host/nxdnTest.c
++++ b/tests/host/nxdnTest.c
+@@ -11,6 +11,7 @@
+ #include <string.h>
+ 
+ #include "nxdn/nxdn.h"
++#include "nxdn/nxdn_gps.h"
+ #include "air/air_syms.h"
+ #include "dmr/ambe/ambeFec.h"
+ 
+@@ -606,6 +607,181 @@ static void testLongCac(void)
+ 	      out[0] == NXDN_SR(3, 9) && !memcmp(&out[1], msg, sizeof msg), "burst decodes");
+ }
+ 
++// ── UDCH and the data call after a voice call (a position) ──
++// An independent UDCH encoder, from the steps other NXDN implementations take (MMDVMHost's NXDNUDCH): the 184 bits,
++// CRC-15 (x15 + x14 + x11 + x10 + x7 + x6 + x2 + 1, register of ones), 4 tail bits; K = 5 code, G1 = 1 + D3 + D4 then
++// G2 = 1 + D + D2 + D4; of each 14 coded bits the 4th and 12th dropped; bit i to position (i % 12) * 29 + i / 12
++static void ref_udch(const uint8_t in[NXDN_UDCH_BYTES], uint8_t air[348])
++{
++	uint8_t bits[203] = { 0 }, coded[406], kept[348], d1 = 0, d2 = 0, d3 = 0, d4 = 0;
++	uint16_t crc = 0x7FFF, n = 0;
++
++	for (unsigned i = 0; i < 184; i++) {
++		uint8_t b = bget(in, i), top = (uint8_t)((crc >> 14) & 1);
++
++		bits[i] = b;
++		crc = (uint16_t)((crc << 1) & 0x7FFF);
++		if (b ^ top)
++			crc ^= 0x4CC5;
++	}
++	for (unsigned i = 0; i < 15; i++)
++		bits[184 + i] = (uint8_t)((crc >> (14 - i)) & 1);
++	for (unsigned i = 0; i < 203; i++) {
++		uint8_t d = bits[i];
++
++		coded[2 * i] = (uint8_t)(d ^ d3 ^ d4);
++		coded[2 * i + 1] = (uint8_t)(d ^ d1 ^ d2 ^ d4);
++		d4 = d3;
++		d3 = d2;
++		d2 = d1;
++		d1 = d;
++	}
++	for (unsigned i = 0; i < 406; i++)
++		if (i % 14 != 3 && i % 14 != 11)
++			kept[n++] = coded[i];
++	for (unsigned i = 0; i < 348; i++)
++		air[(i % 12) * 29 + i / 12] = kept[i];
++}
++
++// Frame bit j descrambled (the high bit of a dibit carries the PN)
++static uint8_t frame_bit(const uint8_t *frame, uint16_t j)
++{
++	uint8_t d = air_sym_get(frame, (uint16_t)(j >> 1));
++
++	return (j & 1) ? (uint8_t)(d & 1) : (uint8_t)((d >> 1) ^ nxdn_pn((uint16_t)(j >> 1)));
++}
++
++static bool udch_is(const uint8_t *frame, const uint8_t in[NXDN_UDCH_BYTES])
++{
++	uint8_t want[348];
++
++	ref_udch(in, want);
++	for (uint16_t i = 0; i < 348; i++)
++		if (frame_bit(frame, (uint16_t)(2 * NXDN_SACCH_SYM + i)) != want[i])
++			return false;
++	return true;
++}
++
++static void testUdch(void)
++{
++	uint8_t frame[NXDN_FRAME_BYTES], in[NXDN_UDCH_BYTES];
++
++	for (unsigned k = 0; k < 20; k++) {
++		fill(in, sizeof in);
++		memset(frame, 0, sizeof frame);
++		nxdn_frame_begin(frame, NXDN_LICH(NXDN_RF_RDCH, NXDN_USC_UDCH, 0, NXDN_DIR_INBOUND));
++		nxdn_udch_put(frame, in);
++		CHECK(nxdn_lich_get(frame, NULL) == NXDN_LICH(NXDN_RF_RDCH, NXDN_USC_UDCH, 0, NXDN_DIR_INBOUND), "UDCH LICH");
++		CHECK(udch_is(frame, in), "UDCH %u matches the reference encoder", k);
++	}
++}
++
++static void testGps(void)
++{
++	uint8_t out[NXDN_DCALL_MAX_BLOCKS * NXDN_DCALL_BLOCK_BYTES];
++	nxdn_gps_fix_t f = { 407520345, -740416667, 0, 0, 123519, 201226 };
++	const char *want = "$GPRMC,123519,A,4045.1221,N,07402.5000,W,0.0,0.0,201226,,*";
++	uint8_t n = nxdn_gps_icom(&f, out, sizeof out), x = 0;
++	char sum[3];
++
++	CHECK(n == 1 + strlen(want) + 4 && out[0] == NXDN_DATA_GPS && !memcmp(&out[1], want, strlen(want)),
++	      "RMC sentence: %.*s", n > 1 ? n - 1 : 0, (const char *)&out[1]);
++	for (const char *p = want + 1; *p != '*'; p++)
++		x ^= (uint8_t)*p;
++	snprintf(sum, sizeof sum, "%02X", x);
++	CHECK(n > 4 && !memcmp(&out[n - 4], sum, 2) && out[n - 2] == '\r' && out[n - 1] == '\n', "RMC checksum");
++	// South and east, minutes that round up into the next degree, a speed, unknown time and date
++	nxdn_gps_fix_t g = { -339999999, 1512093000, 100, 270, 0xFFFFFFFFu, 0 };
++	const char *want2 = "$GPRMC,000000,A,3400.0000,S,15112.5580,E,54.0,270.0,000000,,*";
++	n = nxdn_gps_icom(&g, out, sizeof out);
++	CHECK(n > strlen(want2) && !memcmp(&out[1], want2, strlen(want2)), "RMC south east: %.*s", n > 1 ? n - 1 : 0,
++	      (const char *)&out[1]);
++	CHECK(nxdn_gps_icom(&f, out, 20) == 0, "too small a buffer");
++}
++
++// A voice call with a data call after it: the voice call ends as before, then DCALL_HDR, the blocks and TX_REL, each
++// a UDCH frame with the call's unit and destination
++static void testDataCall(void)
++{
++	static const uint8_t silence[NXDN_EHR_BYTES] = { 0 };
++	nxdn_vcall_t v = { NXDN_MSG_VCALL, 0, NXDN_CALL_GROUP, NXDN_VOICE_4800_EHR, 34086, 440, NXDN_CIPHER_NONE, 0 };
++	nxdn_gps_fix_t f = { 407520345, -740416667, 0, 0, 123519, 201226 };
++	uint8_t data[NXDN_DCALL_MAX_BLOCKS * NXDN_DCALL_BLOCK_BYTES], len = nxdn_gps_icom(&f, data, sizeof data);
++	uint8_t blocks = (uint8_t)((len + NXDN_DCALL_BLOCK_BYTES - 1) / NXDN_DCALL_BLOCK_BYTES);
++	uint32_t call_at, frames;
++	nxdn_call_tx_t t;
++	uint16_t sent_voice = 0;
++	bool ended = false;
++
++	CHECK(blocks == 4, "the position in %u blocks", blocks);
++	tx_n = 0;
++	noise_syms(300);
++	call_at = tx_n;
++	nxdn_call_tx_begin(&t, &v, 7, NXDN_DIR_INBOUND, false);
++	{
++		static const uint8_t big[NXDN_DCALL_MAX_BLOCKS * NXDN_DCALL_BLOCK_BYTES + 1];
++
++		CHECK(!nxdn_call_tx_data(&t, data, 0) && !nxdn_call_tx_data(&t, big, sizeof big), "empty or too long");
++	}
++	CHECK(nxdn_call_tx_data(&t, data, len), "data taken");
++	while (!nxdn_call_tx_done(&t)) {
++		uint16_t first, n = nxdn_call_tx_ready(&t, &first);
++
++		if (sent_voice == 8 && !ended) {
++			ended = true;
++			nxdn_call_tx_end(&t, silence);
++			CHECK(!nxdn_call_tx_data(&t, data, len), "no data once the release is on its way");
++			continue;
++		}
++		if (!n) {
++			nxdn_call_tx_voice(&t, voice[sent_voice++]);
++			continue;
++		}
++		for (uint16_t i = 0; i < n; i++)
++			tx_air[tx_n++] = air_sym_get(nxdn_call_tx_syms(&t), (uint16_t)(first + i));
++		nxdn_call_tx_sent(&t, n);
++	}
++	// Header, two voice frames, the release; then 1 + blocks + 1 data frames
++	frames = (tx_n - call_at - NXDN_PREAMBLE_SYMS) / NXDN_FRAME_SYMS;
++	CHECK(tx_n - call_at == NXDN_PREAMBLE_SYMS + (uint32_t)(4 + blocks + 2) * NXDN_FRAME_SYMS, "%u frames", frames);
++	for (uint8_t k = 0; k < blocks + 2; k++) {
++		uint8_t frame[NXDN_FRAME_BYTES] = { 0 }, in[NXDN_UDCH_BYTES] = { 0 };
++		uint32_t at = call_at + NXDN_PREAMBLE_SYMS + (uint32_t)(4 + k) * NXDN_FRAME_SYMS;
++
++		for (uint16_t i = 0; i < NXDN_FRAME_SYMS; i++)
++			air_sym_put(frame, i, tx_air[at + i]);
++		in[0] = NXDN_SR(3, 7);
++		if (k == 0) {
++			// DCALL_HDR: group call, unit 34086 to 440, clear, blocks less one, the first fragment
++			const uint8_t hdr[10] = { NXDN_MSG_DCALL_HDR, 0, NXDN_CALL_GROUP << 5, 34086 >> 8, 34086 & 0xFF, 0, 440 & 0xFF, 0,
++						  (uint8_t)(blocks - 1), 0x08 };
++			memcpy(&in[1], hdr, sizeof hdr);
++			in[1 + 5] = 440 >> 8;
++		} else if (k <= blocks) {
++			in[1] = NXDN_MSG_DCALL;
++			in[2] = (uint8_t)(blocks - k);
++			memcpy(&in[3], &data[(k - 1) * NXDN_DCALL_BLOCK_BYTES],
++			       k < blocks ? NXDN_DCALL_BLOCK_BYTES : (size_t)(len - (k - 1) * NXDN_DCALL_BLOCK_BYTES));
++		} else {
++			const uint8_t rel[7] = { NXDN_MSG_TX_REL, 0, NXDN_CALL_GROUP << 5, 34086 >> 8, 34086 & 0xFF, 440 >> 8,
++						 440 & 0xFF };
++			memcpy(&in[1], rel, sizeof rel);
++		}
++		CHECK(nxdn_lich_get(frame, NULL) == NXDN_LICH(NXDN_RF_RDCH, NXDN_USC_UDCH, 0, NXDN_DIR_INBOUND),
++		      "data frame %u LICH", k);
++		CHECK(udch_is(frame, in), "data frame %u", k);
++	}
++	// A receiver still takes the voice call, whole, and ends it before the data
++	noise_syms(500);
++	nxdn_call_stats_t st = receive(&nxdn_air_mode, 7, 0, true);
++	CHECK(got.starts == 1 && got.ends == 1 && got.voice == 8 && voice_in_order(0, 8), "voice call before the data: %u %u %u",
++	      got.starts, got.ends, got.voice);
++	CHECK(st.calls == 1, "one call");
++	// A burst takes no data
++	nxdn_call_tx_burst(&t, data, 7);
++	CHECK(!nxdn_call_tx_data(&t, data, len), "a burst takes no data");
++}
++
+ int main(void)
+ {
+ 	testScrambler();
+@@ -618,6 +794,9 @@ int main(void)
+ 	testTypeD();
+ 	testCac();
+ 	testLongCac();
++	testUdch();
++	testGps();
++	testDataCall();
+ 	printf("nxdnTest: %d checks, %d failed\n", checks, failures);
+ 	return failures ? 1 : 0;
+ }
