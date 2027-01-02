@@ -1,0 +1,526 @@
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index 4094d65..3aa3159 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -475,6 +475,11 @@ typedef struct {
+ 	uint8_t dmr_control;	// CRC-verified control block or Tier III control-channel signalling
+ 	uint8_t ysf_dt;		// received YSF data type when saving a scan hit as a channel
+ 	char source[11];
++	bool dst_private;	// true when tg holds a private/individual destination ID
++	bool t3_aloha_valid;	// true when Aloha parameters were decoded on a DMR Tier III TSCC
++	uint8_t t3_aloha_mask, t3_aloha_sf, t3_aloha_nrand, t3_aloha_backoff;
++	bool t3_aloha_reg, t3_aloha_offset;
++	char dest[11];		// received destination callsign/room/URCALL (YSF, M17, D-STAR)
+ 	subtone_t copied_tone;
+ } radio_monitor_view_t;
+ #endif
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 2526bc2..f56bfa0 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -10445,6 +10445,37 @@ static bool monitor_mode_ready(const monitor_probe_t *p)
+ 	}
+ }
+ 
++static void copy_u32_str(char *dst, size_t cap, uint32_t id)
++{
++	if (!cap)
++		return;
++	if (!id) {
++		dst[0] = '\0';
++		return;
++	}
++	char reversed[10];
++	size_t n = 0;
++	do {
++		reversed[n++] = (char)('0' + id % 10u);
++		id /= 10u;
++	} while (id && n < sizeof reversed && n < cap - 1u);
++	for (size_t j = 0; j < n; ++j)
++		dst[j] = reversed[n - 1u - j];
++	dst[n] = '\0';
++}
++
++static void copy_str_fit(char *dst, size_t cap, const char *src)
++{
++	if (!cap)
++		return;
++	size_t n = 0;
++	while (n + 1u < cap && src[n] != '\0') {
++		dst[n] = src[n];
++		n++;
++	}
++	dst[n] = '\0';
++}
++
+ static void monitor_metadata_clear(radio_monitor_view_t *v)
+ {
+ 	v->copied_tone = (subtone_t){0};
+@@ -10458,7 +10489,12 @@ static void monitor_metadata_clear(radio_monitor_view_t *v)
+ 	v->tg = UINT32_MAX;
+ 	v->ysf_dt = 0;
+ 	v->dmr_control = MONITOR_DMR_NO_CONTROL;
++	v->dst_private = false;
++	v->t3_aloha_valid = false;
++	v->t3_aloha_mask = v->t3_aloha_sf = v->t3_aloha_nrand = v->t3_aloha_backoff = 0;
++	v->t3_aloha_reg = v->t3_aloha_offset = false;
+ 	v->source[0] = '\0';
++	v->dest[0] = '\0';
+ }
+ 
+ static void monitor_view_update(radio_sm_t *sm)
+@@ -10650,12 +10686,24 @@ static void auto_t3_poll(radio_sm_t *sm, uint32_t now)
+ 		v->site = sys.site;
+ 		v->system_id = t3m.syscode;
+ 		v->cc = t3s.cc;
++		v->t3_aloha_valid = t3m.aloha_here;
++		if (t3m.aloha_here) {
++			v->t3_aloha_mask = t3m.aloha.mask;
++			v->t3_aloha_sf = t3m.aloha.service_fn;
++			v->t3_aloha_nrand = t3m.aloha.nrand_wait;
++			v->t3_aloha_backoff = t3m.aloha.backoff;
++			v->t3_aloha_reg = t3m.aloha.reg;
++			v->t3_aloha_offset = t3m.aloha.offset;
++		}
+ 	}
+ 	v->voice_hz = t3m.state == T3_FOLLOW ? t3m.tuned.rx_hz : 0;
+ 	if (v->voice_hz) {
++		v->dst_private = !t3m.call.group;
+ 		v->tg = t3m.call.group ? radio_t3_group_display(&t3s, t3m.call.dst) : t3m.call.dst;
+ 		v->source_id = t3m.call.src;
+ 		v->ts = t3m.call.slot;
++		if (t3m.call.src && v->source[0] == '\0')
++			copy_u32_str(v->source, sizeof v->source, t3m.call.src);
+ 	}
+ 	v->missing = t3m.st.unmapped ? t3m.st.last_unmapped : UINT16_MAX;
+ }
+@@ -11028,26 +11076,23 @@ static uint8_t monitor_evidence(radio_sm_t *sm, const radio_status_t *st, uint32
+ 			return out->dmr_control ? MC_DMR : MC_UNKNOWN;
+ 		if (dmr_call_rx_cc_known())
+ 			out->cc = v->rx_cc;
+-		out->ts = v->rx_ts;
+-		out->source_id = v->caller.src;
+-		out->tg = v->caller.group && v->caller.dst ? v->caller.dst : UINT32_MAX;
+-		if (v->caller.alias[0]) {
+-			memcpy(out->source, v->caller.alias, sizeof out->source - 1u);
+-			out->source[sizeof out->source - 1u] = '\0';
+-		} else if (v->caller.src) {
+-			uint32_t id = v->caller.src;
+-			char reversed[10];
+-			unsigned n = 0;
+-			do {
+-				reversed[n++] = (char)('0' + id % 10u);
+-				id /= 10u;
+-			} while (id && n < sizeof reversed && n < sizeof out->source - 1u);
+-			for (unsigned j = 0; j < n; ++j)
+-				out->source[j] = reversed[n - 1u - j];
+-			out->source[n] = '\0';
+-		} else {
++		if (v->rx_ts)
++			out->ts = v->rx_ts;
++		if (v->caller.src)
++			out->source_id = v->caller.src;
++		if (v->caller.dst) {
++			out->dst_private = !v->caller.group;
++			out->tg = v->caller.dst;
++		} else if (!out->voice_hz) {
++			out->dst_private = false;
++			out->tg = UINT32_MAX;
++		}
++		if (v->caller.alias[0])
++			copy_str_fit(out->source, sizeof out->source, v->caller.alias);
++		else if (v->caller.src)
++			copy_u32_str(out->source, sizeof out->source, v->caller.src);
++		else if (!out->voice_hz)
+ 			out->source[0] = '\0';
+-		}
+ 		return MC_DMR;
+ 	}
+ #endif
+@@ -11068,17 +11113,27 @@ static uint8_t monitor_evidence(radio_sm_t *sm, const radio_status_t *st, uint32
+ 			out->system_id = pv.v.sysid;
+ 			out->site = (uint16_t)((pv.v.rfss << 8) | pv.v.site);
+ 			out->voice_hz = pv.v.state == P25_FOLLOW_VOICE ? pv.v.voice_hz : 0;
+-			out->tg = pv.v.tg ? pv.v.tg : UINT32_MAX;
++			if (pv.v.tg) {
++				out->dst_private = false;
++				out->tg = pv.v.tg;
++			} else if (sm->view.p25.dst) {
++				out->dst_private = (sm->view.p25.flags & RADIO_P25_UNIT) != 0;
++				out->tg = sm->view.p25.dst;
++			} else {
++				out->dst_private = false;
++				out->tg = UINT32_MAX;
++			}
+ 			out->source_id = sm->view.p25.src ? sm->view.p25.src : pv.v.src;
+ 			out->missing = pv.v.refused == P25_REFUSE_NO_IDEN ? pv.v.refused_channel : UINT16_MAX;
+ 			return MC_P25;
+ 		}
+ #endif
+ 		if ((sm->view.p25.flags & RADIO_P25_RX) && (!out->auto_digital || sm->view.p25.src)) {
++			out->control = false;
+ 			out->source_id = sm->view.p25.src;
+ 			out->id = sm->view.p25.nac;
+-			if (sm->view.p25.dst && !(sm->view.p25.flags & RADIO_P25_UNIT))
+-				out->tg = sm->view.p25.dst;
++			out->dst_private = (sm->view.p25.flags & RADIO_P25_UNIT) != 0 && sm->view.p25.dst != 0;
++			out->tg = sm->view.p25.dst ? sm->view.p25.dst : UINT32_MAX;
+ 			return MC_P25;
+ 		}
+ 		break;
+@@ -11099,16 +11154,22 @@ static uint8_t monitor_evidence(radio_sm_t *sm, const radio_status_t *st, uint32
+ 				out->network = d.location;
+ 				out->voice_hz = d.listen_hz != d.control_hz ? d.listen_hz : 0;
+ 				out->missing = d.refusals && !d.assigned_hz ? d.assigned_chan : UINT16_MAX;
++				if (sm->view.nxdn.flags & RADIO_NXDN_RX)
++					out->id = sm->view.nxdn.ran;
+ 				out->source_id = sm->view.nxdn.src;
+-				if (sm->view.nxdn.dst) out->tg = sm->view.nxdn.dst;
++				if (sm->view.nxdn.dst) {
++					out->dst_private = (sm->view.nxdn.flags & RADIO_NXDN_UNIT) != 0;
++					out->tg = sm->view.nxdn.dst;
++				}
+ 				return monitor_probes[sm->monitor_probe].mode;
+ 			}
+ 		}
+ 		if ((sm->view.nxdn.flags & RADIO_NXDN_RX) && sm->view.nxdn.src) {
++			out->control = false;
+ 			out->source_id = sm->view.nxdn.src;
+ 			out->id = sm->view.nxdn.ran;
+-			if (!(sm->view.nxdn.flags & RADIO_NXDN_UNIT))
+-				out->tg = sm->view.nxdn.dst;
++			out->dst_private = (sm->view.nxdn.flags & RADIO_NXDN_UNIT) != 0 && sm->view.nxdn.dst != 0;
++			out->tg = sm->view.nxdn.dst ? sm->view.nxdn.dst : UINT32_MAX;
+ 			return (sm->view.nxdn.flags & RADIO_NXDN_9600) ? MC_NXDN96 : MC_NXDN48;
+ 		}
+ 		break;
+@@ -11118,7 +11179,8 @@ static uint8_t monitor_evidence(radio_sm_t *sm, const radio_status_t *st, uint32
+ 		if (sm->view.ysf.flags & RADIO_YSF_RX) {
+ 			out->id = sm->view.ysf.dgid;
+ 			out->ysf_dt = sm->view.ysf.dt;
+-			memcpy(out->source, sm->view.ysf.src, sizeof sm->view.ysf.src);
++			copy_str_fit(out->source, sizeof out->source, sm->view.ysf.src);
++			copy_str_fit(out->dest, sizeof out->dest, sm->view.ysf.dest);
+ 			return MC_YSF;
+ 		}
+ 		break;
+@@ -11127,7 +11189,8 @@ static uint8_t monitor_evidence(radio_sm_t *sm, const radio_status_t *st, uint32
+ 	case MC_M17:
+ 		if ((sm->view.m17.flags & RADIO_M17_RX) && sm->view.m17.src[0]) {
+ 			out->id = sm->view.m17.can;
+-			memcpy(out->source, sm->view.m17.src, sizeof sm->view.m17.src);
++			copy_str_fit(out->source, sizeof out->source, sm->view.m17.src);
++			copy_str_fit(out->dest, sizeof out->dest, sm->view.m17.dst);
+ 			return MC_M17;
+ 		}
+ 		break;
+@@ -11135,7 +11198,8 @@ static uint8_t monitor_evidence(radio_sm_t *sm, const radio_status_t *st, uint32
+ #if CONFIG_DSTAR
+ 	case MC_DSTAR:
+ 		if (sm->view.dstar.rx && sm->view.dstar.source[0]) {
+-			memcpy(out->source, sm->view.dstar.source, sizeof sm->view.dstar.source);
++			copy_str_fit(out->source, sizeof out->source, sm->view.dstar.source);
++			copy_str_fit(out->dest, sizeof out->dest, sm->view.dstar.destination);
+ 			return MC_DSTAR;
+ 		}
+ 		break;
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 75e51a6..5fbabc1 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -8661,7 +8661,7 @@ static void monitor_item(uint16_t i, ui_item_t *it)
+ 			sb_u32(&b, m->ts, 1);
+ 		break;
+ 	case MS_TG:
+-		label = "TG";
++		label = m->dst_private ? "ID" : "TG";
+ 		if (m->tg != UINT32_MAX)
+ 			sb_u32(&b, m->tg, 1);
+ 		break;
+@@ -8683,6 +8683,12 @@ static void monitor_item(uint16_t i, ui_item_t *it)
+ 	default:
+ 		label = TR(MSCAN_STATION, "Station");
+ 		sb_str(&b, m->source);
++		if (m->source[0] && m->dest[0]) {
++			sb_str(&b, " " GLYPH_ARROW " ");
++			sb_str(&b, m->dest);
++		} else if (!m->source[0] && m->dest[0]) {
++			sb_str(&b, m->dest);
++		}
+ 		break;
+ 	}
+ 	str_copy(it->label, sizeof it->label, label);
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 7cfeedd..784793f 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -628,20 +628,27 @@ static __attribute__((noinline)) void factory_signal(int x, int y, int w, int h,
+ }
+ 
+ 
++#if CONFIG_MONITOR_SCAN
++static bool auto_active(const radio_view_t *v)
++{
++	return v->monitor_scan.auto_digital && v->monitor_scan.state == MC_HELD &&
++	       v->monitor_scan.mode != MC_UNKNOWN;
++}
++#endif
++
+ // The mode word: AM where an FM channel or the VFO is received in AM (the air band); a channel of another kind
+ // (docs/spec/channel-modes.md) its kind's short name
+ static const char *mode_word(const radio_view_t *v)
+ {
+ 	if (v->am_unavailable)
+ 		return "AM";
+-	if (v->ch.kind != CODEPLUG_KIND_NONE && v->ch.kind != CODEPLUG_KIND_AUTO) {
+-		return codeplug_kind_name(v->ch.kind);
+-	}
+-	#if CONFIG_MONITOR_SCAN
+-	if (v->monitor_scan.auto_digital && v->monitor_scan.state == MC_HELD) {
++#if CONFIG_MONITOR_SCAN
++	if (auto_active(v) && (v->ch.kind == CODEPLUG_KIND_NONE || v->ch.kind == CODEPLUG_KIND_AUTO ||
++			       v->ch.kind == CODEPLUG_KIND_DPMR)) {
+ 		const radio_monitor_view_t *m = &v->monitor_scan;
+ 		switch (m->mode) {
+-		case MC_DMR: return m->dmr_control == MONITOR_DMR_TSCC ? "DMR T3" : "DMR";
++		case MC_DMR: return m->dmr_control == MONITOR_DMR_TSCC ? "DMR T3" :
++				    m->dmr_control == MONITOR_DMR_CONTROL ? "DMR C" : "DMR";
+ 		case MC_P25: return m->control ? "P25T" : "P25";
+ 		case MC_NXDN48: return m->control ? "NX48T" : "NX48";
+ 		case MC_NXDN96: return m->control ? "NX96T" : "NX96";
+@@ -649,10 +656,15 @@ static const char *mode_word(const radio_view_t *v)
+ 		case MC_YSF: return "YSF";
+ 		case MC_M17: return "M17";
+ 		case MC_DSTAR: return "D-STAR";
++		case MC_CW: return "CW";
++		case MC_FM: return "FM";
+ 		default: break;
+ 		}
+ 	}
+ #endif
++	if (v->ch.kind != CODEPLUG_KIND_NONE) {
++		return codeplug_kind_name(v->ch.kind);
++	}
+ 	return v->ch.mode == RADIO_MODE_FM && v->am ? "AM" : ui_mode_name(v->ch.mode);
+ }
+ 
+@@ -2260,6 +2272,91 @@ static void draw_p25_trunk(const radio_view_t *v, const ui_state_t *s, int y)
+ }
+ #endif
+ 
++#if CONFIG_MONITOR_SCAN
++static void draw_chips_auto(const radio_view_t *v)
++{
++	const ui_layout_t *L = &ui_layout;
++	const font_t *f = L->small;
++	const radio_monitor_view_t *m = &v->monitor_scan;
++	int w = gfx_width();
++	char buf[48], fit[48];
++	sbuf_t b;
++	sb_init(&b, buf, sizeof buf);
++	switch (m->mode) {
++	case MC_DMR:
++		if (m->ts) {
++			sb_str(&b, "TS");
++			sb_u32(&b, m->ts, 1);
++		}
++		if (m->cc != UINT8_MAX) {
++			if (buf[0])
++				sb_chr(&b, ' ');
++			sb_str(&b, "CC");
++			sb_u32(&b, m->cc, 1);
++		}
++		if (m->dmr_control == MONITOR_DMR_TSCC && m->system_id != UINT16_MAX) {
++			if (buf[0])
++				sb_chr(&b, ' ');
++			sb_str(&b, "SYS ");
++			sb_hex(&b, m->system_id, 4);
++		}
++		break;
++	case MC_P25:
++		if (m->id != UINT16_MAX) {
++			sb_str(&b, "NAC ");
++			sb_hex(&b, m->id, 3);
++		}
++		if (m->control && m->system_id != UINT16_MAX) {
++			if (buf[0])
++				sb_chr(&b, ' ');
++			sb_str(&b, "SYS ");
++			sb_hex(&b, m->system_id, 3);
++		}
++		break;
++	case MC_NXDN48:
++	case MC_NXDN96:
++		if (m->id != UINT16_MAX) {
++			sb_str(&b, "RAN ");
++			sb_u32(&b, m->id, 1);
++			sb_chr(&b, ' ');
++		}
++		sb_str(&b, m->mode == MC_NXDN96 ? "9600" : "4800");
++		if (m->control && m->network != UINT32_MAX) {
++			sb_str(&b, " L");
++			sb_hex(&b, m->network, 4);
++		}
++		break;
++#if CONFIG_YSF
++	case MC_YSF:
++		if (m->id != UINT16_MAX)
++			sb_ysf_dg(&b, (uint8_t)m->id, m->ysf_dt);
++		break;
++#endif
++	case MC_M17:
++		if (m->id != UINT16_MAX) {
++			sb_str(&b, "CAN ");
++			sb_u32(&b, m->id, 1);
++		}
++		break;
++	case MC_DSTAR:
++		if (m->dest[0]) {
++			sb_str(&b, GLYPH_ARROW " ");
++			sb_str(&b, m->dest);
++		}
++		break;
++	case MC_DPMR:
++		sb_str(&b, "dPMR");
++		break;
++	default:
++		break;
++	}
++	if (!buf[0])
++		sb_str(&b, mode_word(v));
++	gfx_text_fit(f, buf, w, fit, sizeof fit);
++	gfx_text(f, 0, L->chips_y, fit, ui_col.rx);
++}
++#endif
++
+ static void draw_chips(const radio_view_t *v, const ui_state_t *s)
+ {
+ 	const ui_layout_t *L = &ui_layout;
+@@ -2269,6 +2366,12 @@ static void draw_chips(const radio_view_t *v, const ui_state_t *s)
+ 	sbuf_t b;
+ 	int x = 0, y = L->chips_y;
+ 
++#if CONFIG_MONITOR_SCAN
++	if (auto_active(v)) {
++		draw_chips_auto(v);
++		return;
++	}
++#endif
+ #if CONFIG_DMR_TRUNK
+ 	if (v->t3.sys != 0) {
+ 		draw_chips_t3(v);
+@@ -3524,2 +3524,112 @@ static void draw_activity(const radio_view_t *v, const ui_state_t *s)
++#if CONFIG_MONITOR_SCAN
++static void draw_activity_auto(const radio_view_t *v, int y, const font_t *big, const font_t *sm, bool two,
++			       char *buf, size_t bcap, char *fit, size_t fcap)
++{
++	const radio_monitor_view_t *m = &v->monitor_scan;
++	int w = gfx_width();
++	int y2 = y + big->h;
++	sbuf_t b;
++	sb_init(&b, buf, bcap);
++	bool row1 = false;
++	if (m->source[0] && m->dest[0]) {
++		sb_str(&b, m->source);
++		sb_str(&b, " " GLYPH_ARROW " ");
++		sb_str(&b, m->dest);
++		row1 = true;
++	} else if (m->source[0] || m->source_id) {
++		if (m->source[0])
++			sb_str(&b, m->source);
++		else {
++			sb_str(&b, "ID ");
++			sb_u32(&b, m->source_id, 1);
++		}
++		if (m->tg != UINT32_MAX) {
++			sb_str(&b, m->dst_private ? " " GLYPH_ARROW " ID " : " " GLYPH_ARROW " TG ");
++			sb_u32(&b, m->tg, 1);
++		}
++		row1 = true;
++	} else if (m->tg != UINT32_MAX) {
++		sb_str(&b, m->dst_private ? "ID " : "TG ");
++		sb_u32(&b, m->tg, 1);
++		row1 = true;
++	} else if (m->dmr_control == MONITOR_DMR_TSCC && m->t3_aloha_valid) {
++		sb_chr(&b, 'N');
++		sb_u32(&b, m->network, 1);
++		sb_str(&b, " S");
++		sb_u32(&b, m->site, 1);
++		sb_str(&b, " M");
++		sb_u32(&b, m->t3_aloha_mask, 1);
++		sb_str(&b, " SF");
++		sb_u32(&b, m->t3_aloha_sf, 1);
++		row1 = true;
++	} else if (m->control && m->network != UINT32_MAX) {
++		sb_str(&b, "NET ");
++		sb_hex(&b, m->network, 6);
++		if (m->site != UINT16_MAX) {
++			sb_str(&b, " S");
++			sb_hex(&b, m->site, 4);
++		}
++		row1 = true;
++	}
++	if (row1) {
++		gfx_text_fit(sm, buf, w, fit, fcap);
++		gfx_text(sm, 0, y, fit, ui_col.rx);
++		if (!two)
++			return;
++		sb_init(&b, buf, bcap);
++		if (m->voice_hz) {
++			sb_str(&b, "VC ");
++			sb_freq(&b, m->voice_hz);
++			if (m->rssi_dbm >= -150 && m->rssi_dbm <= 0) {
++				sb_chr(&b, ' ');
++				sb_i32(&b, m->rssi_dbm);
++				sb_str(&b, "dBm");
++			}
++			gfx_text_fit(sm, buf, w, fit, fcap);
++			gfx_text(sm, 0, y2, fit, ui_col.dim);
++			return;
++		}
++		if (m->dmr_control == MONITOR_DMR_TSCC && m->t3_aloha_valid) {
++			sb_chr(&b, 'R');
++			sb_u32(&b, m->t3_aloha_reg ? 1u : 0u, 1);
++			sb_str(&b, " NR");
++			sb_u32(&b, m->t3_aloha_nrand, 1);
++			sb_str(&b, " B");
++			sb_u32(&b, m->t3_aloha_backoff, 1);
++			sb_str(&b, " O");
++			sb_u32(&b, m->t3_aloha_offset ? 1u : 0u, 1);
++			gfx_text_fit(sm, buf, w, fit, fcap);
++			gfx_text(sm, 0, y2, fit, ui_col.dim);
++			return;
++		}
++		y = y2;
++	}
++	int16_t rssi = m->rssi_dbm >= -150 && m->rssi_dbm <= 0 ? m->rssi_dbm : v->rssi_dbm;
++	sb_i32(&b, rssi);
++	sb_str(&b, " dBm");
++	int tw = gfx_text_width(sm, buf);
++	gfx_text(sm, w - tw, y, buf, ui_col.fg);
++	draw_meter(0, y + sm->h / 4, w - tw - sm->w, sm->h / 2, rssi);
++}
++static void draw_activity_stock(const radio_view_t *v, const ui_state_t *s);
++static void __attribute__((noinline)) draw_activity_auto_wrapper(const radio_view_t *v, const ui_state_t *s)
++{
++	if (auto_active(v) && v->state != RS_TX_DENIED) {
++		const ui_layout_t *L = &ui_layout;
++		const font_t *big = L->medium, *sm = L->small;
++		int y = L->activity_y;
++		bool two = L->activity_h >= big->h + sm->h;
++		char buf[48], fit[48];
++		if (!two)
++			big = sm;
++		draw_activity_auto(v, y, big, sm, two, buf, sizeof buf, fit, sizeof fit);
++		return;
++	}
++	draw_activity_stock(v, s);
++}
++#define draw_activity(v, s) draw_activity_auto_wrapper(v, s)
++#else
++#define draw_activity draw_activity_stock
++#endif
+-static void draw_activity(const radio_view_t *v, const ui_state_t *s)
+-{
++static void draw_activity_stock(const radio_view_t *v, const ui_state_t *s)
++{
