@@ -1,0 +1,22 @@
+diff --git a/docs/spec/codeplug-settings.md b/docs/spec/codeplug-settings.md
+index 64726ed..b728bb5 100644
+--- a/docs/spec/codeplug-settings.md
++++ b/docs/spec/codeplug-settings.md
+@@ -101,6 +101,8 @@ protects its entire sector. Older editors must not rewrite a split area they do
+ | 0x0007 | Start tone | record | The signaling tone of a transmission's start: outputs and chain (3.3) | `sig_dmr[0]`, `sig_fm[0]`, `sig_hz[0]`, `sig_ms[0]` | Signaling tones in the build (`CONFIG_SIG_TONES`) |
+ | 0x0008 | End tone | record | The same for a transmission's end | `sig_dmr[1]`, `sig_fm[1]`, `sig_hz[1]`, `sig_ms[1]` | `CONFIG_SIG_TONES` |
+ | 0x0009 | Idle tone | record | The same for a reception's end (no on-air output) | `sig_dmr[2]`, `sig_fm[2]`, `sig_hz[2]`, `sig_ms[2]` | `CONFIG_SIG_TONES` |
++| 0x000A | Zone scan | record | Octet 0: 1 = Zone scan on (a scan steps through the zones of the zone scan list), then one bit per physical zone slot, slot n in bit n % 8 of octet 1 + n / 8 (68 slots, 10 octets in all): the zones in the list (Scan > Zone scan, Zone scan list); absent = off and no zone listed | none (read when the zones are indexed) | The board's zone scan lists (`CODEPLUG_DM32_ZONE_SCAN`) |
++| 0x000B | D-STAR suffix | string | Up to four printable characters sent as the MYCALL suffix of every D-STAR header (Settings > My radio > D-STAR suffix); absent or empty = four spaces | none (read at each PTT) | D-STAR in the build (`CONFIG_DSTAR`) |
+ | 0x0100 | Systems | record list | 0x0100-0x01FF: system n's record ([channel-modes.md](channel-modes.md) 7.1) | none (codeplug data) | the system's type built |
+ | 0x0200 | System entries | record list | 0x0200-0x02FF: a system's sites, channels and plan rows ([channel-modes.md](channel-modes.md) 7.2) | none | the system's type built |
+ | 0x0300 | System secrets | record list | 0x0300-0x03FF: system n's own secret ([channel-modes.md](channel-modes.md) 7.4) | none | the system's type built |
+@@ -113,6 +115,8 @@ protects its entire sector. Older editors must not rewrite a split area they do
+ | 0x1800 | Target lists | record list | 0x1800-0x18FF: receive lists of targets ([channel-modes.md](channel-modes.md) 5.3) | none | a kind that uses them built |
+ | 0x1900 | Traffic keys | record list | 0x1900-0x1CFF: keys that encrypt traffic, each a system's ([channel-modes.md](channel-modes.md) 5.4) | none | a type that uses them built |
+ | 0x1D00 | Zone tags | record list | 0x1D00-0x1DFF: reserved for per-zone mode records ([channel-modes.md](channel-modes.md) 5.6) | none | none yet |
++| 0x1E00 | Zone priority channels | record list | 0x1E00-0x1E43: physical zone slot n's priority channel at 0x1E00 + n, a channel number (2 octets, little endian) that is in the zone (Zones > channel > Set priority); absent = no priority channel | none (read when the zones are indexed) | read in every build |
++| 0x1F00 | P25 list members | record list | 0x1F00-0x1F4B: receive list n's members 33 to 64 at 0x1F00 + n - 1: a check of the list's name and first 32 members (2 octets), then up to 32 contact numbers (2 octets each), all little endian. Read only for a list of 32 members whose check still matches | none | P25 trunking in the build (`CONFIG_P25_TRUNK`) |
+ 
+ **Radio's own copy** is the setting's field in the settings store ([settings-store.md](settings-store.md) 3). Every
+ scalar key has one (3.2).
