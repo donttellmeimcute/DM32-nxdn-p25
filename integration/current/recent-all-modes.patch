@@ -1,0 +1,637 @@
+diff --git a/config/features.mk b/config/features.mk
+index e4d9019..9908508 100644
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -413,6 +413,11 @@ $(error MDC1200 needs APRS_AFSK=y (the AFSK sender))
+ endif
+ endif
+ 
++# Recent on every digital mode (docs/spec/ui.md, Recent): YSF, D-STAR and M17 calls by call sign, and our own calls on
++# P25, NXDN, YSF, D-STAR and M17 as on DMR. Off: Recent keeps DMR, P25 and NXDN calls heard, YSF its three of its own
++CONFIG_RECENT_ALL_MODES ?= y
++FEATURES += RECENT_ALL_MODES
++
+ # Tools > RSSI graph: a time history for the tuned receive frequency.
+ CONFIG_RSSI_GRAPH ?= n
+ FEATURES += RSSI_GRAPH UI_BUBBLES UI_BUBBLE_FONT
+diff --git a/core/config.h b/core/config.h
+index 877ba23..a8221f2 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -441,6 +441,9 @@
+ #ifndef CONFIG_RSSI_GRAPH
+ #define CONFIG_RSSI_GRAPH		0
+ #endif
++#ifndef CONFIG_RECENT_ALL_MODES
++#define CONFIG_RECENT_ALL_MODES		1	// Recent on every digital mode (config/features.mk)
++#endif
+ #ifndef CONFIG_NET_KISS
+ #define CONFIG_NET_KISS			(CONFIG_NET_TCP && CONFIG_APRS_AFSK)
+ #endif
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 7d215ff..d3c83f0 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -391,14 +391,19 @@ static bool recent_tx;
+ uint8_t ui_recent_count(void) { return recent_n; }
+ const ui_recent_t *ui_recent_get(uint8_t i) { return i < recent_n ? &recent[i] : NULL; }
+ 
+-#if CONFIG_DMR || CONFIG_P25 || CONFIG_NXDN
++// Recent on every digital mode (CONFIG_RECENT_ALL_MODES): YSF, D-STAR and M17 too, and our own calls on all of them
++#define RECENT_AIR_TX	(CONFIG_RECENT_ALL_MODES && (CONFIG_P25 || CONFIG_NXDN))
++#define RECENT_TEXT	(CONFIG_RECENT_ALL_MODES && (CONFIG_YSF || CONFIG_DSTAR || CONFIG_M17))
++#if CONFIG_DMR || CONFIG_P25 || CONFIG_NXDN || RECENT_TEXT
+ static void recent_add(const ui_recent_t *r)
+ {
+-	// The same station and destination again: move it to the top instead of repeating it
++	// The same station and destination again: move it to the top instead of repeating it. YSF, D-STAR and M17 name
++	// stations by call sign: theirs is in name, with src 0, and is compared too
+ 	uint8_t i;
+ 	for (i = 0; i < recent_n; i++)
+-		if (recent[i].channel == r->channel && recent[i].mode == r->mode && recent[i].src == r->src && recent[i].dst == r->dst &&
+-		    recent[i].group == r->group && recent[i].out == r->out)
++		if (recent[i].channel == r->channel && recent[i].mode == r->mode && recent[i].src == r->src &&
++		    recent[i].dst == r->dst && recent[i].group == r->group && recent[i].out == r->out &&
++		    (r->src != 0 || !strcmp(recent[i].name, r->name)))
+ 			break;
+ 	if (i == recent_n && recent_n < UI_RECENT_MAX)
+ 		recent_n++;
+@@ -480,10 +485,92 @@ static void recent_update(const radio_view_t *v)
+ }
+ #endif
+ 
++#if RECENT_AIR_TX || RECENT_TEXT
++// Our own transmission, once at its start, on P25, NXDN, YSF, D-STAR and M17 as on DMR (recent_update): who it
++// called. What the radio keys on its own (tx_auto: a WIRES-X command, a data reply), an APRS beacon or the hotspot's
++// transmission is no call and is not listed
++static bool recent_air_tx;
++
++static bool recent_tx_start(const radio_view_t *v)
++{
++	bool tx = v->state == RS_TX && !v->tx_auto && !v->aprs_tx && !v->hotspot;
++	bool start = tx && !recent_air_tx;
++	recent_air_tx = tx;
++	return start;
++}
++#endif
++
++#if RECENT_TEXT
++// A call heard or made on a mode whose stations are call signs: the caller's (D-STAR: the talker's own, MY, not the
++// reflector), or for our own the destination PTT calls. YSF keeps the DG-ID in dst
++static void recent_text_update(const radio_view_t *v)
++{
++	ui_recent_t r = { .mode = v->ch.mode, .channel = ui_recent_channel(v), .ms = now };
++	const char *who = NULL;
++	bool start = recent_tx_start(v);
++	switch (r.mode) {
++#if CONFIG_YSF
++	case RADIO_MODE_YSF:
++		who = start ? v->ysf.talk : (v->ysf.flags & RADIO_YSF_RX) ? v->ysf.src : NULL;
++		r.dst = start ? v->ysf.tx_dgid : v->ysf.dgid;
++		break;
++#endif
++#if CONFIG_M17
++	case RADIO_MODE_M17:
++		who = start ? v->m17.talk : (v->m17.flags & RADIO_M17_RX) ? v->m17.src : NULL;
++		break;
++#endif
++#if CONFIG_DSTAR
++	case RADIO_MODE_DSTAR:
++		if (start && v->dstar.destination[0] == 0) {
++			recent_air_tx = false;	// (keyed, the destination sent is in the view a moment later: wait for it)
++			return;
++		}
++		who = start ? v->dstar.destination : v->dstar.rx ? v->dstar.source : NULL;
++		break;
++#endif
++	default:
++		return;
++	}
++	if (who == NULL || who[0] == 0 || (!start && v->state != RS_RX))
++		return;
++	r.out = start;
++	str_copy(r.name, sizeof r.name, who);
++	if (!start && recent_n != 0 && recent[0].mode == r.mode && !recent[0].out && recent[0].dst == r.dst &&
++	    !strcmp(recent[0].name, r.name)) {
++		recent[0].ms = now;	// the same call still heard
++		return;
++	}
++	recent_add(&r);
++}
++#endif
++
+ #if CONFIG_P25 || CONFIG_NXDN
+ static void recent_air_update(const radio_view_t *v)
+ {
+ 	ui_recent_t r = { .mode = v->ch.mode, .channel = ui_recent_channel(v), .ms = now };
++#if RECENT_AIR_TX
++	if ((r.mode == RADIO_MODE_P25 || r.mode == RADIO_MODE_NXDN) && recent_tx_start(v)) {
++		r.out = true;
++#if CONFIG_P25
++		if (r.mode == RADIO_MODE_P25) {
++			r.dst = v->p25.talk;
++			r.group = (v->p25.flags & RADIO_P25_TALK_UNIT) == 0;
++		}
++#endif
++#if CONFIG_NXDN
++		if (r.mode == RADIO_MODE_NXDN) {
++			r.dst = v->nxdn.talk;
++			r.group = (v->nxdn.flags & RADIO_NXDN_TALK_UNIT) == 0;
++			r.src = v->nxdn.own_id;
++		}
++#endif
++		str_copy(r.name, sizeof r.name, v->air_dst_name);
++		if (r.dst != 0)
++			recent_add(&r);
++		return;
++	}
++#endif
+ #if CONFIG_P25
+ 	if (r.mode == RADIO_MODE_P25 && (v->p25.flags & RADIO_P25_RX) != 0) {
+ 		r.src = v->p25.src;
+@@ -2864,6 +2951,9 @@ void ui_app_init(void)
+ #if CONFIG_DMR
+ 	recent_seen_ms = 0;
+ 	recent_tx = false;
++#endif
++#if RECENT_AIR_TX || RECENT_TEXT
++	recent_air_tx = false;
+ #endif
+ 	ev_head = ev_tail = 0;
+ 	sp = 0;
+@@ -3650,8 +3740,11 @@ bool ui_app_tick(const radio_view_t *v, uint32_t now_ms)
+ #endif
+-#if CONFIG_YSF
++#if CONFIG_YSF && !CONFIG_RECENT_ALL_MODES
+ 	ui_ysf_recent_update(v, now);
+ #endif
+ #if CONFIG_P25 || CONFIG_NXDN
+ 	recent_air_update(v);
+ #endif
++#if RECENT_TEXT
++	recent_text_update(v);
++#endif
+ #if CONFIG_DMR
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 704ba21..ee814ec 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -1138,10 +1138,18 @@ static const ui_scr_def_t message_read_screen = {
+ 
+ // ======================= Recent =======================
+ 
++// YSF, D-STAR and M17 name a station by its call sign (in name), each in its own list with CONFIG_RECENT_ALL_MODES
++static bool recent_by_call(uint8_t mode)
++{
++	return CONFIG_RECENT_ALL_MODES && (mode == RADIO_MODE_YSF || mode == RADIO_MODE_M17 || mode == RADIO_MODE_DSTAR);
++}
++
++// The channel's mode's calls: P25 and NXDN keep theirs, and with CONFIG_RECENT_ALL_MODES every digital mode (ui_app.c
++// Recent); FM and the rest show DMR's
+ static uint8_t recent_mode(void)
+ {
+ 	uint8_t mode = ui_view()->ch.mode;
+-	return mode == RADIO_MODE_P25 || mode == RADIO_MODE_NXDN ? mode : RADIO_MODE_DMR;
++	return mode == RADIO_MODE_P25 || mode == RADIO_MODE_NXDN || recent_by_call(mode) ? mode : RADIO_MODE_DMR;
+ }
+ 
+ static const ui_recent_t *recent_for_mode(uint16_t index, uint8_t mode)
+@@ -1156,7 +1164,7 @@ static const ui_recent_t *recent_for_mode(uint16_t index, uint8_t mode)
+ 
+ static uint16_t recent_count(void)
+ {
+-#if CONFIG_YSF
++#if CONFIG_YSF && !CONFIG_RECENT_ALL_MODES
+ 	if (ui_view()->ch.mode == RADIO_MODE_YSF)
+ 		return ui_ysf_recent_count();
+ #endif
+@@ -1169,7 +1177,7 @@ static uint16_t recent_count(void)
+ 
+ static bool recent_target(uint16_t i, ui_target_t *t)
+ {
+-#if CONFIG_YSF
++#if CONFIG_YSF && !CONFIG_RECENT_ALL_MODES
+ 	if (ui_view()->ch.mode == RADIO_MODE_YSF)
+ 		return false;
+ #endif
+@@ -1188,7 +1196,7 @@ static bool recent_target(uint16_t i, ui_target_t *t)
+ 
+ static void recent_item(uint16_t i, ui_item_t *it)
+ {
+-#if CONFIG_YSF
++#if CONFIG_YSF && !CONFIG_RECENT_ALL_MODES
+ 	if (ui_view()->ch.mode == RADIO_MODE_YSF) {
+ 		const ui_ysf_recent_t *yr = ui_ysf_recent_get((uint8_t)i);
+ 		if (!yr)
+@@ -1210,7 +1218,17 @@ static void recent_item(uint16_t i, ui_item_t *it)
+ 	sb_init(&b, it->label, sizeof it->label);
+ 	sbuf_t vb;
+ 	sb_init(&vb, it->value, sizeof it->value);
+-	if (r->out) {
++	if (recent_by_call(r->mode)) {
++		// "Q1ABC" heard, or "-> CQCQCQ" called; YSF with the DG-ID
++		if (r->out)
++			sb_str(&b, GLYPH_ARROW);
++		sb_str(&b, r->name);
++		if (r->mode == RADIO_MODE_YSF) {
++			sb_str(&vb, "DG ");
++			sb_u32(&vb, r->dst, 2);
++			sb_chr(&vb, ' ');
++		}
++	} else if (r->out) {
+ 		sb_str(&b, GLYPH_ARROW);
+ 		sb_str(&b, r->group ? "TG " : "");
+ 		sb_u32(&b, r->dst, 1);
+@@ -1249,7 +1267,7 @@ static void recent_select(uint16_t i, bool hold)
+ 
+ static void recent_context(uint16_t i)
+ {
+-#if CONFIG_YSF
++#if CONFIG_YSF && !CONFIG_RECENT_ALL_MODES
+ 	if (ui_view()->ch.mode == RADIO_MODE_YSF)
+ 		return;
+ #endif
+@@ -1263,7 +1281,7 @@ static void recent_context(uint16_t i)
+ 
+ static const char *recent_hint(void)
+ {
+-#if CONFIG_YSF
++#if CONFIG_YSF && !CONFIG_RECENT_ALL_MODES
+ 	if (ui_view()->ch.mode == RADIO_MODE_YSF)
+ 		return TR(HINT_BACK, "Back");
+ #endif
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 0240cca..89e150e 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -2998,7 +2998,35 @@ static void recent_dmr_identity(sbuf_t *b, const ui_recent_t *r)
+ 	}
+ }
+ 
+-static int draw_dmr_recent(const radio_view_t *v, const ui_state_t *s, int y)
++// Whether a Recent entry is the call heard now (on the screen above the list: left out while it lasts)
++static bool recent_is_now(const radio_view_t *v, const ui_recent_t *r)
++{
++	if (r->out || v->state != RS_RX)
++		return false;
++	switch (r->mode) {
++	case RADIO_MODE_DMR: return r->src == v->dmr.call.src && r->dst == v->dmr.call.dst;
++#if CONFIG_RECENT_ALL_MODES && CONFIG_P25
++	case RADIO_MODE_P25: return r->src == v->p25.src && r->dst == v->p25.dst;
++#endif
++#if CONFIG_RECENT_ALL_MODES && CONFIG_NXDN
++	case RADIO_MODE_NXDN: return r->src == v->nxdn.src && r->dst == v->nxdn.dst;
++#endif
++#if CONFIG_RECENT_ALL_MODES && CONFIG_YSF
++	case RADIO_MODE_YSF: return !strcmp(r->name, v->ysf.src);
++#endif
++#if CONFIG_RECENT_ALL_MODES && CONFIG_M17
++	case RADIO_MODE_M17: return !strcmp(r->name, v->m17.src);
++#endif
++#if CONFIG_RECENT_ALL_MODES && CONFIG_DSTAR
++	case RADIO_MODE_DSTAR: return !strcmp(r->name, v->dstar.source);
++#endif
++	default: return false;
++	}
++}
++
++// The channel's mode's last calls, heard and made, a line each (Recent, ui_app.c): DMR's, and with
++// CONFIG_RECENT_ALL_MODES every digital mode's
++static int draw_recent(const radio_view_t *v, const ui_state_t *s, int y)
+ {
+ 	const font_t *f = ui_layout.small;
+ 	int w = gfx_width();
+@@ -3006,23 +3034,33 @@ static int draw_dmr_recent(const radio_view_t *v, const ui_state_t *s, int y)
+ 		return y;
+ 	char who[32], right[32], fit[40];
+ 	sbuf_t b;
++	uint8_t mode = CONFIG_RECENT_ALL_MODES ? v->ch.mode : RADIO_MODE_DMR;
++	bool by_call = mode == RADIO_MODE_YSF || mode == RADIO_MODE_M17 || mode == RADIO_MODE_DSTAR;
+ 	for (uint8_t i = 0; i < ui_recent_count() && y + f->h <= ui_layout.hint_y; i++) {
+ 		const ui_recent_t *r = ui_recent_get(i);
+-		if (!r || r->mode != RADIO_MODE_DMR || r->channel != ui_recent_channel(v) || (!r->out && v->state == RS_RX && r->src == v->dmr.call.src && r->dst == v->dmr.call.dst))
++		if (!r || r->mode != mode || r->channel != ui_recent_channel(v) || recent_is_now(v, r))
+ 			continue;
+ 		sb_init(&b, who, sizeof who);
+ 		if (r->out)
+ 			sb_str(&b, GLYPH_ARROW);
+-		if (!r->out)
++		if (by_call)
++			sb_str(&b, r->name);
++		else if (!r->out)
+ 			recent_dmr_identity(&b, r);
+ 		else if (r->name[0])
+ 			sb_str(&b, r->name);
+ 		else
+ 			sb_u32(&b, r->dst, 1);
+ 		sb_init(&b, right, sizeof right);
+-		sb_str(&b, r->group ? "TG " : "PC ");
+-		sb_u32(&b, r->dst, 1);
+-		sb_chr(&b, ' ');
++		if (mode == RADIO_MODE_YSF) {
++			sb_str(&b, "DG ");
++			sb_u32(&b, r->dst, 2);
++		} else if (!by_call) {
++			sb_str(&b, r->group ? "TG " : "PC ");
++			sb_u32(&b, r->dst, 1);
++		}
++		if (!by_call || mode == RADIO_MODE_YSF)
++			sb_chr(&b, ' ');
+ 		sb_age(&b, s->now_ms - r->ms);
+ 		const font_t *row = f;
+ 		// Keep a received callsign whole; use the smaller font when a long
+@@ -3046,7 +3084,7 @@ static int draw_dmr_recent(const radio_view_t *v, const ui_state_t *s, int y)
+ 
+ static void draw_last_heard(const radio_view_t *v, const ui_state_t *s, int y)
+ {
+-	if (draw_dmr_recent(v, s, y) != y)
++	if (draw_recent(v, s, y) != y)
+ 		return;
+ 	const font_t *sm = ui_layout.small;
+ 	const radio_dmr_view_t *d = &v->dmr;
+@@ -3283,7 +3321,7 @@ static void draw_dmr_call(const radio_view_t *v, const ui_state_t *s)
+ 	}
+ 	if (w >= 200 && gfx_height() >= 300 && y + 2 + L->small->h <= L->hint_y) {
+ 		gfx_hline(0, y, w, ui_col.line);
+-		draw_dmr_recent(v, s, y + 2);
++		draw_recent(v, s, y + 2);
+ 	}
+ 	ui_draw_hint(d->state == RDMR_RX_OTHER ? TR(CALL_HINT_MON_DMON, "MON: digital monitor") :
+ 		TR(HINT_PTT_REPLIES, "PTT replies"), false);
+@@ -3669,9 +3707,15 @@ static void draw_activity(const radio_view_t *v, const ui_state_t *s)
+ 			break;
+ 		}
+ #endif
++#if CONFIG_RECENT_ALL_MODES
++		// The other digital modes' last calls, as DMR's (Recent). The monitor's "Squelch open" is analog's, below
++		if ((v->ch.mode == RADIO_MODE_P25 || v->ch.mode == RADIO_MODE_NXDN || v->ch.mode == RADIO_MODE_YSF ||
++		     v->ch.mode == RADIO_MODE_M17 || v->ch.mode == RADIO_MODE_DSTAR) && !v->monitor && draw_recent(v, s, y) != y)
++			break;
++#endif
+ #if CONFIG_P25 || CONFIG_NXDN
+-		// The digital air modes name their calls too: the last one, as DMR's. The monitor's "Squelch open" is
+-		// analog's, below
++		// The digital air modes name their calls too: the last one, as DMR's (a screen too small for the lines above).
++		// The monitor's "Squelch open" is analog's, below
+ 		if ((v->ch.mode == RADIO_MODE_P25 || v->ch.mode == RADIO_MODE_NXDN) && !v->monitor) {
+ 			draw_air_last_heard(v, s, y);
+ 			break;
+@@ -3944,8 +3988,9 @@ static int digital_timer(const radio_view_t *v, int y)
+ }
+ #endif
+ 
+-#if CONFIG_YSF
+-// Only three compact recent records, tracked on the UI task even while a menu is open.
++#if CONFIG_YSF && !CONFIG_RECENT_ALL_MODES
++// Only three compact recent records, tracked on the UI task even while a menu is open (with CONFIG_RECENT_ALL_MODES
++// YSF calls are in Recent)
+ #define YSF_RECENT_N 3
+ static ui_ysf_recent_t ysf_recent[YSF_RECENT_N];
+ static uint8_t ysf_recent_n;
+@@ -3997,7 +4042,9 @@ static void draw_ysf_recent(const ui_state_t *s, int y)
+ 		y += f->h + 2;
+ 	}
+ }
++#endif
+ 
++#if CONFIG_YSF
+ static void draw_ysf_portrait(const radio_view_t *v, const ui_state_t *s)
+ {
+ 	const ui_layout_t *L = &ui_layout;
+@@ -4050,7 +4097,11 @@ static void draw_ysf_portrait(const radio_view_t *v, const ui_state_t *s)
+ 		y = digital_timer(v, y);
+ 	if (y + 2 + L->small->h <= L->hint_y) {
+ 		gfx_hline(0, y, w, ui_col.line);
++#if CONFIG_RECENT_ALL_MODES
++		draw_recent(v, s, y + 2);
++#else
+ 		draw_ysf_recent(s, y + 2);
++#endif
+ 	}
+ 	ui_draw_banner(s);
+ 	ui_draw_bottom(s, tx ? TR(CALL_HINT_RELEASE_PTT, "Release PTT to stop") : home_hint(v, s));
+@@ -4095,7 +4146,7 @@ static bool draw_dmr_portrait_tx(const radio_view_t *v, const ui_state_t *s)
+ 	y = digital_timer(v, y);
+ 	if (y + 2 + L->small->h <= L->hint_y) {
+ 		gfx_hline(0, y, gfx_width(), ui_col.line);
+-		draw_dmr_recent(v, s, y + 2);
++		draw_recent(v, s, y + 2);
+ 	}
+ 	ui_draw_banner(s);
+ 	ui_draw_bottom(s, TR(CALL_HINT_RELEASE_PTT, "Release PTT to stop"));
+diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
+index bcf8cfb..8c368b7 100644
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -312,7 +312,7 @@ void ui_factory_scroll_begin(void);
+ void ui_draw_home(const radio_view_t *v, const ui_state_t *s);
+ void ui_classic_recent_reset(void);
+ void ui_classic_recent_update(const radio_view_t *v, uint32_t now);
+-#if CONFIG_YSF
++#if CONFIG_YSF && !CONFIG_RECENT_ALL_MODES	// (with it, YSF calls are in Recent, ui_app.c)
+ typedef struct {
+ 	uint32_t ms;
+ 	char call[YSF_CALLSIGN_LEN + 1];
+diff --git a/docs/spec/ui.md b/docs/spec/ui.md
+index 316ef1c..5c55332 100644
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -45,7 +45,9 @@ for panel edges hidden by the case (for example 5 px left and right under a lens
+ class's small font (24 characters a line) and takes the 160 px class's channel and talk target fonts. Home's Activity region shows the last caller on two lines
+ (name, then "TG 91 11s ago") where it has the rows for them, else one line where the name gives way first; a single
+ line ("No calls heard yet") is centered in the region. P25 and NXDN show the same from Recent: the last call on that
+-mode, the caller over its talk group (or unit) and age, else "No calls heard yet". While a scan runs, the strip and the
++mode, the caller over its talk group (or unit) and age, else "No calls heard yet". With `CONFIG_RECENT_ALL_MODES`
++tall screens (240x300 and up) list the last calls of the channel's mode instead, a line each as DMR's, on P25, NXDN, YSF,
++D-STAR and M17 (the call heard now left out while it lasts; our own with an arrow). While a scan runs, the strip and the
+ chips say SCAN, not DMon: a scan hears everything on a digital channel. While a hardware option is pending (`board_hwopt_pending`: one
+ the board asks for, or one waiting for a restart) the idle region says so first, in the warning color ("Set: Board
+ revision", or "Restart to apply"), with "Transmit waits for it" under it where there is a second line, and the hint
+@@ -150,7 +152,7 @@ without its label, for the cursor's steps. With 1024 channels a key took 0.34 s
+ | Hub | `hub` | SELECT on Home: 1 Contacts, 2 Messages, 3 Recent, 4 Zones, 5 Channels, 6 Tools, 7 Settings (0 Last caller on a radio without CONTEXT) |
+ | Find | `find` | a digit on Home |
+ | Actions | `actions` | CONTEXT (`#`) on a person, a talkgroup, the last caller, a message |
+-| Recent | `recent` | Hub 3 |
++| Recent | `recent` | Hub 3: the channel's mode's calls, heard and made, newest first, from one list of 12 (`ui_app.c`): DMR, P25 and NXDN by ID and talkgroup; with `CONFIG_RECENT_ALL_MODES` (on by default) also YSF (with the DG-ID), D-STAR and M17 by call sign (D-STAR the talker's own, MY, never the reflector), and our own transmission listed at its start on every mode with what it was sent to (D-STAR: the destination the engine reports sending). What the radio keys on its own (`tx_auto`: a WIRES-X command, a data reply), APRS beacons and the hotspot's transmissions are not listed. Entries on modes other than DMR are shown only (PTT, OK and CONTEXT act on DMR's). Without the switch YSF keeps its own three calls heard |
+ | Zones | `zones` | Hub 4: the VFO, then every zone with its channel count, then "Create New Zone" with `CONFIG_ZONE_EDIT` (2.2). OK goes to the zone, CONTEXT opens its channels (`zone`; long OK on a radio without CONTEXT) |
+ | Zone | `zone` | CONTEXT in Zones: the zone's channels in order, OK goes to one. With `CONFIG_ZONE_EDIT` also the zone's editor (2.2): "Add channel" first, "Zone options" last, CONTEXT on a channel opens Channel actions |
+ | Channel actions | `zchannel` | CONTEXT (long OK without CONTEXT) on a channel in a zone's list (2.2) |
+diff --git a/docs/user/09-dmr.md b/docs/user/09-dmr.md
+index 70ffccf..421148b 100644
+--- a/docs/user/09-dmr.md
++++ b/docs/user/09-dmr.md
+@@ -173,6 +173,11 @@ Without anyone heard yet, **#** shows "No calls heard yet".
+ start with an arrow. Calls to you are highlighted, and private calls show "you" or "priv". Recent is kept in memory
+ and starts empty after a restart.
+ 
++Recent works on every digital mode: on a P25, NXDN, YSF, D-STAR or M17 channel it lists that mode's calls (YSF with
++the DG-ID; D-STAR and M17 by call sign, D-STAR the station that talked, not the reflector) and your own transmissions, but not the commands the radio
++sends by itself, such as a WIRES-X connect.
++There they are shown only: **PTT**, **OK** and **#** act on DMR entries. Home lists the last few on tall screens.
++
+ <img src="../ux/screens/160x120i5/recent.png" width="200" alt="Recent">
+ 
+ **PTT** talks to the focused entry (the talkgroup a station was heard on). **OK** uses it for now. Holding **OK** makes
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 31ed66d..1072a9b 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -942,6 +942,18 @@
+ uiFlowTestNxdnScrambler: uiFlowTest.c $(UIDEPS)
+ 	$(CC) $(UIFLAGS) -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 -DCONFIG_NXDN_SCRAMBLER=1 -o $@ uiFlowTest.c $(UIAPP) -lz -lm
+ 
++# The flows with Recent as before CONFIG_RECENT_ALL_MODES: DMR, P25 and NXDN calls heard, YSF its own three
++TESTS += uiFlowTestRecentOff
++uiFlowTestRecentOff: uiFlowTest.c $(UIDEPS) $(CORE)/dstar/dstar_codeplug.c $(CORE)/dstar/dstar_codeplug.h $(CORE)/aprs/aprs_fmt.c
++	$(CC) $(UIFLAGS) -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 -DCONFIG_DSTAR=1 -DCONFIG_RECENT_ALL_MODES=0 -o $@ uiFlowTest.c $(UIAPP) $(CORE)/dstar/dstar_codeplug.c $(if $(filter %aprs_fmt.c,$(UIAPP)),,$(CORE)/aprs/aprs_fmt.c) -lz -lm
++
++ifneq ($(wildcard $(CORE)/dstar/radio_dstar.c),)
++run: run-recent-off
++run-recent-off: uiFlowTestRecentOff
++	./uiFlowTestRecentOff
++.PHONY: run-recent-off
++endif
++
+ # ... and with the FM signaling ID rows (MDC-1200 PTT ID) in the channel editor
+ TESTS   += uiFlowTestMdc
+ uiFlowTestMdc: uiFlowTest.c $(UIDEPS)
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 16e99b9..a261757 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -2072,6 +2072,11 @@ static void ptt(bool down)
+ 			sim_rec.tx_id = view.ch.tx_hz;
+ 			sim_rec.tx_private = false;
+ 		}
++#if CONFIG_DSTAR
++		// As the D-STAR engine reports it keyed: the destination (UR) the transmission is sent to
++		if (view.ch.mode == RADIO_MODE_DSTAR)
++			snprintf(view.dstar.destination, sizeof view.dstar.destination, "%s", "CQCQCQ");
++#endif
+ 		sim_rec.tx_count++;
+ 	} else {
+ 		if (view.state == RS_TX && view.dmr.active && view.dmr.reply_active)
+@@ -2079,6 +2084,9 @@ static void ptt(bool down)
+ 		view.state = RS_IDLE;
+ 		view.dmr.state = RDMR_IDLE;
+ 		view.dtmf_digits[0] = 0;
++#if CONFIG_DSTAR
++		view.dstar.destination[0] = 0;
++#endif
+ 	}
+ 	changed();
+ }
+@@ -3238,6 +3246,9 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ 	view.ysf.tx_dt = YSF_DT_VD_MODE2;
+ 	view.ysf.tx_dgid = 42;
+ 	strcpy(view.ysf.talk, "N0CALL");
++#endif
++#if CONFIG_M17
++	strcpy(view.m17.talk, M17_DEST_ALL);	// as radio_m17.c reports it: the destination sent to (broadcast)
+ #endif
+ 	board.radio = NULL;
+ 	ref_trim = false;
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 67f2343..5dbab96 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -173,11 +173,31 @@ static const flow_t flows[] = {
+ 	{ "P25 home: another talk group", "dlmode:p25", "p25rx:3101234,7,o", "shows=Other_TG:_not_played", 0, false },
+ 	// After the call Home names it, as DMR's last heard does (#363): the caller over its talk group and age
+ 	{ "P25 home: the call ends", "dlmode:p25 p25rx:3101234,7", "p25rxend",
+-	  "screen=home shows=ID_3101234 shows=TG_7 hides=Encrypted hides=No_activity_yet", 0, false },
++	  "screen=home shows=3101234 shows=TG_7 hides=Encrypted hides=No_activity_yet", 0, false },
+ 	{ "P25 home: before any call", "dlmode:p25", "", "screen=home shows=No_calls_heard_yet hides=No_activity_yet", 0,
+ 	  false },
+ 	{ "P25 Recent keeps the caller after the call", "dlmode:p25 p25rx:3101234,7 p25rxend", "ok 3",
+ 	  "screen=recent shows=3101234 shows=TG_7", 2, false },
++#if CONFIG_RECENT_ALL_MODES
++	// Recent on every digital mode: what was heard and what we sent (YSF, D-STAR and M17 by call sign)
++	{ "P25 Recent lists our own call", "dlmode:p25 ptt wait:3000", "ok 3", "screen=recent count=1 shows=TG_1", 2, false },
++	{ "NXDN Recent lists our own call", "dlmode:nxdn ptt wait:3000", "ok 3", "screen=recent count=1", 2, false },
++	{ "YSF Recent: the caller and its DG-ID", "dlmode:ysf ysfrx:Q1YSF ysfrxend", "ok 3",
++	  "screen=recent count=1 shows=Q1YSF shows=DG_00", 2, false },
++	{ "YSF Recent: our own call too", "dlmode:ysf ysfrx:Q1YSF ysfrxend ptt wait:3000", "ok 3",
++	  "screen=recent count=2 shows=Q1YSF", 2, false },
++	{ "YSF Recent leaves out a WIRES-X command", "vfokey quick 4 4 back wait:4000 quick 9 ok wait:7000 back back", "ok 3",
++	  "screen=recent count=0", 2, false },
++	{ "YSF Recent: the same caller again is one entry", "dlmode:ysf ysfrx:Q1YSF ysfrxend wait:500 ysfrx:Q1YSF ysfrxend",
++	  "ok 3", "screen=recent count=1", 2, false },
++#if CONFIG_M17
++	{ "M17 Recent: the caller", "dlmode:m17 m17rx:Q1M17,ALL,0 m17rxend", "ok 3", "screen=recent count=1 shows=Q1M17",
++	  2, false },
++	{ "M17 Recent: our own call", "dlmode:m17 ptt wait:3000", "ok 3", "screen=recent count=1 shows=ALL", 2, false },
++#endif
++	{ "DMR Recent leaves out the other modes' calls", "dlmode:ysf ysfrx:Q1YSF ysfrxend dlmode:dmr", "ok 3",
++	  "screen=recent hides=Q1YSF", 2, false },
++#endif
+ 	{ "P25 Dual Watch Home shows the stored caller and group",
+ 	  "dlmode:p25 quick 7 tune:a", "p25rx:3101234,7 airsrc:Joe airdst:Ops",
+ 	  "dual=1 screen=home shows=Joe shows=Ops", 0, false },
+@@ -757,6 +777,13 @@ static const flow_t flows[] = {
+ 	{ "E on a radio with AM: OK on the Mode row keeps it AM", "am ok 5 up up ok down down down ok 1 2 1 5 0 0 ok up",
+ 	  "ok", "toast=Air_band:_receive_only shows=AM hides=FM hides=Color_code hides=RX_CTCSS", 1, false },
+ #if CONFIG_DSTAR
++#if CONFIG_RECENT_ALL_MODES
++	// Recent keeps the talker's own call sign (MY), not the reflector, and our own call with what it was sent to
++	{ "D-STAR Recent: the talker", "dstar dlmode:dstar dstarmessage:HELLO dstarrxend", "ok 3",
++	  "screen=recent count=1 shows=N0CALL", 2, false },
++	{ "D-STAR Recent: our own call", "dstar dlmode:dstar ptt wait:3000", "ok 3", "screen=recent count=1 shows=CQCQCQ",
++	  2, false },
++#endif
+ 	{ "D-STAR stored channel shows fixed width in Quick", "dstar dlmode:dstar",
+ 	  "quick 8 expect:toast=D-STAR_bandwidth_is_fixed wait:4000", "mode=dstar vfo=0 screen=quick shows=6.25k hides=12.5k", 2, false },
+ 	{ "D-STAR VFO shows fixed width in Quick", "dstar vfokey dlmode:dstar",
+@@ -2257,6 +2284,34 @@ static void compact_dmr_recent_checks(void)
+ 	}
+ }
+ 
++// Home's last calls on the other digital modes, as on DMR (tall screens, CONFIG_RECENT_ALL_MODES): the earlier
++// caller listed while another is heard, our own call with an arrow
++static void other_mode_recent_checks(void)
++{
++#if CONFIG_RECENT_ALL_MODES
++	static const struct { const char *name, *script; } cases[] = {
++#if CONFIG_YSF
++		{ "YSF", "dlmode:ysf ysfrx:Q1YSF ysfrxend wait:500 ysfrx:Q2YSF wait:500 expect:shows=Q1YSF expect:shows=DG_00" },
++		{ "YSF own call", "dlmode:ysf ptt wait:1000 expect:shows=N0CALL" },
++#endif
++#if CONFIG_P25
++		{ "P25", "dlmode:p25 p25rx:3101234,7 p25rxend wait:500 p25rx:3105555,7 p25rxend wait:500 expect:shows=3101234 "
++		  "expect:shows=3105555" },
++#endif
++#if CONFIG_M17
++		{ "M17", "dlmode:m17 m17rx:Q1M17,ALL,0 m17rxend wait:500 expect:shows=Q1M17" },
++#endif
++	};
++	for (size_t i = 0, n = sizeof cases / sizeof cases[0]; i != n; i++) {
++		char err[256] = "";
++		sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
++		if (!sim_run(cases[i].script, err, sizeof err)) {
++			printf("FAIL %s Home last calls: %s\n", cases[i].name, err); fails++;
++		} else printf("# PASS %s Home last calls\n", cases[i].name);
++	}
++#endif
++}
++
+ static void call_screen_checks(void)
+ {
+ 	static const struct { const char *name, *script, *expect, *portrait; } cases[] = {
+@@ -3154,7 +3209,12 @@ static void m17_metadata_checks(void)
+ #if CONFIG_UI_KAWAII
+ 			ui_visual_style_set(style);
+ #endif
++#if CONFIG_RECENT_ALL_MODES
++			// The call over: the caller stays in Home's last calls (Recent), its destination and CAN go
++			const char *end = "expect:hides=M17TEST expect:hides=CAN_5 expect:shows=N0CALL";
++#else
+ 			const char *end = "expect:hides=N0CALL";
++#endif
+ #if CONFIG_UI_KAWAII
+             if (style == UI_STYLE_FACTORY || style == UI_STYLE_FACTORY_CENTERED) end = "expect:shows=Last_heard expect:shows=N0CALL";
+ #endif
+@@ -3679,2 +3739,3 @@ int main(int argc, char **argv)
+ 	compact_dmr_recent_checks();
++	other_mode_recent_checks();
+ 	call_screen_checks();
+ #if CONFIG_P25_TRUNK
