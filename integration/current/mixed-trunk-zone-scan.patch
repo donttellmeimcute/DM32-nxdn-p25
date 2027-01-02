@@ -1,0 +1,292 @@
+diff --git a/core/dmr/trunk/t3_ms.c b/core/dmr/trunk/t3_ms.c
+index a205610..74faeea 100644
+--- a/core/dmr/trunk/t3_ms.c
++++ b/core/dmr/trunk/t3_ms.c
+@@ -188,7 +188,7 @@ static void hunt_next(t3_ms_t *ms, uint32_t now)
+ 	if ((ms->cfg->opts & T3_OPT_CAPPLUS) && ms->cfg->plan.ntable) {
+ 		const t3_plan_t *p = &ms->cfg->plan;
+ 		// Each mapped carrier may become the rest carrier.
+-		ms->hunt_deadline = now + 2600u;
++		ms->hunt_deadline = now + T3_CAPPLUS_DWELL_MS;
+ 		if (ms->hunt_idx >= p->ntable)
+ 			ms->hunt_idx = 0;
+ 		tune(ms, now, &p->table[ms->hunt_idx++], 0, false);
+diff --git a/core/dmr/trunk/t3_ms.h b/core/dmr/trunk/t3_ms.h
+index 2e5e0da..bc1b690 100644
+--- a/core/dmr/trunk/t3_ms.h
++++ b/core/dmr/trunk/t3_ms.h
+@@ -66,6 +66,7 @@
+ // (T_Awake, T_ALS, T_ALS_E, the Vote Now sample)
+ #define T3_AWAKE_MS		2000	// T_Awake, 0.1-60 s: power save, awake this long after traffic for the radio
+ #define T3_NOSIG_MS		5000	// T_Nosig, 1-15 s: no valid TSCC PDU this long, hunt again
++#define T3_CAPPLUS_DWELL_MS	2600u	// time to find the rest slot on one mapped carrier
+ #define T3_DWELL_MS		700	// hunting: time on a candidate (12 TSCC slots and two short LCs)
+ #define T3_SETTLE_MS		60	// after a retune: what is heard before this belongs to the old channel
+ #define T3_INACTIVE_MS		2500	// TV_Inactive, 0-20 s: nothing on the followed slot this long, return
+diff --git a/core/radio/radio_p25.c b/core/radio/radio_p25.c
+index 73f19d2..7971c14 100644
+--- a/core/radio/radio_p25.c
++++ b/core/radio/radio_p25.c
+@@ -548,6 +548,12 @@ static void trunk_service(p25_mem_t *m)
+ 	tview.seq++;
+ }
+ 
++uint32_t radio_p25_scan_extra_ms(void)
++{
++	uint8_t n = trunk && mem ? mem->trunk.cfg.ncc : 0;
++	return n > 1 ? (n - 1u) * P25_FOLLOW_DWELL_MS : 0;
++}
++
+ void radio_p25_trunk_view(radio_p25_trunk_view_t *out)
+ {
+ 	uint8_t seq;
+diff --git a/core/radio/radio_p25.h b/core/radio/radio_p25.h
+index dc74d59..25c09da 100644
+--- a/core/radio/radio_p25.h
++++ b/core/radio/radio_p25.h
+@@ -111,6 +111,7 @@ typedef struct {
+ 	p25_follow_view_t v;
+ } radio_p25_trunk_view_t;
+ void radio_p25_trunk_view(radio_p25_trunk_view_t *out);
++uint32_t radio_p25_scan_extra_ms(void); // radio task only
+ 
+ // Transmitting on a trunked channel (radio task; docs/spec/p25-trunking.md 7). The follower's transmit side is on
+ bool radio_p25_trunk_tx(void);
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index d84d3c0..a9c0154 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -5055,7 +5055,7 @@ static void t3_tick(radio_sm_t *sm, uint32_t now_ms)
+ 	} else if (sm->t3_fb == 2 && (int32_t)(now_ms - sm->t3_probe_ms) >= 0) {
+ 		t3_to_fallback(sm, now_ms);	// not found: back to the fallback channel
+ 		return;
+-	} else if (sm->t3_fb == 0 && sm->t3_fb_number != 0 && sm->t3_hunt_ms != 0 &&
++	} else if (sm->scan.kind != SCAN_ZONE && sm->t3_fb == 0 && sm->t3_fb_number != 0 && sm->t3_hunt_ms != 0 &&
+ 		   (int32_t)(now_ms - sm->t3_hunt_ms) >=
+ 			   (int32_t)(t3s.fb_hold_s != 0 ? t3s.fb_hold_s : RADIO_T3_FALLBACK_HOLD_S) * 1000) {
+ 		t3_to_fallback(sm, now_ms);
+@@ -5127,10 +5127,15 @@ bool radio_dual_channel_eligible(uint16_t number)
+ }
+ #endif
+ 
+-// A zone scan also visits a P25 trunked channel the board runs (it dwells on the site's control channel, scan_service);
+-// dual watch and the VFO scan keep leaving it out
++// Zone scans can dwell on P25 systems and receive-only DMR trunk channels.
++// Dual watch and VFO scans still exclude both.
+ static bool scan_zone_listens(const channel_t *ch, uint16_t number)
+ {
++#if CONFIG_DMR_TRUNK
++	// Never visit a system that could register or transmit during a scan.
++	if (ch->kind == CODEPLUG_KIND_DMR_TRUNK)
++		return ch->rx_only && ch->mode == RADIO_MODE_DMR && !parked(ch);
++#endif
+ #if CONFIG_MONITOR_SCAN
+ 	if (ch->mode == RADIO_MODE_AUTO)
+ 		return !radio_listen_band(ch->rx_hz);
+@@ -6325,6 +6330,12 @@ static void scan_service(radio_sm_t *sm, const radio_status_t *st, uint32_t now_
+ 	bool air = air_mode(sm->view.ch.mode);
+ 	bool carrier = scan_carrier_heard(sm, st, now_ms);
+ 	bool active, sync = false, rejected = false;
++	uint32_t acquire = RADIO_SCAN_P25T_ACQ_MS;
++#if CONFIG_P25_TRUNK
++	// Allow a complete pass, including alternate control channels and setup time.
++	if (scan_on_trunk(sm))
++		acquire += radio_p25_scan_extra_ms();
++#endif
+ #if CONFIG_BCAST_FM
+ 	if (sm->view.bcast && sc->kind == SCAN_VFO) {
+ 		// The tuner can report the new channel before its RSSI has settled.
+@@ -6372,7 +6383,7 @@ static void scan_service(radio_sm_t *sm, const radio_status_t *st, uint32_t now_
+ 		active = trunk == RADIO_P25_TRUNK_VOICE;
+ 		sync = false;
+ 		carrier = ((trunk == RADIO_P25_TRUNK_HUNT || trunk == RADIO_P25_TRUNK_OFF) && radio_p25_running() &&
+-			   age < RADIO_SCAN_P25T_ACQ_MS) ||
++			   age < acquire) ||
+ 			  (trunk == RADIO_P25_TRUNK_CONTROL && now_ms - sm->trunk_ctl_ms < RADIO_SCAN_P25T_DWELL_MS);
+ 	} else
+ #endif
+@@ -6426,10 +6437,25 @@ static void scan_service(radio_sm_t *sm, const radio_status_t *st, uint32_t now_
+ 	sc->cfg.carrier_hold_ms = dmr || air ? RADIO_SCAN_DMR_CARRIER_MS : 0;
+ 	if (scan_on_trunk(sm)) {
+ 		// The carrier reading above is already the dwell: it is false once the control channel has had its time
+-		sc->cfg.probe_ms = RADIO_SCAN_P25T_ACQ_MS + RADIO_SCAN_P25T_DWELL_MS + RADIO_POLL_MS;
++		sc->cfg.probe_ms = acquire + RADIO_SCAN_P25T_DWELL_MS + RADIO_POLL_MS;
+ 		sc->cfg.sync_ms = 0;
+ 		sc->cfg.carrier_hold_ms = 0;
+ 	}
++#if CONFIG_DMR_TRUNK
++	if (sc->kind == SCAN_ZONE && sm->view.ch.kind == CODEPLUG_KIND_DMR_TRUNK && sm->view.ch.rx_only) {
++		// Ignore idle beacons. Give the hunter one pass over the mapped
++		// rest carriers or control candidates plus time to receive a grant.
++		active = sm->t3_on && (t3m.state == T3_FOLLOW || sm->view.dmr.state == RDMR_RX);
++		carrier = sync = false;
++		sc->cfg.probe_ms = sc->cfg.sync_ms = sc->cfg.carrier_hold_ms = 0;
++		if (sm->t3_on || sm->t3_pending) {
++			uint32_t hunt = (t3s.cfg.opts & T3_OPT_CAPPLUS) && t3s.cfg.plan.ntable ?
++					T3_CAPPLUS_DWELL_MS * t3s.cfg.plan.ntable : T3_DWELL_MS * t3s.cfg.nctrl;
++			uint32_t dwell = hunt + 1800u;
++			sc->cfg.dwell_ms = dwell > UINT16_MAX ? UINT16_MAX : (uint16_t)dwell;
++		}
++	}
++#endif
+ 	if (sc->kind != SCAN_DUAL && sc->phase == SCAN_PH_LISTEN && sc->quiet_samples < 0 && !dmr && !air)
+ 		sc->cfg.carrier_hold_ms = RADIO_SCAN_ZONE_SETTLE_MS + RADIO_POLL_MS;
+ 	if (sc->kind != SCAN_DUAL)
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index dbe99b4..c4a84cd 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -117,7 +117,8 @@
+ #define RADIO_SCAN_AIR_SYNC_MS	1500	// P25, NXDN, YSF: such a call heard, waiting for the field its squelch needs (a P25
+ 					// late entry's link control comes every 360 ms, an NXDN VCALL in each SACCH superframe)
+ // A P25 trunked channel in a zone scan (docs/spec/radio-features.md 2): the follower looks for the site's control channel
+-// (view.p25.trunk HUNT) for at most RADIO_SCAN_P25T_ACQ_MS, then stays on it RADIO_SCAN_P25T_DWELL_MS for a grant the
++// (view.p25.trunk HUNT) for RADIO_SCAN_P25T_ACQ_MS plus one dwell per alternate, then stays on it
++// RADIO_SCAN_P25T_DWELL_MS for a grant the
+ // channel follows (a call followed holds the scan). A stop that gets no control channel goes on after the first, one that
+ // does after the second, so a stop lasts at most the sum
+ #define RADIO_SCAN_P25T_ACQ_MS	1500
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index b918aaa..33301e0 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -9623,6 +9623,10 @@ static void test_p25_trunk_scan(void)
+ 	stored_trunk_b = stored_trunk;
+ 	stored_trunk_b.ctl[0] = (p25_ctl_t){ .chan = 0x1002, .rx_hz = TS_CC2 };
+ 	stored_trunk_b.sys.sysid = TS_SYSID + 1;
++	// The off-air site has an alternate. Allow one extra candidate dwell.
++	stored_trunk_b.ctl_count = 2;
++	stored_trunk_b.ctl[1] = (p25_ctl_t){ .chan = 0x1003, .rx_hz = TS_CC2 + 12500 };
++	stored_trunk_b.ctl_site[1] = 7;
+ 	memset(&site, 0, sizeof site);
+ 	site.cc_hz = TS_CC1;
+ 	site.voice_hz = TS_VOICE;
+@@ -9644,7 +9648,7 @@ static void test_p25_trunk_scan(void)
+ 	uint32_t b = scan_stay(6, 8000);
+ 	uint32_t a2 = scan_stay(3, 8000);
+ 	CHECK(a >= RADIO_SCAN_P25T_DWELL_MS && a <= RADIO_SCAN_P25T_ACQ_MS + RADIO_SCAN_P25T_DWELL_MS + 200);
+-	CHECK(b >= RADIO_SCAN_P25T_ACQ_MS - 100 && b <= RADIO_SCAN_P25T_ACQ_MS + 400);
++	CHECK(b >= RADIO_SCAN_P25T_ACQ_MS + 500 && b <= RADIO_SCAN_P25T_ACQ_MS + 1000);
+ 	CHECK(a2 > 0 && sm.view.scan == SCAN_ZONE);
+ 
+ 	// A grant of the channel's group while the scan is on site A's control channel: followed, the call plays and holds
+@@ -12604,7 +12608,7 @@ static void test_t3_no_id(void)
+ 
+ // Selecting trunked channels: the first starts its system and camps; another of the same system keeps the TSCC; an
+ // untagged channel leaves; a renamed channel (its name check no longer matches) is conventional; one whose system
+-// authenticates without a key is unavailable and refuses PTT; zone scan passes trunked channels by
++// authenticates without a key is unavailable and refuses PTT; zone scan skips transmit-capable trunked channels
+ static void test_t3_channels(void)
+ {
+ 	t3_cp_zone(T3_OPT_PRIVATE, 0, 0, NULL);
+@@ -12660,6 +12664,21 @@ static void test_t3_channels(void)
+ 	req(RREQ_SCAN, RSCAN_CANCEL);
+ 	t3_site_run(600);
+ 	CHECK(sm.view.scan == 0 && sm.view.channel_number == 7 && radio_t3v.state == T3_CAMPED);
++	// Only the RX-only tag can be scanned. An idle system must not trap the scan.
++	t3_cp_tag_flags(8, 0, 0);
++	req(RREQ_SCAN, RSCAN_ZONE);
++	run(600);
++	CHECK(sm.view.scan && sm.view.channel_number == 8 && radio_t3v.on && sm.view.ch.rx_only);
++	on_6 = false;
++	for (int j = 0; j < 700; j++) {
++		run(5);
++		on_6 |= sm.view.channel_number == 6;
++		CHECK(sm.view.channel_number != 7);
++	}
++	CHECK(on_6 && sm.view.scan);
++	req(RREQ_SCAN, RSCAN_CANCEL);
++	t3_cp_tag(8, 0);
++	t3_site_run(600);
+ 	zones[2].count = 2;
+ 
+ 	req(RREQ_ZONE, 0);		// restore the DMR memory selected by dmr_start
+@@ -12877,6 +12896,50 @@ static void t3_no_tx(void)
+ 	CHECK(sim.air_count == air);
+ }
+ 
++#if CONFIG_P25_TRUNK
++static void test_mixed_trunk_scan(void)
++{
++	int prior_loads = trunk_loads;
++	t3_cp_zone(T3_OPT_PRIVATE, 1, 6, "Other");
++	t3_cp_tag_flags(8, 0, 0);
++	add(3, "P25T A", TS_CC1, RADIO_MODE_DMR, true, 2);
++	chans[3].kind = CODEPLUG_KIND_P25_TRUNK;
++	chans[3].system = 0;
++	memset(&stored_trunk, 0, sizeof stored_trunk);
++	stored_trunk.sys = (p25_tsys_t){ .wacn = TS_WACN, .sysid = TS_SYSID, .cc_nac = TS_NAC };
++	stored_trunk.ctl_count = 1;
++	stored_trunk.ctl[0] = (p25_ctl_t){ .chan = 0x1001, .rx_hz = TS_CC1 };
++	memset(&site, 0, sizeof site);
++	zones[2].channels[0] = 3;
++	zones[2].channels[1] = 7;	// transmit-capable Tier III
++	zones[2].channels[2] = 8;	// receive-only Tier III
++	zones[2].count = 3;
++	req(RREQ_ZONE, 2);
++	req(RREQ_ZONE_POS, 0);
++	run(200);
++	unsigned sent = sim.air_count;
++	req(RREQ_SCAN, RSCAN_ZONE);
++	unsigned visits = 0, last = 0;
++	bool skipped = true;
++	for (int i = 0; i < 1100; i++) {
++		run(10);
++		skipped &= sm.view.channel_number != 7 && sm.t3_fb == 0;
++		if ((sm.view.channel_number == 3 && radio_p25_trunked()) ||
++		    (sm.view.channel_number == 8 && radio_t3v.on && sm.view.ch.rx_only)) {
++			if (sm.view.channel_number != last)
++				visits++;
++			last = sm.view.channel_number;
++		}
++	}
++	CHECK(skipped && visits >= 4 && sim.air_count == sent && sm.view.scan);
++	req(RREQ_SCAN, RSCAN_CANCEL);
++	run(200);
++	CHECK(!sm.view.scan && sm.view.channel_number == 3 && radio_p25_trunked());
++	t3_cp_done();
++	trunk_loads = prior_loads;
++}
++#endif
++
+ static void test_capplus_ptt(void)
+ {
+ 	for (unsigned mode = 0; mode < 4; mode++) {
+@@ -12911,6 +12974,27 @@ static void test_capplus_ptt(void)
+ 		req(RREQ_PTT, 0);
+ 		run(3200);
+ 		CHECK(sm.view.state != RS_TX && radio_t3v.state != T3_FOLLOW);
++		if (mode == 1) {
++			// One mapped Capacity Plus carrier. Wait for a rest beacon, then move on.
++			zones[2].channels[2] = 6;
++			zones[2].count = 3;
++			req(RREQ_ZONE, 1);
++			req(RREQ_ZONE, 2);
++			req(RREQ_ZONE_POS, 2);
++			unsigned sent = sim.air_count;
++			req(RREQ_SCAN, RSCAN_ZONE);
++			run(3000);
++			CHECK(sm.view.scan && sm.view.channel_number == 7 && radio_t3v.on);
++			bool moved = false;
++			for (int i = 0; i < 400; i++) {
++				run(5);
++				moved |= sm.view.channel_number == 6;
++				CHECK(sm.view.channel_number != 8);
++			}
++			CHECK(moved && sim.air_count == sent);
++			req(RREQ_SCAN, RSCAN_CANCEL);
++			zones[2].count = 2;
++		}
+ 		t3_cp_done();
+ 	}
+ }
+@@ -16008,6 +16092,9 @@ int main(int argc, char **argv)
+ 	test_t3_power_save();
+ 	test_t3_channels();
+ 	test_capplus_ptt();
++#if CONFIG_P25_TRUNK
++	test_mixed_trunk_scan();
++#endif
+ 	test_t3_never_keys();
+ 	test_t3_radio_id();
+ 	test_t3_no_id();
